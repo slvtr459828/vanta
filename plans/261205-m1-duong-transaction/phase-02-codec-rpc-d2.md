@@ -5,7 +5,7 @@
   `docs/net-contract.md` mục "Nợ đã biết".
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 3.5w
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 3.5w
 <!-- Updated: Validation Session 1 - rechunk bật toàn cục, sửa framing M0 -->
 - Wire format đầu tiên của Vanta. Ba thứ ra đời cùng lúc: codec, frame và RPC. Đây cũng là lúc trả nợ Net.
 
