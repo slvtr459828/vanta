@@ -17,6 +17,7 @@ meta=$(cargo metadata --offline --no-deps --format-version 1 --manifest-path "$m
 declare -A layer idx only
 n=0
 while read -r name l rest; do
+  [[ $l =~ ^[0-9]+$ ]] || { echo "FAIL[LAYER-FILE] $lf: lớp của $name phải là số, có \"$l\""; exit 1; }
   layer[$name]=$l; idx[$name]=$n; n=$((n + 1))
   case ${rest:-} in only:*) only[$name]=",${rest#only:}," ;; esac
 done < <(sed 's/#.*//' "$lf" | awk 'NF')

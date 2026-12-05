@@ -125,7 +125,7 @@ echo "ok  $(echo "$want" | wc -l) mục đều nổ"
 step "fixtures cấu trúc: mỗi fixture phải đỏ đúng TAG"
 for pair in cfg_outside_rt:CFG build_rs:BUILDRS proc_macro_dep:PROCMACRO allow_disallowed:ALLOW-DISALLOWED allow_unsafe_elsewhere:ALLOW-UNSAFE \
   dup_allow_unsafe/vanta-rt:ALLOW-DUP dup_allow_macros/vanta-rt:ALLOW-DUP tl_outside_raw/vanta-rt:THREAD-LOCAL allow_macros_elsewhere/vanta-rt:ALLOW-DISALLOWED \
-  repr_c:REPR repr_align:REPR repr_c_late:REPR arch_intrinsic:ARCH arch_cfg_macro:ARCH arch_in_exempt/vanta-rt-real:ARCH; do
+  repr_c:REPR repr_align:REPR repr_c_late:REPR arch_intrinsic:ARCH arch_cfg_macro:ARCH arch_in_exempt/vanta-rt-real:ARCH arch_cfg_nested:ARCH; do
   n=${pair%%:*}; tag=${pair##*:}
   rc=0; out=$(../scripts/check-structure.sh "structure/$n") || rc=$?
   if [ "$rc" -eq 0 ]; then echo "FAIL: $n xanh (phải đỏ)"; exit 1; fi

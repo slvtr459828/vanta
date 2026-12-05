@@ -11,7 +11,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # Image ARM có thể thiếu rustup: cài nếu chưa có. `rustup show` để rust-toolchain.toml tự cài đúng phiên bản.
+      # Image ARM có thể thiếu rustup: cài nếu chưa có. `rustup toolchain install` cài đúng phiên bản của rust-toolchain.toml.
       - name: rustup
         run: |
           if ! command -v rustup >/dev/null; then
@@ -19,7 +19,7 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup show
+          rustup toolchain install || rustup show   # rustup >= 1.28 không tự cài; bản cũ hơn thì `show` tự cài
       - name: build vsim
         run: RUSTFLAGS="--cfg vanta_sim" cargo build --release -p vanta-sim-run --bin vsim
       - name: digests

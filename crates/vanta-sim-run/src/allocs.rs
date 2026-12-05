@@ -82,7 +82,7 @@ pub fn cmd_allocs(flags: &Flags) -> Result<u8, String> {
         );
     }
     let path = flags.str("--file").map_or_else(default_file, PathBuf::from);
-    let jobs = flags.num::<usize>("-j")?.unwrap_or(4);
+    let jobs = flags.jobs()?;
     let now = current(jobs)?;
     if current(1)? != now {
         println!("FAIL: bộ đếm alloc không tất định (-j1 khác -j{jobs})");

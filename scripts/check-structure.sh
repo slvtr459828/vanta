@@ -19,7 +19,7 @@ for d in "$@"; do
     [ -n "$hits" ] && fail CFG "cfg(vanta_sim) ngoài vanta-rt/vanta-rt-real: $hits"
   ;; esac
   # ARCH áp cho MỌI crate, kể cả miễn trừ (ADR-0013 A3/A4): phải đứng trước `continue` bên dưới.
-  hits=$(code_grep 'cfg(_attr|!)?\([^)]*\b(target_arch|target_endian|target_pointer_width|target_feature)\b|#\[target_feature|\b(core|std)::arch\b|is_[a-z0-9_]+_feature_detected' "$d")
+  hits=$(code_grep 'cfg(_attr|!)?\(.*\b(target_arch|target_endian|target_pointer_width|target_feature)\b|#\[target_feature|\b(core|std)::arch\b|is_[a-z0-9_]+_feature_detected' "$d")
   [ -n "$hits" ] && fail ARCH "rẽ nhánh theo kiến trúc/intrinsic (ADR-0013 A3/A4): $hits"
 
   # Ngưỡng kích thước (ADR-0013 K1), mọi crate kể cả miễn trừ nên đặt TRƯỚC `continue`. Đếm `wc -l`. Không phải ratchet:

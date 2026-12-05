@@ -92,6 +92,7 @@ Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong da
   bước aarch64 của `ci.sh` đỏ ở `cmp`.
 
 ## Lỗ hổng đã biết
+- **`REPR`/`ARCH` theo dòng**: grep từng dòng, nên attribute bị ngắt dòng (`#[cfg(\n target_arch = ..)]`, `#[repr(\n C)]`), code do macro sinh, và nhiều site `unsafe` trên cùng một dòng đều lọt. Lưới cuối: digest chéo kiến trúc (A6) và golden byte fixture (M1).
 - **Float literal suy luận**: `let x = 1.5; x > 0.0` không bị bắt (không có tên kiểu, không phải số học, không phải `==`). Chỉ phép toán số học, so sánh bằng, và chỗ viết tên `f32`/`f64` bị bắt.
 - **`UNIX_EPOCH`** là const: clippy không cấm được const. Chặn gián tiếp bằng cách cấm kiểu `SystemTime` và `Instant`.
 - **`rand::thread_rng`** nằm trong ban list nhưng chưa được kiểm (crate `rand` chưa là dependency, path không phân giải được, clippy im lặng). Xoá ngoại lệ trong `ci.sh` khi/nếu `rand` vào đồ thị (hiện `deny.toml` đã chặn nó).
