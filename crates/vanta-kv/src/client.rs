@@ -62,7 +62,10 @@ impl Client {
     }
 
     pub async fn begin(&self) -> Result<Transaction<'_>, Error> {
-        match self.px.call(&PxReq::Grv, RPC_TIMEOUT).await {
+        crash_point().await;
+        let res = self.px.call(&PxReq::Grv, RPC_TIMEOUT).await;
+        crash_point().await;
+        match res {
             Ok(PxResp::Grv(rv)) => Ok(Transaction {
                 client: self,
                 rv,
@@ -182,7 +185,10 @@ impl Transaction<'_> {
     }
 
     async fn storage(&self, req: StReq) -> Result<StResp, Error> {
-        match self.client.st.call(&req, RPC_TIMEOUT).await {
+        crash_point().await;
+        let res = self.client.st.call(&req, RPC_TIMEOUT).await;
+        crash_point().await;
+        match res {
             Ok(StResp::FutureVersion) => Err(Error::FutureVersion),
             Ok(r) => Ok(r),
             Err(RpcError::NotSent | RpcError::Unknown) => Err(Error::Reset),

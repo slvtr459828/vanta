@@ -129,7 +129,8 @@ impl Store {
     async fn handle(&self, q: StReq, bugs: BugFlags) -> StResp {
         // K4: bỏ chờ `applied >= rv`, đọc ngay phần đã áp (thiếu commit `<= rv` nếu storage đang tụt sau).
         let stale_ok = bugs.k4;
-        match q {
+        crash_point().await;
+        let resp = match q {
             StReq::Get { key, rv } => {
                 if !stale_ok && !self.wait_applied(rv).await {
                     return StResp::FutureVersion;
@@ -143,14 +144,19 @@ impl Store {
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
                 StResp::Range(self.range_at(&range, rv, limit))
             }
-        }
+        };
+        // Đã đọc xong, chưa trả lời: crash ở đây làm client thấy `Reset`.
+        crash_point().await;
+        resp
     }
 }
 
-/// Vòng kéo log. Mỗi batch nằm giữa hai điểm crash có nhãn (trước/sau áp): crash storage ở phase 05 rơi vào đây.
+/// Vòng kéo log. Không có điểm crash quanh `apply`: nó đồng bộ và state chỉ ở RAM, nên crash trước hay sau đều dẫn tới
+/// cùng một storage rỗng kéo lại từ log.
 async fn pull_loop(store: Rc<Store>, log: Addr) {
     let rpc = RpcClient::<LogReq, LogResp>::new(log);
     loop {
+        crash_point().await;
         let req = LogReq::Pull {
             from: store.applied(),
             max_bytes: PULL_BYTES,
@@ -158,9 +164,7 @@ async fn pull_loop(store: Rc<Store>, log: Addr) {
         match rpc.call(&req, RPC_TIMEOUT).await {
             Ok(LogResp::Batches { batches, .. }) => {
                 for (v, slices) in batches {
-                    crash_point().await;
                     store.apply(v, &slices);
-                    crash_point().await;
                 }
             }
             Ok(other) => panic!("storage: log trả {other:?} cho pull"),
