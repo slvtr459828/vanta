@@ -4,7 +4,7 @@
 - ADR-0015 V4–V6; brainstorm M1 mục "Quyết định đã chốt" 3; phase 03a (history, barrier, log).
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 2w
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 2w
 - Viết checker witness theo **thứ tự tuần tự `(cv, idx)`** và chứng minh nó có răng bằng nhiều loại vi phạm, không
   chỉ một. Kết thúc khi checker báo vi phạm trên hệ chưa có resolver và trên các đột biến K4, K5.
 

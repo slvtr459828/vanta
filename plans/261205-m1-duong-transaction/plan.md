@@ -27,7 +27,7 @@ Ngữ cảnh đã chốt: `../reports/brainstorm-261205-m1-duong-transaction.md`
 | 1 | Tài liệu, roadmap, ADR-0015, crate và lớp | Done | 2d | [phase-01](./phase-01-tai-lieu-crate.md) |
 | 2 | Codec, RPC framing, D2, trả nợ Net (gồm sửa framing M0) | Done | 3.5w | [phase-02](./phase-02-codec-rpc-d2.md) |
 | 3a | Đường đọc và commit không resolver, history, barrier | Done | 3w | [phase-03a](./phase-03a-duong-commit.md) |
-| 3b | Checker witness và fixture đột biến đầu tiên | Pending | 2w | [phase-03b](./phase-03b-checker-witness.md) |
+| 3b | Checker witness và fixture đột biến đầu tiên | Done | 2w | [phase-03b](./phase-03b-checker-witness.md) |
 | 4 | Resolver, range, `too_old` | Pending | 2w | [phase-04](./phase-04-resolver.md) |
 | 5 | Fault: crash storage/client, kết quả chưa biết, liveness | Pending | 2.5w | [phase-05](./phase-05-fault.md) |
 | 6 | Workload gate, catalog bug, cổng ra | Pending | 3w | [phase-06](./phase-06-workload-catalog-gate.md) |

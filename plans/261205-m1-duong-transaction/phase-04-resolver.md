@@ -43,6 +43,12 @@
   bị checker 03b bắt trong ≤ 10⁴ seed. K3 cần `kv-random` có `get_range` với `limit` cắt giữa và ghi chen vào key
   ngay ngoài kết quả: thêm chế độ "phantom" vào `kv-random` nếu tỷ lệ bắt thấp.
 - Đo tỷ lệ abort trong `kv-random`; ghi vào plan (không phải gate).
+- **Từ review phase 03b:**
+  - Bản đúng `kv-random` của 03b chỉ ghi mù/chỉ đọc. Phase này PHẢI bật lại mix đọc-ghi cho bản đúng (đổi RNG ⇒
+    tăng `SEED_EPOCH`). Nếu không, các đường replay `Before(cv, idx)` của transaction đọc-ghi, read-your-writes,
+    `clear_range` rồi `get_range` với `limit`, `Aborted("conflict")`, `Unknown` đã commit có đọc chỉ được phủ bởi unit
+    test, không seed nào chạy qua.
+  - Test chéo `client::scan_merged` với `witness::expected_range` (property test, cùng ngữ nghĩa nhưng viết độc lập).
 
 ## Related Code Files
 - Tạo: `crates/vanta-kv/src/resolver.rs` (step map + vai trò).
