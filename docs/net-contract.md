@@ -47,15 +47,25 @@ Tầng trên `Conn`; hiện thực: `crates/vanta-kv/src/rpc.rs`. Frame: `vanta_
   tín dụng (mục 4), reset, hay reply không giải mã được. Ánh xạ sang outcome của client: ADR-0015 V5.
 - **Một kết nối mỗi cặp process**, do task quản lý của `RpcClient` giữ; tái kết nối khi `Reset`/`Closed`/`Refused`. Mọi
   vòng retry `sleep(backoff)`: luỹ thừa từ `BACKOFF_BASE` tới `BACKOFF_CAP`, jitter đều trong `[d/2, d]` từ RNG app;
-  `BACKOFF_CAP` < timeout của mọi `call` (`call` assert). `connect` quá `CONNECT_TIMEOUT` bị bỏ rồi thử lại (đích mất
-  điện hay partition không bao giờ xong). Một `call` đã gửi mà cả timeout không nhận frame nào trên kết nối thì bỏ
-  kết nối (chết im lặng), lần sau đi đường tái kết nối.
+  timeout của mọi `call` PHẢI > `BACKOFF_CAP + CONNECT_TIMEOUT` (`call` assert; chu kỳ tái kết nối xấu nhất là một
+  `connect` treo `CONNECT_TIMEOUT` rồi ngủ `BACKOFF_CAP`). `connect` quá `CONNECT_TIMEOUT` bị bỏ rồi thử lại (đích mất
+  điện hay partition không bao giờ xong). Backoff chỉ về `BACKOFF_BASE` sau khi kết nối nhận được ít nhất một frame
+  hợp lệ: peer nhận rồi đóng ngay không kéo client về nhịp 1 ms. Drop `RpcClient` khi `connect` còn bay thì kết nối
+  vừa xong bị đóng ngay.
+- **Kết nối chết im lặng: watchdog mỗi kết nối** (task riêng, độc lập với mọi `call`, nên `call` bị huỷ không để lại
+  kết nối kẹt). Kết nối bị bỏ khi một `send` kẹt `STALL` (200 ms; peer không đọc), hoặc khi client đang nợ reply mà
+  không nhận frame nào trong `STALL`. Client im `PING_AFTER` (50 ms) thì gửi ping (frame kind `u16::MAX`, `corr_id`
+  0, payload rỗng; kind này dành riêng, `Message::decode` không thấy) và server trả lại từ reader, nên một call chờ
+  lâu (long-poll, reply giữ hàng giây) sống bình thường dù nhiều call ngắn hết hạn trên cùng client. Nhịp kiểm
+  `WATCH_TICK` 25 ms. Ngưỡng độc lập với timeout của `call`. Server cũng chạy watchdog (chỉ phần `send` kẹt, không
+  ping). Trade-off: một server bão hoà (reader chờ chỗ `MAX_INFLIGHT`) không trả được ping, client coi nó chết sau
+  `STALL`; một frame lớn hơn tốc độ mạng·`STALL` bị coi là kẹt. Xét lại khi M1 truyền frame cỡ MiB qua link chậm.
 - **Không deadlock tín dụng.** Mỗi kết nối có reader và writer là hai task; server spawn một handler mỗi request, không
-  dispatch inline; trần `MAX_INFLIGHT` request đang bay mỗi kết nối. Reader không bao giờ chờ writer.
+  dispatch inline; trần `MAX_INFLIGHT` request đang bay mỗi kết nối và `SERVE_MAX_INFLIGHT` (256) cho cả `serve` (handler của kết nối đã chết vẫn chạy, nên chỉ trần mỗi kết nối thì tổng không bị chặn khi client tái kết nối liên tục). Reader không bao giờ chờ writer (trừ khi hết chỗ ở hai trần).
 - **Thế hệ.** `corr_id` đơn điệu cho cả `RpcClient`, không reset khi tái kết nối. Bảng `corr_id -> oneshot` gắn thế hệ
   kết nối; frame mang `corr_id` của thế hệ khác bị bỏ và đếm (`stale_generation_frames`), reply tới sau khi `call` đã
   timeout bị bỏ và đếm (`late_replies`). Kết nối chết thì mọi `call` còn chờ trên nó nhận kết quả ngay.
-- Server không gỡ kết nối của peer chết im lặng (trade-off; xét lại khi client crash machine nhiều lần trong một run dài): task treo tới khi process server chết.
+- Server không gỡ kết nối của peer chết im lặng khi peer đó không nợ gì (trade-off: không có ping từ server; xét lại khi client crash machine nhiều lần trong một run dài): reader treo tới khi process server chết. Peer không đọc reply thì watchdog server bỏ kết nối.
 
 ## Topology, độ trễ, partition
 - `Cluster → Az → Machine → Process`; mỗi machine một đĩa. Điều khiển (task-side, `vanta_rt::sim`): `create_az`,

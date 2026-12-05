@@ -7,7 +7,13 @@
 //!   Mỗi kết nối có reader (task quản lý) và writer (task riêng); `call` chỉ đẩy frame vào hàng đợi của writer.
 //! - **Server** ([`serve`]): mỗi kết nối một reader + một writer; mỗi request một handler spawn riêng (không dispatch
 //!   inline: dispatch inline cộng backpressure 64 KiB của Net làm hai bên cùng chờ tín dụng và kẹt). Trần
-//!   `MAX_INFLIGHT` request đang bay mỗi kết nối.
+//!   `MAX_INFLIGHT` request đang bay mỗi kết nối và `SERVE_MAX_INFLIGHT` cho cả `serve` (handler của kết nối đã chết vẫn
+//!   chạy, nên trần mỗi kết nối không chặn được tổng khi client tái kết nối liên tục).
+//! - **Sống/chết của kết nối**: mỗi kết nối có một watchdog độc lập với mọi `call` (một `call` bị huỷ không để lại
+//!   kết nối kẹt). Chết khi (a) một `send` kẹt quá `STALL`, hoặc (b) client đang nợ reply mà không nhận frame nào
+//!   trong `STALL`. Giữa chừng, client im `PING_AFTER` thì gửi frame ping (kind `u16::MAX`, `corr_id` 0) và server
+//!   trả lại ngay từ reader, nên một call chờ lâu (long-poll) không bị nhầm là kết nối chết. Một server bão hoà
+//!   (reader chờ chỗ) không trả được ping: client coi nó chết sau `STALL`.
 //! - **Outcome** ([`RpcError`]): timeout là "chưa biết". `NotSent` CHỈ khi chưa byte nào của request được giao cho
 //!   `Conn::send` (nên thử lại luôn an toàn). Mọi trường hợp còn lại sau khi đã bắt đầu `send` là `Unknown`, kể cả
 //!   timeout khi `send` còn đang chờ tín dụng. Ánh xạ sang outcome của client: ADR-0015 V5.
@@ -29,11 +35,20 @@ use vanta_rt::{
 /// Số request đang bay tối đa mỗi kết nối (client: số `call` đang giữ chỗ; server: số handler đang chạy).
 pub const MAX_INFLIGHT: usize = 64;
 pub const BACKOFF_BASE: Duration = Duration::from_millis(1);
-/// Trần backoff. PHẢI nhỏ hơn timeout của mọi `call` (`call` assert), để một `call` luôn có cơ hội thấy ít nhất một
-/// lần tái kết nối trước khi hết hạn.
+/// Trần backoff. Timeout của mọi `call` PHẢI lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (`call` assert): một chu kỳ
+/// tái kết nối xấu nhất là một `connect` treo tới `CONNECT_TIMEOUT` rồi ngủ `BACKOFF_CAP`; ngắn hơn thì `call` có thể hết
+/// hạn mà chưa thấy lần thử nào kết thúc.
 pub const BACKOFF_CAP: Duration = Duration::from_millis(20);
 /// Một lần `connect` quá lâu (peer mất điện, partition) bị bỏ rồi thử lại: connect tới đích im lặng không bao giờ xong.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
+/// Trần handler đang chạy của cả một `serve`, mọi kết nối cộng lại.
+pub const SERVE_MAX_INFLIGHT: usize = 256;
+/// Nhịp watchdog, ngưỡng gửi ping, và ngưỡng coi kết nối chết (xem doc đầu file). Độc lập với timeout của `call`.
+const WATCH_TICK: Duration = Duration::from_millis(25);
+const PING_AFTER: Duration = Duration::from_millis(50);
+const STALL: Duration = Duration::from_millis(200);
+/// Kind dành riêng cho ping/pong mức transport; `Message::decode` không bao giờ thấy nó.
+const KIND_PING: u16 = u16::MAX;
 
 /// Message của một RPC: kiểu domain duy nhất, `kind` chọn biến thể trên dây.
 pub trait Message: Sized {
@@ -178,9 +193,25 @@ struct Out {
     ticket: Rc<Ticket>,
 }
 
+/// Dấu hiệu tiến triển của một kết nối, cho watchdog.
+#[derive(Default)]
+struct Progress {
+    /// Writer đang trong `Conn::send` (kẹt chờ tín dụng nếu peer không đọc).
+    sending: Cell<bool>,
+    /// Số `send` đã xong.
+    sent: Cell<u64>,
+    /// Số frame hợp lệ đã nhận (kể cả ping/pong).
+    received: Cell<u64>,
+}
+
 /// Writer của một kết nối (dùng chung client và server): lấy frame từ hàng đợi, `send` từng cái. Dừng khi hàng đợi
 /// đóng, `send` lỗi, hoặc `dead` nổ; luôn làm nổ `dead` khi thoát để reader cùng chết.
-async fn write_loop(conn: Rc<Conn>, mut rx: mpsc::Receiver<Out>, dead: Rc<Latch>) {
+async fn write_loop(
+    conn: Rc<Conn>,
+    mut rx: mpsc::Receiver<Out>,
+    dead: Rc<Latch>,
+    progress: Rc<Progress>,
+) {
     loop {
         let job = match select2(Box::pin(rx.recv()), Box::pin(dead.wait())).await {
             Either::Left(Some(j)) => j,
@@ -190,13 +221,65 @@ async fn write_loop(conn: Rc<Conn>, mut rx: mpsc::Receiver<Out>, dead: Rc<Latch>
             continue;
         }
         job.ticket.started.set(true);
+        progress.sending.set(true);
         let send = conn.send(IoBuf::from_slice(&job.frame));
-        match select2(Box::pin(send), Box::pin(dead.wait())).await {
-            Either::Left((Ok(()), _)) => {}
+        let done = select2(Box::pin(send), Box::pin(dead.wait())).await;
+        progress.sending.set(false);
+        match done {
+            Either::Left((Ok(()), _)) => progress.sent.set(progress.sent.get() + 1),
             _ => break,
         }
     }
     dead.fire();
+}
+
+/// Watchdog của một kết nối, một task, độc lập với mọi `call`. Làm nổ `dead` khi một `send` kẹt `STALL`, hoặc khi
+/// `owed()` (đang nợ reply) mà không nhận frame nào trong `STALL`; im `PING_AFTER` thì đẩy một ping (nếu có `ping`).
+/// Thoát khi `dead` nổ. Server dùng `owed = || false`, không ping: chỉ phát hiện `send` kẹt.
+async fn watchdog(
+    p: Rc<Progress>,
+    dead: Rc<Latch>,
+    ping: Option<mpsc::Sender<Out>>,
+    owed: impl Fn() -> bool,
+) {
+    let (mut sent, mut received) = (p.sent.get(), p.received.get());
+    let (mut stuck_for, mut silent_for, mut pinged) = (Duration::ZERO, Duration::ZERO, false);
+    loop {
+        if let Either::Right(()) = select2(Box::pin(sleep(WATCH_TICK)), Box::pin(dead.wait())).await
+        {
+            return;
+        }
+        if p.sent.get() != sent || !p.sending.get() {
+            sent = p.sent.get();
+            stuck_for = Duration::ZERO;
+        } else {
+            stuck_for = stuck_for + WATCH_TICK;
+        }
+        if p.received.get() != received || !owed() {
+            received = p.received.get();
+            (silent_for, pinged) = (Duration::ZERO, false);
+        } else {
+            silent_for = silent_for + WATCH_TICK;
+        }
+        if stuck_for >= STALL || silent_for >= STALL {
+            dead.fire();
+            return;
+        }
+        // Writer đang kẹt `send` thì ping chỉ xếp hàng sau nó: vô ích, để (a) xử lý.
+        if silent_for >= PING_AFTER && !pinged && !p.sending.get() {
+            let Some(tx) = &ping else { continue };
+            pinged = true;
+            let out = Out {
+                frame: encode_frame(KIND_PING, 0, &[]),
+                ticket: Rc::default(),
+            };
+            let sent_ping = select2(Box::pin(tx.send(out)), Box::pin(sleep(STALL))).await;
+            if !matches!(sent_ping, Either::Left(Ok(()))) {
+                dead.fire();
+                return;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- client
@@ -205,8 +288,7 @@ struct LiveConn {
     generation: u64,
     tx: mpsc::Sender<Out>,
     dead: Rc<Latch>,
-    /// Số frame đã nhận trên kết nối này: dấu hiệu peer còn sống (phát hiện kết nối chết im lặng).
-    frames_in: Cell<u64>,
+    progress: Rc<Progress>,
 }
 
 struct Entry<R> {
@@ -237,7 +319,8 @@ impl<R> Shared<R> {
 }
 
 /// Client tới một địa chỉ. `Q` là request, `R` là response. Không `Clone`: bọc `Rc` khi nhiều task dùng chung.
-/// Drop làm task quản lý và kết nối dừng.
+/// Drop làm task quản lý và kết nối dừng. Một call chờ lâu (long-poll) giữ một chỗ trong `MAX_INFLIGHT` suốt thời gian
+/// chờ: phase 03a nên dùng một `RpcClient` riêng cho `pull`.
 pub struct RpcClient<Q, R: 'static> {
     s: Rc<Shared<R>>,
     _q: PhantomData<fn(&Q)>,
@@ -267,11 +350,12 @@ impl<Q: Message, R: Message + 'static> RpcClient<Q, R> {
     }
 
     /// Gửi `req`, chờ reply tối đa `timeout` (tính cả thời gian chờ chỗ, chờ kết nối và chờ tín dụng `send`).
+    /// `timeout` phải lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (assert).
     /// `Err(NotSent)`: chưa byte nào được giao cho `send`. `Err(Unknown)`: mọi trường hợp còn lại.
     pub async fn call(&self, req: &Q, timeout: Duration) -> Result<R, RpcError> {
         assert!(
-            timeout > BACKOFF_CAP,
-            "RPC timeout phải lớn hơn BACKOFF_CAP (plan M1 phase 02)"
+            timeout > BACKOFF_CAP + CONNECT_TIMEOUT,
+            "RPC timeout phải lớn hơn BACKOFF_CAP + CONNECT_TIMEOUT (plan M1 phase 02)"
         );
         let s = &*self.s;
         let mut timer = Box::pin(sleep(timeout));
@@ -317,19 +401,10 @@ impl<Q: Message, R: Message + 'static> RpcClient<Q, R> {
             _ => return Err(RpcError::NotSent),
         }
 
-        let seen = conn.frames_in.get();
+        // Kết nối chết im lặng do watchdog lo (độc lập với `call`), không phải việc của timeout ở đây.
         match select2(orx, &mut timer).await {
             Either::Left(Ok(r)) => r,
-            Either::Left(Err(_)) => Err(ticket.settle()),
-            Either::Right(()) => {
-                let e = ticket.settle();
-                // Đã gửi mà cả một timeout không nhận được frame nào trên kết nối này: coi như chết im lặng
-                // (peer mất điện, hoặc tin bị kẹt mãi), bỏ kết nối để lần tới đi đường tái kết nối.
-                if e == RpcError::Unknown && conn.frames_in.get() == seen {
-                    conn.dead.fire();
-                }
-                Err(e)
-            }
+            Either::Left(Err(_)) | Either::Right(()) => Err(ticket.settle()),
         }
     }
 }
@@ -371,8 +446,10 @@ async fn run_client<R: Message + 'static>(s: Rc<Shared<R>>) {
         )
         .await;
         if let Either::Left(Ok(conn)) = connect {
-            attempt = 0;
-            run_conn(&s, conn).await;
+            // Backoff chỉ về 0 khi peer đã nói chuyện: peer nhận rồi đóng ngay không được kéo ta về nhịp 1 ms.
+            if run_conn(&s, conn).await {
+                attempt = 0;
+            }
         }
         let pause = backoff(attempt);
         attempt = attempt.saturating_add(1);
@@ -380,8 +457,13 @@ async fn run_client<R: Message + 'static>(s: Rc<Shared<R>>) {
     }
 }
 
-/// Một kết nối từ lúc lên tới lúc chết. Task này là reader; writer là task riêng.
-async fn run_conn<R: Message + 'static>(s: &Rc<Shared<R>>, conn: Conn) {
+/// Một kết nối từ lúc lên tới lúc chết. Task này là reader; writer và watchdog là task riêng. `true` nếu peer đã gửi
+/// ít nhất một frame hợp lệ.
+async fn run_conn<R: Message + 'static>(s: &Rc<Shared<R>>, conn: Conn) -> bool {
+    // `RpcClient` đã bị drop trong lúc `connect` còn bay: không dựng gì, `conn` rớt ở đây là đóng.
+    if s.closed.is_set() {
+        return false;
+    }
     let generation = s.next_generation.get();
     s.next_generation.set(generation + 1);
     s.bump(|t| t.connections += 1);
@@ -391,10 +473,30 @@ async fn run_conn<R: Message + 'static>(s: &Rc<Shared<R>>, conn: Conn) {
         generation,
         tx,
         dead: Rc::new(Latch::new()),
-        frames_in: Cell::new(0),
+        progress: Rc::default(),
     });
     // `Err(Dead)`: process chết; reader dưới đây cũng sẽ không chạy được nữa.
-    let _ = spawn(write_loop(Rc::clone(&conn), rx, Rc::clone(&live.dead)));
+    let _ = spawn(write_loop(
+        Rc::clone(&conn),
+        rx,
+        Rc::clone(&live.dead),
+        Rc::clone(&live.progress),
+    ));
+    let owed = {
+        let s = Rc::clone(s);
+        move || {
+            s.pending
+                .borrow()
+                .values()
+                .any(|e| e.generation == generation)
+        }
+    };
+    let _ = spawn(watchdog(
+        Rc::clone(&live.progress),
+        Rc::clone(&live.dead),
+        Some(live.tx.clone()),
+        owed,
+    ));
     *s.live.borrow_mut() = Some(Rc::clone(&live));
     s.up.notify_waiters();
 
@@ -403,6 +505,7 @@ async fn run_conn<R: Message + 'static>(s: &Rc<Shared<R>>, conn: Conn) {
     live.dead.fire();
     s.live.borrow_mut().take();
     fail_gen(s, generation);
+    live.progress.received.get() > 0
 }
 
 async fn read_loop<R: Message>(s: &Shared<R>, conn: &Conn, live: &LiveConn) {
@@ -429,7 +532,10 @@ async fn read_loop<R: Message>(s: &Shared<R>, conn: &Conn, live: &LiveConn) {
 
 /// Giao một frame cho `call` đang chờ. `false` = frame hỏng giao thức: đóng kết nối.
 fn dispatch<R: Message>(s: &Shared<R>, live: &LiveConn, f: &Frame<'_>) -> bool {
-    live.frames_in.set(live.frames_in.get() + 1);
+    live.progress.received.set(live.progress.received.get() + 1);
+    if f.kind == KIND_PING {
+        return true;
+    }
     let entry = {
         let mut p = s.pending.borrow_mut();
         let Some(generation) = p.get(&f.corr_id).map(|e| e.generation) else {
@@ -485,10 +591,11 @@ where
     F: Future<Output = R> + 'static,
 {
     let handler = Rc::new(handler);
+    let global = Gate::new(SERVE_MAX_INFLIGHT);
     loop {
         match listener.accept().await {
             Ok(conn) => {
-                let _ = spawn(serve_conn(conn, Rc::clone(&handler)));
+                let _ = spawn(serve_conn(conn, Rc::clone(&handler), Rc::clone(&global)));
             }
             Err(IoError::Dead) => return,
             // Lỗi accept khác (real: hết fd...): không quay vòng không ngủ.
@@ -497,7 +604,7 @@ where
     }
 }
 
-async fn serve_conn<Q, R, H, F>(conn: Conn, handler: Rc<H>)
+async fn serve_conn<Q, R, H, F>(conn: Conn, handler: Rc<H>, global: Rc<Gate>)
 where
     Q: Message + 'static,
     R: Message + 'static,
@@ -507,7 +614,19 @@ where
     let conn = Rc::new(conn);
     let dead = Rc::new(Latch::new());
     let (tx, rx) = mpsc::channel::<Out>(MAX_INFLIGHT);
-    let _ = spawn(write_loop(Rc::clone(&conn), rx, Rc::clone(&dead)));
+    let progress = Rc::new(Progress::default());
+    let _ = spawn(write_loop(
+        Rc::clone(&conn),
+        rx,
+        Rc::clone(&dead),
+        Rc::clone(&progress),
+    ));
+    let _ = spawn(watchdog(
+        Rc::clone(&progress),
+        Rc::clone(&dead),
+        None,
+        || false,
+    ));
     let gate = Gate::new(MAX_INFLIGHT);
     let mut fr = FrameReader::new();
     'conn: loop {
@@ -519,14 +638,35 @@ where
         loop {
             let (corr, req) = match fr.pop() {
                 Ok(None) => break,
-                Ok(Some(f)) => match decode_message::<Q>(&f) {
-                    Ok(q) => (f.corr_id, q),
-                    Err(_) => break 'conn,
-                },
+                Ok(Some(f)) => {
+                    progress.received.set(progress.received.get() + 1);
+                    if f.kind == KIND_PING {
+                        // Trả lời từ reader để long-poll của client không bị coi là chết; spawn để reader không
+                        // chặn khi hàng đợi của writer đầy.
+                        let (tx, dead) = (tx.clone(), Rc::clone(&dead));
+                        let _ = spawn(async move {
+                            let out = Out {
+                                frame: encode_frame(KIND_PING, 0, &[]),
+                                ticket: Rc::default(),
+                            };
+                            let _ = select2(Box::pin(tx.send(out)), Box::pin(dead.wait())).await;
+                        });
+                        continue;
+                    }
+                    match decode_message::<Q>(&f) {
+                        Ok(q) => (f.corr_id, q),
+                        Err(_) => break 'conn,
+                    }
+                }
                 Err(_) => break 'conn,
             };
             let Either::Left(permit) =
                 select2(Box::pin(gate.acquire()), Box::pin(dead.wait())).await
+            else {
+                break 'conn;
+            };
+            let Either::Left(global_permit) =
+                select2(Box::pin(global.acquire()), Box::pin(dead.wait())).await
             else {
                 break 'conn;
             };
@@ -538,7 +678,7 @@ where
                     ticket: Rc::default(),
                 };
                 let _ = tx.send(out).await;
-                drop(permit);
+                drop((permit, global_permit));
             });
         }
     }
@@ -586,7 +726,7 @@ mod tests {
             generation,
             tx: mpsc::channel(1).0,
             dead: Rc::new(Latch::new()),
-            frames_in: Cell::new(0),
+            progress: Rc::default(),
         }
     }
 

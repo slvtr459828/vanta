@@ -2,14 +2,14 @@
 //! real: TCP chia/gộp tuỳ ý); CI chạy nó ở build thường bằng `cargo test -p vanta-kv --test rpc`. Các test còn lại
 //! cần fault/crash của sim: ở build thường mỗi test tự bỏ qua (cùng cách của `vanta-workload/tests`, vì `vanta-kv`
 //! không được chứa `cfg(vanta_sim)`).
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 
 use vanta_io::codec::{DecodeError, Reader, Writer};
 use vanta_kv::rpc::{BACKOFF_CAP, Message, RpcClient, RpcError, serve};
 use vanta_rt::sim::{self, AzId, FaultConfig, FaultKind, create_machine, spawn_process_on};
-use vanta_rt::sync::oneshot;
+use vanta_rt::sync::{Either, oneshot, select2};
 use vanta_rt::{
     Config, Duration, IoError, Listener, MachineId, ProcessId, Runtime, SIM_BACKEND, Stream, net,
     sleep, spawn, spawn_in,
@@ -322,7 +322,7 @@ fn server_crash_and_restart_reconnects() {
                 for i in 0..120u64 {
                     let mut req = msg(i, 32);
                     req.delay_ms = 2;
-                    let r = c.call(&req, ms(40)).await;
+                    let r = c.call(&req, ms(80)).await;
                     l.borrow_mut().push((i, r, vanta_rt::now()));
                     sleep(ms(2)).await;
                 }
@@ -330,7 +330,7 @@ fn server_crash_and_restart_reconnects() {
             });
             sleep(ms(80)).await;
             sim::crash_process(sp).expect("root alive");
-            sleep(ms(40)).await;
+            sleep(ms(120)).await; // dài hơn timeout của call: call trong lúc chết phải hết hạn
             vanta_rt::restart(sp).expect("root alive");
             assert_eq!(start_server(sp).await.expect("server back"), port);
             let stats = client.await.expect("client done");
@@ -492,20 +492,22 @@ fn late_reply_after_timeout_is_dropped_and_counted() {
                     let (tx, rx) = oneshot::channel();
                     spawn(async move {
                         let mut req = msg(1_000, 8);
-                        req.delay_ms = 60;
-                        let _ = tx.send(c.call(&req, ms(30)).await);
+                        req.delay_ms = 120;
+                        let _ = tx.send(c.call(&req, ms(80)).await);
                     })
                     .expect("alive");
                     rx
                 };
                 let mut fast_ok = 0;
                 for i in 0..20 {
-                    if c.call(&msg(i, 8), ms(50)).await == Ok(msg(i, 8)) {
+                    if c.call(&msg(i, 8), ms(100)).await == Ok(msg(i, 8)) {
                         fast_ok += 1;
                     }
                     sleep(ms(5)).await;
                 }
-                (slow.await.expect("done"), fast_ok, c.stats())
+                let slow = slow.await.expect("done");
+                sleep(ms(100)).await; // reply muộn (120 ms) tới trước khi đọc số liệu
+                (slow, fast_ok, c.stats())
             })
             .await
             .expect("client done")
@@ -516,4 +518,218 @@ fn late_reply_after_timeout_is_dropped_and_counted() {
         assert_eq!(stats.late_replies, 1, "seed {seed}: {stats:?}");
         assert_eq!(stats.connections, 1, "seed {seed}: kết nối không được bỏ");
     }
+}
+
+// ---------------------------------------------------------------- sim: sống/chết của kết nối (review M1 phase 02)
+
+/// Server nhận kết nối rồi không bao giờ đọc. Call A vào buffer gửi, call B kẹt chờ tín dụng rồi bị HUỶ (drop future,
+/// không phải timeout của `call`): writer vẫn kẹt trong `send`. Không call nào còn sống để phát hiện; watchdog của
+/// kết nối phải bỏ nó và tái kết nối, nếu không mọi call sau đó là `NotSent` mãi mãi.
+#[test]
+fn connection_stuck_after_cancelled_call_is_dropped_and_replaced() {
+    if !SIM_BACKEND {
+        return;
+    }
+    let out = run(1, async move {
+        let (m, sp, cp) = topo();
+        spawn_in(sp, async {
+            let (l, _) = listen_any();
+            let c = l.accept().await.expect("accept");
+            sleep(Duration::from_secs(60)).await; // giữ kết nối, không đọc
+            drop(c);
+        })
+        .expect("alive");
+        sleep(ms(1)).await;
+        on(cp, async move {
+            let c = Rc::new(RpcClient::<Msg, Msg>::new((m, 38000)));
+            while c.stats().connections == 0 {
+                sleep(ms(1)).await;
+            }
+            let a = Rc::clone(&c);
+            spawn(async move {
+                let _ = a.call(&msg(1, 100 * 1024), Duration::from_secs(5)).await;
+            })
+            .expect("alive");
+            sleep(ms(1)).await;
+            let cancelled = select2(
+                Box::pin(c.call(&msg(2, 100 * 1024), Duration::from_secs(5))),
+                Box::pin(sleep(ms(30))),
+            )
+            .await;
+            assert!(matches!(cancelled, Either::Right(())));
+            sleep(Duration::from_secs(1)).await;
+            c.stats().connections
+        })
+        .await
+        .expect("client done")
+    });
+    assert!(
+        out.value >= 2,
+        "kết nối kẹt không bị bỏ: {} kết nối",
+        out.value
+    );
+}
+
+/// Drop `RpcClient` khi `net::connect` còn đang bay: kết nối vừa xong không được rò (server phải thấy nó đóng).
+#[test]
+fn dropping_client_while_connect_is_in_flight_closes_the_connection() {
+    if !SIM_BACKEND {
+        return;
+    }
+    let out = run(1, async move {
+        let (m, sp, cp) = topo();
+        let seen = on(sp, async {
+            let (l, _) = listen_any();
+            let c = l.accept().await.expect("accept");
+            match select2(Box::pin(c.recv()), Box::pin(sleep(ms(200)))).await {
+                Either::Left(r) => r.is_err(),
+                Either::Right(()) => false,
+            }
+        });
+        sleep(ms(1)).await;
+        on(cp, async move {
+            let c = RpcClient::<Msg, Msg>::new((m, 38000));
+            sleep(Duration::from_micros(50)).await;
+            drop(c);
+        })
+        .await
+        .expect("client done");
+        seen.await.expect("server done")
+    });
+    assert!(out.value, "kết nối của client đã bị drop vẫn mở");
+}
+
+/// Long-poll: một call chờ reply lâu (server giữ reply) trong khi nhiều call ngắn hết hạn trên cùng client. Call dài
+/// vẫn nhận reply trên đúng kết nối đó: timeout của call ngắn không được giết kết nối.
+#[test]
+fn long_call_survives_many_short_calls_timing_out() {
+    if !SIM_BACKEND {
+        return;
+    }
+    let out = run(1, async move {
+        let (m, sp, cp) = topo();
+        let port = start_server(sp).await.expect("server up");
+        on(cp, async move {
+            let c = Rc::new(RpcClient::<Msg, Msg>::new((m, port)));
+            let long = {
+                let c = Rc::clone(&c);
+                let (tx, rx) = oneshot::channel();
+                spawn(async move {
+                    let mut req = msg(1_000, 8);
+                    req.delay_ms = 1500;
+                    let _ = tx.send(c.call(&req, Duration::from_secs(3)).await);
+                })
+                .expect("alive");
+                rx
+            };
+            for i in 0..18 {
+                let mut req = msg(i, 8);
+                req.delay_ms = 2000;
+                let r = c.call(&req, ms(80)).await;
+                assert_eq!(r, Err(RpcError::Unknown));
+            }
+            (long.await.expect("done"), c.stats().connections)
+        })
+        .await
+        .expect("client done")
+    });
+    let (long, conns) = out.value;
+    assert_eq!(
+        long,
+        Ok(Msg {
+            delay_ms: 0,
+            ..msg(1_000, 8)
+        })
+    );
+    assert_eq!(conns, 1, "call ngắn hết hạn đã giết kết nối");
+}
+
+/// Trần handler đang chạy tính cho CẢ `serve`, không mỗi kết nối: client chết rồi tái kết nối không làm tổng handler
+/// vượt trần. Sáu client lần lượt gửi 64 request chậm rồi bị crash; handler của kết nối đã chết vẫn đang chạy.
+#[test]
+fn server_inflight_cap_is_shared_across_connections() {
+    if !SIM_BACKEND {
+        return;
+    }
+    // Trần toàn `serve` ghi cứng ở đây để test không đi theo hằng số của code.
+    const CAP: u32 = 256;
+    let out = run(1, async move {
+        let (m, sp, _) = topo();
+        let (cur, peak) = (Rc::new(Cell::new(0u32)), Rc::new(Cell::new(0u32)));
+        let (tx, rx) = oneshot::channel();
+        let (c2, p2) = (Rc::clone(&cur), Rc::clone(&peak));
+        spawn_in(sp, async move {
+            let (l, port) = listen_any();
+            let _ = tx.send(port);
+            serve(l, move |q: Msg| {
+                let (cur, peak) = (Rc::clone(&c2), Rc::clone(&p2));
+                async move {
+                    cur.set(cur.get() + 1);
+                    peak.set(peak.get().max(cur.get()));
+                    sleep(ms(400)).await;
+                    cur.set(cur.get() - 1);
+                    q
+                }
+            })
+            .await;
+        })
+        .expect("alive");
+        let port = rx.await.expect("server up");
+        for round in 0..6u64 {
+            let cp = spawn_process_on(create_machine(AzId(0)).expect("root alive")).expect("up");
+            let reqs: Vec<Msg> = (0..64).map(|i| msg(round * 100 + i, 8)).collect();
+            let _client = on(cp, async move {
+                let c = Rc::new(RpcClient::<Msg, Msg>::new((m, port)));
+                call_all(&c, reqs, Duration::from_secs(5)).await
+            });
+            sleep(ms(30)).await;
+            sim::crash_process(cp).expect("root alive");
+        }
+        sleep(Duration::from_secs(1)).await;
+        peak.get()
+    });
+    assert!(
+        out.value <= CAP,
+        "{} handler cùng lúc, trần toàn serve là {CAP}",
+        out.value
+    );
+}
+
+/// Peer nhận rồi đóng ngay: không tái kết nối mỗi ~1 ms. Backoff chỉ về 0 sau khi nhận một frame hợp lệ.
+#[test]
+fn peer_that_accepts_then_closes_does_not_reset_backoff() {
+    if !SIM_BACKEND {
+        return;
+    }
+    let out = run(1, async move {
+        let (m, sp, cp) = topo();
+        spawn_in(sp, async {
+            let (l, _) = listen_any();
+            while let Ok(c) = l.accept().await {
+                drop(c);
+            }
+        })
+        .expect("alive");
+        sleep(ms(1)).await;
+        on(cp, async move {
+            let c = RpcClient::<Msg, Msg>::new((m, 38000));
+            sleep(Duration::from_secs(1)).await;
+            c.stats().connect_attempts
+        })
+        .await
+        .expect("client done")
+    });
+    // Trần backoff 20 ms, jitter [10, 20] ms: ~70 lần/giây; 150 chừa dư. Không về 0 thì ~600.
+    assert!(out.value <= 150, "{} lần kết nối trong 1 s", out.value);
+}
+
+/// Timeout phải lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT`, nếu không một `call` có thể hết hạn giữa chừng một lần
+/// `connect` treo mà chưa thấy lần tái kết nối nào.
+#[test]
+#[should_panic(expected = "BACKOFF_CAP + CONNECT_TIMEOUT")]
+fn call_timeout_not_above_backoff_plus_connect_is_rejected() {
+    run(1, async move {
+        let c = RpcClient::<Msg, Msg>::new((MachineId(0), 38000));
+        let _ = c.call(&msg(1, 1), ms(60)).await;
+    });
 }
