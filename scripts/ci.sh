@@ -58,6 +58,8 @@ step "buggify!() là hằng false ở bản không-sim"
 "${ENV_CARGO[@]}" cargo test -p vanta-rt --test buggify_off -q
 step "semantics chung trên backend thật (cùng file chạy ở sim trong bước trên). ASAN/kill9: scripts/asan.sh, scripts/kill9.sh (ngoài CI)"
 "${ENV_CARGO[@]}" cargo test -p vanta-rt --test semantics -q
+step "RPC framing trên backend thật (cùng file tests/rpc.rs chạy đủ ở sim trong bước harness; ở đây các test cần sim tự bỏ qua)"
+"${ENV_CARGO[@]}" cargo test -p vanta-kv --test rpc -q
 
 step "clippy (thường, -D warnings)"
 "${ENV_CARGO[@]}" cargo clippy --workspace --all-targets -q -- -D warnings

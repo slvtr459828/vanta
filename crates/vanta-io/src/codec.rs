@@ -20,6 +20,8 @@ pub enum DecodeError {
     BadCrc,
     /// Epoch của frame khác `FORMAT_EPOCH`.
     BadEpoch(u16),
+    /// `kind` của frame không thuộc message nào mà bên nhận hiểu (do `Message::decode` của tầng trên trả).
+    BadKind(u16),
 }
 
 impl fmt::Display for DecodeError {
@@ -30,6 +32,7 @@ impl fmt::Display for DecodeError {
             DecodeError::BadLen(n) => write!(f, "frame length {n} out of range"),
             DecodeError::BadCrc => f.write_str("crc mismatch"),
             DecodeError::BadEpoch(e) => write!(f, "format epoch {e}, expected {FORMAT_EPOCH}"),
+            DecodeError::BadKind(k) => write!(f, "unknown message kind {k}"),
         }
     }
 }
