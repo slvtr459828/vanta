@@ -202,28 +202,34 @@ Kết luận: 2/2 bug bị bắt trong 10^5 seed (mục tiêu tham chiếu >= 50
   bao giờ lỗi (không RST) nên primary không connect lại sau khi peer restart, và mọi push sau đó timeout.
 - Cả hai ghi nhận trên bản sao tại thời điểm viết; điểm crash của register nếu đổi ở `register.rs` không áp cho `hidden_register.rs`.
 
-## Đường transaction M1 (phase 03b)
+## Đường transaction M1 (phase 03b, 04)
 
-`kv-random` chạy 3 client (~1350 txn/seed không fault, ~1275 có fault) trên đường commit M1; `check` là witness (`crates/vanta-workload/src/witness.rs`,
-kiểm theo thứ tự tuần tự `(cv, idx)`: xem đầu tệp). Bản đúng chỉ chạy ghi mù và chỉ đọc vì hệ chưa có resolver (phase 04). Ba fixture CỐ Ý fail
+`kv-random` chạy 3 client (~1310 txn/seed không fault, ~1240 có fault) trên đường commit M1 (client -> proxy -> sequencer -> resolver -> log -> storage); `check` là witness (`crates/vanta-workload/src/witness.rs`,
+kiểm theo thứ tự tuần tự `(cv, idx)`: xem đầu tệp). Từ phase 04 bản đúng chạy cả ba kiểu transaction (ghi mù, chỉ đọc, trộn đọc-ghi trên 16 key chung) vì đã có resolver. Năm fixture CỐ Ý fail
 (`golden = false`, không vào CI, `BugFlags` runtime trong `vanta-kv`, mặc định tắt). Đo `vsim run --workload <tên> --seeds 0..N -j 8`, release,
-`--cfg vanta_sim`, swarm mặc định; `p` và median/p95 theo công thức đầu file. Cổng phase 03b: `kv-noresolver` bắt trong <= 10^3 seed, `kv-k4`/`kv-k5` trong <= 10^4.
+`--cfg vanta_sim`, swarm mặc định; `p` và median/p95 theo công thức đầu file. Cổng: `kv-noresolver` bắt trong <= 10^3 seed, các fixture còn lại trong <= 10^4. Số bảng dưới đo sau phase 04 (mix đọc-ghi, resolver, `SEED_EPOCH` 7).
 
 | Workload | Bug | Cơ chế | Loại | p | median | p95 | Seed fail đầu |
 |---|---|---|---|---|---|---|---|
-| `kv-noresolver` | không resolver | hệ hiện tại + transaction đọc-ghi trộn: hai transaction đọc cùng snapshot rồi cùng ghi, lost update/write skew; witness thấy đọc khác trạng thái ngay trước `(cv, idx)` | safety | 100% (N=10^3) | ~1 | ~1 | 0 |
-| `kv-k4` | K4 | storage trả đọc khi `applied < rv` thay vì chờ: đọc tại `rv` thiếu commit `<= rv` khi storage tụt sau log (trễ/partition log↔storage) | safety | 64.97% | ~1 | ~5 | 0 |
-| `kv-k5` | K5 | proxy ack client và đặt `committed_version` ngay khi gửi `append`; append lỗi/timeout thì bỏ nội dung batch (thay bằng batch rỗng cùng `(prev, v)` để chuỗi version liền): client thấy `Committed` mà log không có | safety | 40.55% | ~2 | ~7 | 1 |
+| `kv-noresolver` | không resolver | proxy bỏ qua resolver (`BugFlags::no_resolver`), mọi transaction được chấp nhận: hai transaction đọc cùng snapshot rồi cùng ghi, lost update/write skew; witness thấy đọc khác trạng thái ngay trước `(cv, idx)` | safety | 100% | ~1 | ~1 | 0 |
+| `kv-k1` | K1 | resolver bỏ kiểm read range (`BugFlags::k1`): chỉ còn `TooOld`, mọi transaction khác được chấp nhận, kể cả khi write ở version `> rv` giao read range; cùng triệu chứng với không resolver nhưng sai ở resolver, không ở proxy | safety | 100% | ~1 | ~1 | 0 |
+| `kv-k3` | K3 | client mở sai biên read range của `get_range` bị `limit` cắt: `[begin, key_cuối)` thay vì `[begin, key_cuối\0)` (`BugFlags::k3`); transaction khác ghi đè đúng key cuối thì resolver không thấy xung đột | safety | 37.64% | ~2 | ~8 | 0 |
+| `kv-k4` | K4 | storage trả đọc khi `applied < rv` thay vì chờ: đọc tại `rv` thiếu commit `<= rv` khi storage tụt sau log (trễ/partition log↔storage) | safety | 64.82% | ~1 | ~5 | 0 |
+| `kv-k5` | K5 | proxy ack client và đặt `committed_version` ngay khi gửi `append`; append lỗi/timeout thì bỏ nội dung batch (thay bằng batch rỗng cùng `(prev, v)` để chuỗi version liền): client thấy `Committed` mà log không có | safety | 40.56% | ~2 | ~7 | 1 |
 
-Không fault (`--faults off`, N=10^3): `kv-noresolver` 1000/1000; `kv-k4` 1/1000 (seed 738: race tự nhiên storage tụt sau GRV); `kv-k5` 0/1000. Nên K5 đúng như đã dự đoán là
-cần fault đường proxy↔log (rớt kết nối/partition làm lần `append` đầu lỗi), swarm mặc định đã đủ (40%), không cần tăng fault cho riêng fixture; K4 không cần fault nhưng fault làm nó thường
-xuyên hơn 650 lần. `vsim repro` cho cùng verdict và digest (test `each_mutant_is_caught_by_the_witness_and_repro_is_identical`, `crates/vanta-workload/tests/kv.rs`).
+Không fault (`--faults off`, N=10^3): `kv-noresolver` 1000/1000; `kv-k1` 1000/1000; `kv-k3` 371/1000 (không cần fault: chỉ cần hai client tranh một key cuối của range bị `limit` cắt, nên K3 không phụ thuộc fault, 37,1% so với 37,6% có fault); `kv-k4` 0/1000
+(sau khi mix đổi, race tự nhiên không còn xảy ra trong 10^3 seed; trước phase 04 là 1/1000); `kv-k5` 0/1000. K5 cần fault đường proxy↔log (rớt kết nối/partition làm lần `append` đầu lỗi) và swarm mặc định đã đủ, không cần tăng fault cho riêng fixture.
+`vsim repro` cho cùng verdict và digest (test `each_mutant_is_caught_by_the_witness_and_repro_is_identical`, `crates/vanta-workload/tests/kv.rs`).
 
-Bản đúng `kv-random`: 10^4 seed sạch với `--faults off` và 10^4 seed sạch với fault bật (swarm mặc định; không crash vì phase 03a chưa có recovery). Thông điệp mẫu:
-- K5: `txn 81 (client 1) committed at (653124, 0) but the log has None` (Bước 0);
-- K4: `txn 619 (client 1) op 0: get_range(k06..k12, limit 1) returned [], expected [k09=618.0] in the snapshot at rv 4932781`;
-- không resolver: `txn 63 (client 1) op 3: get_range(k08..k11, limit 3) returned [], expected [k10=62.2] in the state just before (463183, 0)`.
+K3 không cần chế độ "phantom" riêng: p đo được 37,64% ở mix hiện tại (`get_range` có `limit` 1..5 trên 16 key, ba client ghi chen), cao hơn nhiều so với ngưỡng cổng; chỉ thêm chế độ đó nếu mix đổi làm p tụt dưới ~1%.
+
+Bản đúng `kv-random`: 10^4 seed sạch với `--faults off` và 10^4 seed sạch với fault bật (swarm mặc định; không crash vì chưa có recovery). Thông điệp mẫu (seed đầu của mỗi fixture):
+- K5: `txn 13 (client 2) committed at (162647, 0) but the log has None` (Bước 0);
+- K4: `txn 878 (client 2) op 0: get(k13) returned none, expected 876.2 in the snapshot at rv 7402260`;
+- không resolver: `txn 40 (client 0) op 1: get_range(k03..k13, limit 3) returned [k04=36.1, k06=38.0, k08=40.0], expected [k08=40.0] in the state just before (327814, 0)`;
+- K1: `txn 27 (client 2) op 0: get_range(k01..k13, limit 5) returned [k09=22.3], expected [k09=26.2] in the state just before (206695, 0)`;
+- K3: `txn 213 (client 2) op 0: get_range(k07..k14, limit 2) returned [k08=212.3, k09=212.2], expected [k08=212.3] in the state just before (1798597, 1)` (transaction khác đã ghi/xoá `k09` sau `rv`, nhưng read range bị cắt ở `k09` nên resolver không thấy xung đột).
 
 Ghi chú:
 - K5 ở dạng "bỏ batch hẳn" làm sequencer cấp `prev` của batch kế thủng chuỗi (`AppendGap`, proxy panic): panic là lỗi khác với lỗi checker cần chứng minh, nên batch bị bỏ được thay bằng batch rỗng.
-- `kv-noresolver` bị bắt ở 100% seed vì 3 client, 16 khoá, ~1350 txn/seed gần như chắc chắn có ít nhất một cặp đọc-ghi chồng nhau; không phải dấu hiệu checker báo bừa (bản đúng 20000/20000 sạch, và mỗi ca vi phạm của test đơn vị có ca pass đối xứng).
+- `kv-noresolver` và `kv-k1` bị bắt ở 100% seed vì 3 client, 16 khoá, ~1300 txn/seed (~1/3 là transaction trộn) gần như chắc chắn có ít nhất một cặp đọc-ghi chồng nhau; không phải dấu hiệu checker báo bừa (bản đúng 20000/20000 sạch, và mỗi ca vi phạm của test đơn vị có ca pass đối xứng).

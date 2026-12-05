@@ -8,7 +8,9 @@
 //! (`golden = false`, không vào CI), mỗi cái chứng minh witness có răng:
 //! - `NORESOLVER` (`kv-noresolver`): proxy bỏ qua resolver (`BugFlags::no_resolver`) ⇒ lost update/write skew;
 //! - `K4` (`kv-k4`): storage trả đọc khi `applied < rv` (`BugFlags::k4`);
-//! - `K5` (`kv-k5`): proxy ack trước khi log nhận, append lỗi thì bỏ batch (`BugFlags::k5`).
+//! - `K5` (`kv-k5`): proxy ack trước khi log nhận, append lỗi thì bỏ batch (`BugFlags::k5`);
+//! - `K1` (`kv-k1`): resolver bỏ kiểm read range (`BugFlags::k1`);
+//! - `K3` (`kv-k3`): client mở sai biên read range của `get_range` bị `limit` cắt, thiếu key cuối (`BugFlags::k3`).
 //!
 //! # Topology
 //! Sequencer, proxy, log, storage, resolver mỗi vai trò một machine, rải trên 3 AZ; mỗi client một machine. Mọi machine và
@@ -46,6 +48,8 @@ pub const OK: u8 = 0;
 pub const NORESOLVER: u8 = 1;
 pub const K4: u8 = 2;
 pub const K5: u8 = 3;
+pub const K1: u8 = 4;
+pub const K3: u8 = 5;
 
 /// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
 pub struct KvRandom<const BUG: u8>;
@@ -149,8 +153,8 @@ async fn one_txn(rec: &Recorder, cl: &Client, cid: u8) {
     rec.finish(idx, outcome);
 }
 
-async fn client_loop(rec: Rc<Recorder>, cid: u8, px: Addr, st: Addr) {
-    let cl = Client::new(px, st);
+async fn client_loop(rec: Rc<Recorder>, cid: u8, px: Addr, st: Addr, bugs: BugFlags) {
+    let cl = Client::new(px, st).with_bugs(bugs);
     loop {
         // Nghỉ 10..30 ms: ~1000 transaction mỗi seed với 3 client trong 10 s giả lập.
         sleep(Duration::from_millis(10 + below(21))).await;
@@ -277,6 +281,8 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         NORESOLVER => "kv-noresolver",
         K4 => "kv-k4",
         K5 => "kv-k5",
+        K1 => "kv-k1",
+        K3 => "kv-k3",
         _ => "kv-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
@@ -296,15 +302,16 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         let bugs = BugFlags {
             k4: BUG == K4,
             k5: BUG == K5,
+            k1: BUG == K1,
+            k3: BUG == K3,
             no_resolver: BUG == NORESOLVER,
-            ..BugFlags::default()
         };
         let (px, st, lg, mut procs) = spawn_roles(&machines, bugs);
         let rec = Rc::new(Recorder::default());
         let mut clients = Vec::new();
         for cid in 0..CLIENTS {
             let pc = spawn_process_on(machines[5 + usize::from(cid)]).expect("up");
-            spawn_in(pc, client_loop(Rc::clone(&rec), cid, px, st)).expect("alive");
+            spawn_in(pc, client_loop(Rc::clone(&rec), cid, px, st, bugs)).expect("alive");
             clients.push(pc);
         }
         procs.extend(&clients);

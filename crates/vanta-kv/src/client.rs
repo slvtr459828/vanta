@@ -14,7 +14,7 @@ use vanta_rt::Addr;
 use crate::msg::{PxReq, PxResp, StReq, StResp};
 use crate::rpc::{RpcClient, RpcError};
 use crate::types::{Key, KeyRange, Mutation, TxnSlice, Value, Version, key_after};
-use crate::{RPC_TIMEOUT, crash_point};
+use crate::{BugFlags, RPC_TIMEOUT, crash_point};
 
 /// Trần kích thước một transaction (write set + conflict range, byte xấp xỉ): giữ batch nhỏ hơn trần frame 4 MiB.
 pub const MAX_TXN_BYTES: usize = 16 * 1024;
@@ -42,6 +42,7 @@ pub enum Error {
 pub struct Client {
     px: RpcClient<PxReq, PxResp>,
     st: RpcClient<StReq, StResp>,
+    bugs: BugFlags,
 }
 
 impl Client {
@@ -50,7 +51,14 @@ impl Client {
         Client {
             px: RpcClient::new(proxy),
             st: RpcClient::new(storage),
+            bugs: BugFlags::default(),
         }
+    }
+
+    /// Bật cờ đột biến của client (chỉ `k3`), cho fixture của checker.
+    pub fn with_bugs(mut self, bugs: BugFlags) -> Self {
+        self.bugs = bugs;
+        self
     }
 
     pub async fn begin(&self) -> Result<Transaction<'_>, Error> {
@@ -221,7 +229,13 @@ impl Transaction<'_> {
         })
         .await;
         match scanned {
-            Ok((rows, read)) => {
+            Ok((rows, mut read)) => {
+                // K3 (đột biến): read range của `get_range` bị `limit` cắt mở sai biên, thiếu chính key cuối đã trả.
+                if self.client.bugs.k3
+                    && let Some((last, _)) = rows.last().filter(|_| rows.len() == limit)
+                {
+                    read = KeyRange::new(read.begin, last.clone());
+                }
                 self.add_read_conflict_range(read);
                 Ok(rows)
             }

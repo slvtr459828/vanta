@@ -21,7 +21,13 @@ fn correct_kv_random_is_clean() {
 
 /// (workload, seed fail thấp nhất đo ở 10^4 seed). Nếu fixture thôi bị bắt ở seed đó thì test đỏ: một thay đổi sim, fault,
 /// workload hay checker đã đổi tần suất bắt và cần đo lại.
-const BUGS: [(&str, u64); 3] = [("kv-noresolver", 0), ("kv-k4", 0), ("kv-k5", 1)];
+const BUGS: [(&str, u64); 5] = [
+    ("kv-noresolver", 0),
+    ("kv-k1", 0),
+    ("kv-k3", 0),
+    ("kv-k4", 0),
+    ("kv-k5", 1),
+];
 
 #[test]
 fn each_mutant_is_caught_by_the_witness_and_repro_is_identical() {

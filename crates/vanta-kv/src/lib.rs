@@ -26,6 +26,9 @@ pub struct BugFlags {
     pub k5: bool,
     /// Resolver bỏ kiểm read range (K1, phase 04): chỉ còn `TooOld`, mọi transaction khác được chấp nhận.
     pub k1: bool,
+    /// Client mở sai biên read range của `get_range` bị `limit` cắt: `[begin, key_cuối)` thay vì `[begin, key_cuối\0)`
+    /// (K3, phase 04), nên ghi đè đúng key cuối không bị coi là xung đột (phantom/lost update).
+    pub k3: bool,
     /// Proxy bỏ qua resolver, chấp nhận mọi transaction (phase 04): không có serializability cho transaction đọc-ghi.
     pub no_resolver: bool,
 }
