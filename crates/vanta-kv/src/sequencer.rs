@@ -1,0 +1,78 @@
+//! Sequencer: cấp chuỗi version `(prev, v)` (ADR-0015 V1). Một process, một bản, không crash ở M1.
+//!
+//! `v = max(prev + 1, now_µs)` theo đồng hồ của chính nó: thứ tự chỉ do sequencer quyết (đơn điệu nhờ `max`), đồng
+//! hồ chỉ chọn độ lớn của `v`. `get_version(req_id)` nhớ cấp phát gần nhất và trả lại đúng cặp đó cho `req_id` trùng:
+//! đó là retry của một lần hỏi mà reply bị mất. Chỉ cần nhớ MỘT cấp phát vì proxy chỉ có một batch đang bay (V2) và
+//! chỉ hỏi `req_id` mới sau khi batch trước đã được log ack.
+use std::cell::Cell;
+use std::rc::Rc;
+
+use vanta_rt::{Listener, now};
+
+use crate::msg::{SeqReq, SeqResp};
+use crate::rpc::serve;
+use crate::types::Version;
+
+#[derive(Default)]
+pub struct Sequencer {
+    last: Cell<Version>,
+    /// `(req_id, prev, v)` của lần cấp phát gần nhất.
+    memo: Cell<Option<(u64, Version, Version)>>,
+}
+
+impl Sequencer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `now_us`: giờ cục bộ của sequencer, µs. Hàm thuần theo trạng thái nên test được không cần runtime.
+    pub fn get_version(&self, req_id: u64, now_us: u64) -> SeqResp {
+        if let Some((id, prev, v)) = self.memo.get()
+            && id == req_id
+        {
+            return SeqResp { prev, v };
+        }
+        let prev = self.last.get();
+        let v = (prev + 1).max(now_us);
+        self.last.set(v);
+        self.memo.set(Some((req_id, prev, v)));
+        SeqResp { prev, v }
+    }
+}
+
+/// Phục vụ `get_version` trên `listener` cho tới khi process chết.
+pub async fn run(listener: Listener) {
+    let seq = Rc::new(Sequencer::new());
+    serve(listener, move |q: SeqReq| {
+        let seq = Rc::clone(&seq);
+        async move { seq.get_version(q.req_id, now().as_nanos() / 1_000) }
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_is_gapless_and_monotonic_even_when_the_clock_goes_back() {
+        let s = Sequencer::new();
+        let a = s.get_version(1, 1_000);
+        assert_eq!((a.prev, a.v), (0, 1_000));
+        // Đồng hồ lùi (lệch/trôi): version vẫn tăng đúng 1.
+        let b = s.get_version(2, 10);
+        assert_eq!((b.prev, b.v), (1_000, 1_001));
+        let c = s.get_version(3, 5_000);
+        assert_eq!((c.prev, c.v), (1_001, 5_000));
+    }
+
+    #[test]
+    fn retry_with_the_same_req_id_gets_the_same_pair() {
+        let s = Sequencer::new();
+        let a = s.get_version(7, 100);
+        assert_eq!(s.get_version(7, 999), a);
+        assert_eq!(s.get_version(7, 5_000), a);
+        let b = s.get_version(8, 200);
+        assert_eq!(b.prev, a.v);
+    }
+}
