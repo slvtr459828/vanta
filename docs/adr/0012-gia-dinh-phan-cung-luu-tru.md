@@ -12,7 +12,7 @@
 3. Các write đang bay **hoàn tất theo thứ tự bất kỳ**. Chỉ `sync` mới tạo barrier.
 4. Lỗi `fsync` là **lỗi chết**: process crash, và khi khởi động lại phải đọc lại từ trạng thái bền vững (theo bài học fsyncgate).
 5. Filesystem: chỉ hỗ trợ **ext4 hoặc xfs** trên block device thật. Không hỗ trợ tmpfs, overlayfs, hay filesystem mạng.
-6. Nền tảng: chỉ **x86_64 Linux ≥ 6.1**.
+6. Nền tảng: chỉ **x86_64 Linux ≥ 6.1**. Các luật giữ cho việc port sau này không phải đổi kiến trúc nằm ở ADR-0013.
 
 ## Ngoài mô hình (sim không bắt được)
 - Firmware nói dối về FLUSH.
@@ -24,7 +24,7 @@ Những lỗi này được giảm thiểu bằng checksum end-to-end, so sánh 
 
 ## Trade-off
 - **Giá phải trả:**
-  - Không chạy được trên macOS hoặc aarch64.
+  - Không hỗ trợ triển khai trên macOS hoặc aarch64 (sim được kiểm digest chéo aarch64 trên GitHub CI, ADR-0013 A6).
   - 512B làm tăng số trường hợp torn write mà engine phải xử lý, so với giả định 4K.
 - **Xét lại khi:**
   - cần triển khai trên ARM;

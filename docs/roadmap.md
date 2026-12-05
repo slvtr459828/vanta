@@ -34,6 +34,7 @@ Plan chi tiết: `plans/261205-m0-runtime-simulator/plan.md`.
 - **API:** KV với `get`, `get_range`, `set`, `clear_range`, `commit`, và read/write conflict range tường minh.
 - **Checker:** kiểm tra strict serializability trên history, kiểu Elle. Workload: bank transfer (bảo toàn tổng), write-skew probe, register.
 - **Cổng ra:** 10⁶ seed sạch. Khi resolver bị cố tình tiêm bug (bỏ kiểm tra read range), checker phải bắt được. Checker phát triển từ checker brute-force của M0.
+- **Cổng ra (ADR-0013 D2):** mọi format có golden byte fixture và `FORMAT_EPOCH`; decode toàn phần được kiểm trong sim; `golden/allocs.txt` có workload M1.
 - **KHÔNG làm:** replicate, persist, SQL.
 
 ## M2 — Phân tán + recovery theo epoch

@@ -19,3 +19,4 @@ Template: [`0000-template.md`](0000-template.md)
 | [0010](0010-pgwire-tu-viet-o-gateway.md) | PostgreSQL wire protocol tự viết ở gateway | Accepted |
 | [0011](0011-rpc-tu-viet-khong-grpc.md) | RPC framed tự viết, không gRPC | Accepted |
 | [0012](0012-gia-dinh-phan-cung-luu-tru.md) | Giả định phần cứng lưu trữ: FLUSH/FUA, nguyên tử 512B, ext4/xfs, x86_64 | Accepted |
+| [0013](0013-kien-truc-trung-lap-va-duong-du-lieu.md) | Kiến trúc trung lập nền tảng và đường dữ liệu ngắn (A1–A6, D1–D3, K1) | Accepted |
