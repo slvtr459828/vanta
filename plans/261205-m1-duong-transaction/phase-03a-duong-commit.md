@@ -4,7 +4,7 @@
 - ADR-0005, 0007, 0014 L1, 0015 V1–V6 (phase 01); brainstorm M1 mục "Quyết định đã chốt" 3.
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 3w
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 3w
 - Dựng đầy đủ đường đọc và đường commit, **trừ resolver** (proxy coi mọi transaction là không xung đột), cùng việc
   ghi history và ground truth. Checker là việc của phase 03b. Phase này kết thúc khi `kv-random` ghi mù/chỉ đọc chạy
   sạch và chuỗi version sống sót qua mất reply và partition proxy↔log.

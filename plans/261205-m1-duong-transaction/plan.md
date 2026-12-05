@@ -26,7 +26,7 @@ Ngữ cảnh đã chốt: `../reports/brainstorm-261205-m1-duong-transaction.md`
 | 0 | Spike đo chi phí seed (code bỏ đi) | Done | 4d | [phase-00](./phase-00-spike-chi-phi-seed.md) |
 | 1 | Tài liệu, roadmap, ADR-0015, crate và lớp | Done | 2d | [phase-01](./phase-01-tai-lieu-crate.md) |
 | 2 | Codec, RPC framing, D2, trả nợ Net (gồm sửa framing M0) | Done | 3.5w | [phase-02](./phase-02-codec-rpc-d2.md) |
-| 3a | Đường đọc và commit không resolver, history, barrier | Pending | 3w | [phase-03a](./phase-03a-duong-commit.md) |
+| 3a | Đường đọc và commit không resolver, history, barrier | Done | 3w | [phase-03a](./phase-03a-duong-commit.md) |
 | 3b | Checker witness và fixture đột biến đầu tiên | Pending | 2w | [phase-03b](./phase-03b-checker-witness.md) |
 | 4 | Resolver, range, `too_old` | Pending | 2w | [phase-04](./phase-04-resolver.md) |
 | 5 | Fault: crash storage/client, kết quả chưa biết, liveness | Pending | 2.5w | [phase-05](./phase-05-fault.md) |
@@ -95,6 +95,7 @@ Dòng 5 ms: 236 517 event/seed, 219 715 alloc/seed, checker 1,6% chi phí chạy
   hơn partition dài nhất.
 - PR: 10⁴ seed `kv-random` + 10³ mỗi workload còn lại. Gate: 10⁶ mỗi workload (≈ 55–70 CPU-giờ cho 4 workload).
   Nếu phase 03a/05 đo > 100 ms/seed ở 1000 txn thì giảm về 10⁵ theo bảng M0, không bỏ gate.
+- Đo lại sau 03a: `kv-random` ≈ 42 ms/seed ở ~1330 txn (31,7 µs/txn, 1,5× spike), trong kế hoạch.
 - Ngân sách checker ≤ 10% chi phí chạy (≤ 5 µs/txn); > 20% thì xem lại.
 - C1: 10⁴ seed chỉ ≈ 18 lần trùng crash∧partition. Phase 05 phải cho workload chủ động crash storage trong lúc
   partition proxy↔log thay vì chờ swarm, để C1 bắt được trong ≤ 10⁵ seed.

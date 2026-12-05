@@ -39,6 +39,14 @@
   `--faults off`.
 - **Ground truth:** sau heal, barrier rồi kéo log (V6, phase 03a), rồi chạy witness. Ít nhất một seed cố định phủ ca
   "transaction Unknown có batch đang retry lúc heal".
+- **Còn lại từ review phase 03a:**
+  - `client_loop` hiện tái dùng `cid` cho client thay thế (marker `\xff/w/<cid>` và trường `client` của history
+    trùng client cũ). Phải cấp `cid` mới, nếu không witness trộn thứ tự chương trình của hai client.
+  - Handler `commit` của proxy chờ `orx` không hạn: khi core kẹt trong vòng retry `append`, mỗi commit giữ một slot
+    `SERVE_MAX_INFLIGHT` (256). Partition dài hơn swarm hiện tại (2,5 s) có thể nghẽn cả GRV. Cho handler một hạn
+    (client đằng nào cũng ghi `Unknown` sau `RPC_TIMEOUT`).
+  - `crash_point` quanh `store.apply` không thêm gì vì `apply` đồng bộ và state chỉ ở RAM; đừng đếm chúng là điểm
+    crash có ý nghĩa khi đọc coverage.
 - Coverage: ≥ N lần chạm cho mỗi loại fault áp dụng (process crash, latency tail, conn drop, partition sym/asym, heal,
   partition blocked, rechunk), ≥ 10 **điểm crash có nhãn** của vai trò (phase 03a); báo cả `crash_untracked` để gate
   không xanh nhờ vài điểm trong `rpc.rs`.
