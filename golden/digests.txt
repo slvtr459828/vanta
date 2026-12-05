@@ -1,6 +1,6 @@
 # Golden digest (vsim golden). Dòng: <workload> <seed> <digest>. KHÔNG sửa tay.
 # Digest đổi có chủ ý: tăng SEED_EPOCH (crates/vanta-rt/src/exec/mod.rs) rồi `vsim golden --update`.
-epoch 9
+epoch 10
 codec-fuzz 0 0xeaaf6d88477358bc
 codec-fuzz 1 0x9ebf4187412117c6
 codec-fuzz 2 0xa0dbf25bedc5c472
@@ -61,26 +61,26 @@ durablelog 16 0x163cabe99026a8a1
 durablelog 17 0xc56136d11baeeaba
 durablelog 18 0x184453488baa8889
 durablelog 19 0x4fb4a22f602e3dbf
-kv-random 0 0x04383b27f4695d53
-kv-random 1 0xae6bf67c37f24df3
-kv-random 2 0x8c8bc957dafba2a3
-kv-random 3 0x2561b4cdca4be5bb
-kv-random 4 0xf2d7c68f3bc9372a
-kv-random 5 0x167069607bdc0e48
-kv-random 6 0x2cac04d6e345c264
-kv-random 7 0x1b99a5b409521534
-kv-random 8 0xda54f1369b5eeea5
-kv-random 9 0x9c981adabb56cc4c
-kv-random 10 0x17f25a833ea85d3d
-kv-random 11 0x66cd31a737eeca30
-kv-random 12 0x54b38d2c756d406a
-kv-random 13 0xca25c4737577f3b4
-kv-random 14 0x2077c22632614afe
-kv-random 15 0xa8557dc044405751
-kv-random 16 0x18244472bb83bc17
-kv-random 17 0xb457928c799edc81
-kv-random 18 0x03028e7c08c5630b
-kv-random 19 0x18852ee78af8df0b
+kv-random 0 0x5a8958c05dbe311a
+kv-random 1 0x63f97449758605cb
+kv-random 2 0xde1848c2b77afc3c
+kv-random 3 0x2e0eb3c2a430cc1b
+kv-random 4 0x22a0a1018835d6ca
+kv-random 5 0x1e0bea55469a7f10
+kv-random 6 0x0c9168f582ee67a4
+kv-random 7 0xffb381afbed7208d
+kv-random 8 0x8ecb2cd66e942600
+kv-random 9 0x45154913d9b06e4b
+kv-random 10 0x622d72a08026742e
+kv-random 11 0x72e3c37c144222fc
+kv-random 12 0xf612143e96c15852
+kv-random 13 0x6e9f6ef4575ebba6
+kv-random 14 0x6c6deebd5626efa0
+kv-random 15 0xae5e041597d246b2
+kv-random 16 0x597aad7807348076
+kv-random 17 0xfbc60a96da52d811
+kv-random 18 0x50ea754811a146b6
+kv-random 19 0x807d4892723853a3
 register 0 0x9321d20d5c073a16
 register 1 0xe1dbea901dfb06e8
 register 2 0x94094e1223cec6b9
