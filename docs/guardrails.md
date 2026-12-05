@@ -54,6 +54,11 @@ Mỗi mục trong `clippy.toml` có mặt trong `guardrail-fixtures/coverage`; C
 
 Thêm/sửa một mục `clippy.toml`: sửa luôn `guardrail-fixtures/coverage/src/lib.rs`. Đổi cây dependency: `scripts/check-features.sh --update` rồi review diff.
 
+## Kiểm kê unsafe/atomic (ADR-0013 A5)
+`docs/unsafe-inventory.txt` liệt kê số site `unsafe`/`Atomic*`/`Ordering::*`/`static mut` theo từng tệp (mọi crate, kể cả miễn trừ; `crates/*/src` và `crates/*/tests`; bỏ dòng comment). `scripts/check-inventory.sh` (ci.sh, có tự kiểm) đỏ với `FAIL[INVENTORY]` khi số site của một tệp lệch danh sách. Thêm hay bớt site có chủ ý: chạy `scripts/check-inventory.sh --update`, review diff của file. Không sửa file tay.
+
+Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong danh sách: `Ordering` đã đủ mạnh chưa, có ngầm giả định TSO không. Đếm theo tệp, nên thêm một site và bớt một site trong cùng tệp thì vẫn xanh (tệp vẫn nằm trong checklist). Script không phân tích ngữ nghĩa.
+
 ## Lỗ hổng đã biết
 - **Float literal suy luận**: `let x = 1.5; x > 0.0` không bị bắt (không có tên kiểu, không phải số học, không phải `==`). Chỉ phép toán số học, so sánh bằng, và chỗ viết tên `f32`/`f64` bị bắt.
 - **`UNIX_EPOCH`** là const: clippy không cấm được const. Chặn gián tiếp bằng cách cấm kiểu `SystemTime` và `Instant`.

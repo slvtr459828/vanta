@@ -69,6 +69,9 @@ test "$(readlink guardrail-fixtures/clippy.toml)" = ../clippy.toml
 step "cấu trúc: cfg(vanta_sim), allow, forbid(unsafe), build.rs, proc-macro, crate ngoài"
 scripts/check-structure.sh crates/*
 
+step "kiểm kê unsafe/atomic (docs/unsafe-inventory.txt)"
+scripts/check-inventory.sh
+
 step "cargo deny (bans, licenses, sources)"
 cargo deny --log-level error check bans licenses sources
 

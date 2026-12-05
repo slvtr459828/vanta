@@ -1,0 +1,4 @@
+# <tệp> <số site>   — sinh bằng scripts/check-inventory.sh --update; KHÔNG sửa tay.
+crates/vanta-rt-real/src/lib.rs 6
+crates/vanta-rt-real/src/reactor.rs 2
+crates/vanta-rt/src/exec/raw.rs 13
