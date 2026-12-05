@@ -1,7 +1,7 @@
 # Phase 01 — Tài liệu, roadmap, ADR-0015, crate và lớp
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 2d
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 2d
 - Đưa các quyết định của brainstorm và red-team vào tài liệu có thẩm quyền **trước** khi viết code (mọi quyết định
   chạm format message phải chốt ở đây, vì phase 02/03 sẽ khoá chúng bằng golden fixture). Dựng khung crate để lưới K1
   chạy ngay từ commit đầu.

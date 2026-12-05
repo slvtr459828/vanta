@@ -1,7 +1,7 @@
 ---
 title: "M1 — Đường transaction (không replicate, không recovery)"
 description: "Sequencer, commit proxy (kiêm GRV), resolver, log và storage trong RAM, mỗi vai trò một process sim qua Net và RPC tự viết; API KV strict serializable; checker witness theo version; codec có khoá (ADR-0013 D2)."
-status: pending
+status: in-progress
 priority: P1
 effort: 18-22w
 branch: main
@@ -23,8 +23,8 @@ Ngữ cảnh đã chốt: `../reports/brainstorm-261205-m1-duong-transaction.md`
 
 | # | Phase | Status | Effort | Link |
 |---|---|---|---|---|
-| 0 | Spike đo chi phí seed (code bỏ đi) | Pending | 4d | [phase-00](./phase-00-spike-chi-phi-seed.md) |
-| 1 | Tài liệu, roadmap, ADR-0015, crate và lớp | Pending | 2d | [phase-01](./phase-01-tai-lieu-crate.md) |
+| 0 | Spike đo chi phí seed (code bỏ đi) | Done | 4d | [phase-00](./phase-00-spike-chi-phi-seed.md) |
+| 1 | Tài liệu, roadmap, ADR-0015, crate và lớp | Done | 2d | [phase-01](./phase-01-tai-lieu-crate.md) |
 | 2 | Codec, RPC framing, D2, trả nợ Net (gồm sửa framing M0) | Pending | 3.5w | [phase-02](./phase-02-codec-rpc-d2.md) |
 | 3a | Đường đọc và commit không resolver, history, barrier | Pending | 3w | [phase-03a](./phase-03a-duong-commit.md) |
 | 3b | Checker witness và fixture đột biến đầu tiên | Pending | 2w | [phase-03b](./phase-03b-checker-witness.md) |
@@ -69,6 +69,37 @@ K4, K5: checker có răng với nhiều loại lỗi trước khi resolver tồn
 ## Dependencies
 - M0 đã đóng (executor, `Net`, fault, harness, `Workload`, digest, baseline alloc).
 - ADR-0013 (A1–A6, D1–D3, K1) đã có lưới bắt.
+
+## Số đo spike (phase 00, 2026-12-05)
+Máy: i7-10510U, 4 core / 8 thread. Release `--cfg vanta_sim`, 10 s giả lập/seed, swarm fault bật, trung vị 7 lần.
+Spike: 5 vai trò server + 3 client trên 6 machine, 3 AZ; message giả, resolver chỉ point key, checker giả
+(sort `(cv, idx)` + replay `BTreeMap`); storage crash 3–5 lần/seed, kéo lại từ 0.
+
+| Khoảng nghỉ giữa txn | txn/seed | poll/seed | ms/seed | µs/txn |
+|---|---|---|---|---|
+| 50 ms | 475 | 12 399 | 10,1 | 21 |
+| 20 ms | 936 | 23 869 | 20,3 | 22 |
+| 5 ms | 1 849 | 45 830 | 47,4 | 26 |
+| 0 | 2 909 | 65 094 | 63,1 | 22 |
+
+Dòng 5 ms: 236 517 event/seed, 219 715 alloc/seed, checker 1,6% chi phí chạy; p99 87 ms, max 133 ms.
+- Chi phí tuyến tính theo txn (~1 µs/poll như M0), gần như không phụ thuộc `FAULT_WINDOW`. Replay storage < 10%.
+- P(storage crash rơi vào lúc partition proxy↔log mở) ≈ 0,19%/seed (1 trong ~535) với `Driver` hiện có; chỉ 7,6%
+  seed có ≥ 3 crash storage.
+- Giới hạn: máy dùng chung (±15% lúc rảnh, ×2–3 lúc tải); thiếu codec, resolver range/`too_old`, client thật,
+  witness thật, crash client. Hệ số an toàn: ×2 kế hoạch, ×3 xấu.
+
+**Đã chốt** (đo lại sau phase 03a và 05; gate dùng số phase 05):
+- ~1000 txn/seed (3 client, nghỉ ~20 ms) ⇒ kế hoạch 40–60 ms/seed.
+- `FAULT_WINDOW` = 10 s: partition phải dài hơn timeout RPC thì đường retry mới bị chạm. Timeout RPC M1 phải nhỏ
+  hơn partition dài nhất.
+- PR: 10⁴ seed `kv-random` + 10³ mỗi workload còn lại. Gate: 10⁶ mỗi workload (≈ 55–70 CPU-giờ cho 4 workload).
+  Nếu phase 03a/05 đo > 100 ms/seed ở 1000 txn thì giảm về 10⁵ theo bảng M0, không bỏ gate.
+- Ngân sách checker ≤ 10% chi phí chạy (≤ 5 µs/txn); > 20% thì xem lại.
+- C1: 10⁴ seed chỉ ≈ 18 lần trùng crash∧partition. Phase 05 phải cho workload chủ động crash storage trong lúc
+  partition proxy↔log thay vì chờ swarm, để C1 bắt được trong ≤ 10⁵ seed.
+- Coverage "crash storage" đếm crash thật của workload (workload restart ngay trong `on_event`), không dựa vào
+  `Driver` (0,63 crash/seed).
 
 ## Red Team Review
 Ngày 2026-12-05. 4 reviewer song song (Protocol Correctness, Assumption Destroyer, Failure Mode, Scope & Estimate);

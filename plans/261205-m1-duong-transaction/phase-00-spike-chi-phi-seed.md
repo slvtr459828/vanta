@@ -1,7 +1,7 @@
 # Phase 00 — Spike đo chi phí seed (code bỏ đi)
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 4d
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 4d
 - Mục đích: có số thật trước khi chốt số seed của gate và ước lượng. M0 đo smoke ≈ 1 ms/seed. M1 có 6+ process,
   RPC, history dài và checker, nên có thể nặng hơn 10–50 lần.
 
