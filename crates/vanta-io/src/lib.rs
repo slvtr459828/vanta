@@ -7,6 +7,7 @@
 
 pub mod codec;
 pub mod crc32c;
+pub mod frame;
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
