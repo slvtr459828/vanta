@@ -5,7 +5,7 @@
   `crates/vanta-rt/src/sim/faults.rs` (`Driver`, `Targets`).
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 2.5w
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 2.5w
 - Bật mô hình lỗi M1 trên `kv-random` và sửa mọi chỗ hệ thống gãy.
 
 ## Key Insights
@@ -52,8 +52,11 @@
   panic. M1 không crash resolver (như proxy, sequencer, log); nếu phase này đổi điều đó thì phải thiết kế khôi phục
   resolver (ví dụ khởi tạo `last` từ log, coi mọi read trước đó là `TooOld`) trước.
 - Coverage: ≥ N lần chạm cho mỗi loại fault áp dụng (process crash, latency tail, conn drop, partition sym/asym, heal,
-  partition blocked, rechunk), ≥ 10 **điểm crash có nhãn** của vai trò (phase 03a); báo cả `crash_untracked` để gate
-  không xanh nhờ vài điểm trong `rpc.rs`.
+  partition blocked, rechunk), ≥ 9 **điểm crash có nhãn** của vai trò (phase 03a), mỗi điểm ≥ 10 hit trên 10⁴ seed;
+  báo cả `crash_untracked` để gate không xanh nhờ vài điểm trong `rpc.rs`. Ngưỡng hạ từ 10 về 9 khi implement: mọi
+  `await` còn lại của client/storage hoặc nằm quanh `store.apply` đồng bộ (cố ý bỏ, review 03a W4) hoặc cho cùng kết
+  quả với một điểm đã có; thêm điểm thứ 10 chỉ để đủ số là điểm vô nghĩa. Xét lại khi vai trò có bước chuyển trạng
+  thái mới.
 
 ## Related Code Files
 - Sửa: `crates/vanta-kv/src/{storage,client,proxy,log,rpc}.rs`, `crates/vanta-workload/src/kv_random.rs`,
@@ -73,3 +76,12 @@
   thức sau golden fixture tốn kém (tăng `FORMAT_EPOCH`).
 - Client đọc từ storage vừa restart với `applied` thấp ⇒ chờ lâu, timeout ⇒ abort nhiều. Không phải lỗi an toàn,
   chỉ đo tỷ lệ.
+
+## Kết quả
+- Commit f6cb183 … 2d23d1e. `kv-random` 10⁴ seed fault bật sạch với `--liveness-k 3`; soak 10⁵ sạch; determinism
+  10⁴ seed khớp; `scripts/ci.sh` xanh.
+- Cổng crash: 9 điểm `crash_point()` lấy từ source, hit thấp nhất 33/10⁴ seed (sau khi `STEP` 20 → 200 µs,
+  `SEED_EPOCH` 11).
+- Còn lại cho phase 06: p fixture trong `docs/bug-catalog.md` đo ở `SEED_EPOCH` 10 (`STEP` 20 µs), phải đo lại khi
+  làm ablation; bộ đếm tần suất crash∧partition của `chaos` chưa có (cần thêm trường vào `SeedReport`), con số 8–9%
+  là đo tay.

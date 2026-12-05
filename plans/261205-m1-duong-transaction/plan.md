@@ -29,7 +29,7 @@ Ngữ cảnh đã chốt: `../reports/brainstorm-261205-m1-duong-transaction.md`
 | 3a | Đường đọc và commit không resolver, history, barrier | Done | 3w | [phase-03a](./phase-03a-duong-commit.md) |
 | 3b | Checker witness và fixture đột biến đầu tiên | Done | 2w | [phase-03b](./phase-03b-checker-witness.md) |
 | 4 | Resolver, range, `too_old` | Done | 2w | [phase-04](./phase-04-resolver.md) |
-| 5 | Fault: crash storage/client, kết quả chưa biết, liveness | Pending | 2.5w | [phase-05](./phase-05-fault.md) |
+| 5 | Fault: crash storage/client, kết quả chưa biết, liveness | Done | 2.5w | [phase-05](./phase-05-fault.md) |
 | 6 | Workload gate, catalog bug, cổng ra | Pending | 3w | [phase-06](./phase-06-workload-catalog-gate.md) |
 
 Tổng ≈ 17w, cộng khoảng 25% dự phòng, thành 18–22w (red-team mục 15: 12–16w không đáng tin so với M0 12–15w;
