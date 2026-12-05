@@ -103,6 +103,14 @@ Dòng 5 ms: 236 517 event/seed, 219 715 alloc/seed, checker 1,6% chi phí chạy
   và ≈ 5% so với nền 31,7 µs/txn của lần đo yên tĩnh ở 03a. Trong ngân sách (≤ 5 µs/txn, ≤ 10%). `vsim run` 400 seed
   `-j8` lúc tải: median 160 ms/seed không fault, 175 ms/seed có fault (nền yên tĩnh trước 03b: 76 ms/seed); polls/seed
   48 466 và 46 983. 10^4 seed bản đúng pass cả hai chế độ.
+- Đo lại sau 04 (resolver, mix đọc-ghi tranh chấp, `SEED_EPOCH` 7; `-j8`, máy dùng chung): `kv-random` 10⁴ seed pass cả
+  `--faults off` và fault bật. Tỷ lệ abort đo trên 1000 seed: không fault 1 313 526 txn, conflict 32 943 (2,5% mọi txn, khoảng
+  7,5% của ~437 000 transaction trộn), `too_old` 0; fault bật 1 236 294 txn, conflict 35 579 (2,9%), `too_old` 0 (partition dài
+  nhất 2,5 s < WINDOW 5 s), 17 400 `Unknown` và 57 712 abort lỗi đọc/RPC (không do resolver). Chi phí: polls/seed 59 660 (off)
+  và 56 572 (on) so với 46 983 trước resolver (+20..27%, thêm một vai trò, một RPC mỗi batch và mix có thêm transaction trộn);
+  median 141 ms/seed (fault bật) và 148 ms/seed (fault tắt) ở 2000 seed lúc ít tải, so với 130 ms/seed của bản trước ở 400 seed;
+  hai lần 10⁴ seed chạy cùng lúc với các việc khác cho median 278..300 ms/seed (máy tải), không dùng làm số đo chi phí.
+  Bậc thang của workload này nhỏ (biên chỉ nằm ở đầu mút của ~20 key), nên chi phí resolver chưa phản ánh keyspace lớn.
 - C1: 10⁴ seed chỉ ≈ 18 lần trùng crash∧partition. Phase 05 phải cho workload chủ động crash storage trong lúc
   partition proxy↔log thay vì chờ swarm, để C1 bắt được trong ≤ 10⁵ seed.
 - Coverage "crash storage" đếm crash thật của workload (workload restart ngay trong `on_event`), không dựa vào
