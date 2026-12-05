@@ -21,6 +21,15 @@ for d in "$@"; do
   # ARCH áp cho MỌI crate, kể cả miễn trừ (ADR-0013 A3/A4): phải đứng trước `continue` bên dưới.
   hits=$(code_grep 'cfg(_attr|!)?\([^)]*\b(target_arch|target_endian|target_pointer_width|target_feature)\b|#\[target_feature|\b(core|std)::arch\b|is_[a-z0-9_]+_feature_detected' "$d")
   [ -n "$hits" ] && fail ARCH "rẽ nhánh theo kiến trúc/intrinsic (ADR-0013 A3/A4): $hits"
+
+  # Ngưỡng kích thước (ADR-0013 K1), mọi crate kể cả miễn trừ nên đặt TRƯỚC `continue`. Đếm `wc -l`. Không phải ratchet:
+  # chạm ngưỡng thì quyết định tách (có lý do) hoặc nâng ngưỡng bằng một commit có lý do.
+  max_file=1500; max_crate=8000; total=0
+  while IFS= read -r f; do
+    lines=$(wc -l <"$f"); total=$((total + lines))
+    [ "$lines" -gt "$max_file" ] && fail SIZE "$f: $lines dòng > $max_file"
+  done < <(find "$d/src" -name '*.rs' 2>/dev/null)
+  [ "$total" -gt "$max_crate" ] && fail SIZE "$name: src/ $total dòng > $max_crate"
   case $name in vanta-rt-real | vanta-sim-run) continue ;; esac
 
   # --- crate lõi ---

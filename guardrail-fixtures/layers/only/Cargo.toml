@@ -1,0 +1,4 @@
+# Workspace RIÊNG (không thuộc guardrail-fixtures/Cargo.toml). c phụ thuộc d, d chỉ cho e => FAIL[LAYER-ONLY]
+[workspace]
+resolver = "3"
+members = ["c", "d", "e"]

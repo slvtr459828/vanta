@@ -72,6 +72,9 @@ scripts/check-structure.sh crates/*
 step "kiểm kê unsafe/atomic (docs/unsafe-inventory.txt)"
 scripts/check-inventory.sh
 
+step "DAG crate theo lớp (docs/layers.txt)"
+scripts/check-layers.sh
+
 step "cargo deny (bans, licenses, sources)"
 cargo deny --log-level error check bans licenses sources
 
@@ -110,5 +113,29 @@ for pair in cfg_outside_rt:CFG build_rs:BUILDRS proc_macro_dep:PROCMACRO allow_d
   grep -q "^FAIL\[$tag\]" <<<"$out" || { echo "FAIL: $n không có FAIL[$tag]: $out"; exit 1; }
   echo "ok  $n -> $tag"
 done
+
+step "fixtures lớp crate: mỗi fixture phải đỏ đúng TAG"
+for pair in up:LAYER-UP undeclared:LAYER-UNDECLARED only:LAYER-ONLY; do
+  n=${pair%%:*}; tag=${pair##*:}
+  rc=0; out=$(../scripts/check-layers.sh "layers/$n/Cargo.toml") || rc=$?
+  if [ "$rc" -eq 0 ]; then echo "FAIL: layers/$n xanh (phải đỏ)"; exit 1; fi
+  grep -q "^FAIL\[$tag\]" <<<"$out" || { echo "FAIL: layers/$n không có FAIL[$tag]: $out"; exit 1; }
+  echo "ok  layers/$n -> $tag"
+done
+
+step "tự kiểm SIZE: tệp 1501 dòng, và crate > 8000 dòng, phải đỏ (cả crate miễn trừ)"
+SZ="$ROOT/target/size-selftest"
+rm -rf "$SZ"
+mkdir -p "$SZ/core/big/src" "$SZ/exempt/vanta-sim-run/src" "$SZ/total/many/src"
+seq 1501 | sed 's@.*@//@' > "$SZ/core/big/src/lib.rs"
+seq 1501 | sed 's@.*@//@' > "$SZ/exempt/vanta-sim-run/src/lib.rs"
+for i in 1 2 3 4 5 6; do seq 1400 | sed 's@.*@//@' > "$SZ/total/many/src/m$i.rs"; done
+for d in core/big exempt/vanta-sim-run total/many; do
+  # Cargo.toml không có: các FAIL khác (METADATA...) được chấp nhận, chỉ cần có FAIL[SIZE].
+  out=$(../scripts/check-structure.sh "$SZ/$d" 2>/dev/null) || true
+  grep -q '^FAIL\[SIZE\]' <<<"$out" || { echo "FAIL: $d không có FAIL[SIZE]: $out"; exit 1; }
+  echo "ok  $d -> SIZE"
+done
+rm -rf "$SZ"
 
 printf '\nCI OK\n'

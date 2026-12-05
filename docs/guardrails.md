@@ -59,6 +59,20 @@ Thêm/sửa một mục `clippy.toml`: sửa luôn `guardrail-fixtures/coverage/
 
 Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong danh sách: `Ordering` đã đủ mạnh chưa, có ngầm giả định TSO không. Đếm theo tệp, nên thêm một site và bớt một site trong cùng tệp thì vẫn xanh (tệp vẫn nằm trong checklist). Script không phân tích ngữ nghĩa.
 
+## Lớp crate (ADR-0013 K1)
+
+`docs/layers.txt` khai báo lớp của từng crate; `scripts/check-layers.sh` (ci.sh, bước "DAG crate theo lớp") đọc `cargo metadata` và đối chiếu. Crate chỉ được phụ thuộc crate ở lớp thấp hơn; cùng lớp thì chỉ crate khai báo phía trên trong file. `only:<crate>,...` giới hạn ai được phụ thuộc vào crate đó (ví dụ `vanta-rt-real` chỉ cho `vanta-rt`, `vanta-sim-run`). Phụ thuộc `dev` được miễn `LAYER-UP` nhưng vẫn chịu `LAYER-ONLY`.
+
+| TAG | Nghĩa |
+|---|---|
+| `LAYER-UNDECLARED` | crate có trong workspace mà không có trong `layers.txt`, hoặc ngược lại |
+| `LAYER-UP` | phụ thuộc lên lớp cao hơn (hoặc cùng lớp nhưng khai báo phía dưới) |
+| `LAYER-ONLY` | phụ thuộc vào crate có `only:` mà mình không nằm trong danh sách |
+
+**Tạo crate mới (K1):** thêm một dòng vào `docs/layers.txt` trong cùng commit, chọn lớp thấp nhất đủ dùng (lớp 2 là chỗ của crate domain M1+; `vanta-sim`/`vanta-toy` ở lớp 3 nên domain không thể phụ thuộc harness/checker). Cần lớp mới hoặc nới `only:` thì nêu lý do trong message commit. Fixture tự kiểm: `guardrail-fixtures/layers/{up,undeclared,only}`.
+
+**Ngưỡng kích thước** (`check-structure.sh`, TAG `SIZE`, mọi crate kể cả miễn trừ): một tệp `.rs` trong `src/` > 1500 dòng, hoặc tổng `src/` của crate > 8000 dòng (đếm `wc -l`, gồm dòng trống và comment). Đây là ngưỡng cứng, không phải ratchet: chạm ngưỡng thì phải quyết định tách (có lý do) hoặc nâng ngưỡng bằng một commit có lý do. Tự kiểm: `ci.sh` sinh crate tạm trong `target/size-selftest/` (tên thường, `vanta-sim-run`, và tổng > 8000).
+
 ## Lỗ hổng đã biết
 - **Float literal suy luận**: `let x = 1.5; x > 0.0` không bị bắt (không có tên kiểu, không phải số học, không phải `==`). Chỉ phép toán số học, so sánh bằng, và chỗ viết tên `f32`/`f64` bị bắt.
 - **`UNIX_EPOCH`** là const: clippy không cấm được const. Chặn gián tiếp bằng cách cấm kiểu `SystemTime` và `Instant`.

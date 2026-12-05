@@ -1,0 +1,4 @@
+# Workspace RIÊNG (không thuộc guardrail-fixtures/Cargo.toml). u không có trong layers.txt => FAIL[LAYER-UNDECLARED]
+[workspace]
+resolver = "3"
+members = ["u"]

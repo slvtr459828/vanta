@@ -1,0 +1,4 @@
+# Workspace RIÊNG (không thuộc guardrail-fixtures/Cargo.toml). a (lớp 0) phụ thuộc b (lớp 1) => FAIL[LAYER-UP]
+[workspace]
+resolver = "3"
+members = ["a", "b"]

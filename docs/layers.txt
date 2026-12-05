@@ -1,0 +1,10 @@
+# <crate> <lớp> [only:<crate>,...]   — crate chỉ được phụ thuộc crate ở lớp THẤP HƠN;
+# cùng lớp: chỉ crate khai báo PHÍA TRÊN trong file. only: = chỉ các crate liệt kê được phụ thuộc vào crate này.
+# Luật: ADR-0013 K1. Tạo crate mới phải khai báo ở đây (docs/guardrails.md, "Lớp crate").
+vanta-io       0
+vanta-rt-real  1  only:vanta-rt,vanta-sim-run
+vanta-rt       1
+# 2: crate domain (M1+) — chỉ dùng vanta-io, vanta-rt và crate domain phía trên
+vanta-sim      3
+vanta-toy      3
+vanta-sim-run  4
