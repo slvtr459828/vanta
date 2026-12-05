@@ -16,10 +16,10 @@ use std::rc::Rc;
 use vanta_rt::sync::{Either, mpsc, oneshot, select2};
 use vanta_rt::{Addr, Duration, Listener, sleep, spawn};
 
-use crate::RPC_TIMEOUT;
 use crate::msg::{LogReq, LogResp, PxReq, PxResp, SeqReq, SeqResp};
 use crate::rpc::{RpcClient, serve};
 use crate::types::{Mutation, TxnSlice, Version};
+use crate::{BugFlags, RPC_TIMEOUT};
 
 /// Cửa sổ gom batch sau job đầu tiên: đủ ngắn để không thêm độ trễ đáng kể, đủ dài để các client đến cùng lúc chung batch.
 pub const BATCH_WINDOW: Duration = Duration::from_micros(500);
@@ -71,7 +71,47 @@ async fn append(log: &RpcClient<LogReq, LogResp>, req: &LogReq) {
     }
 }
 
-async fn core(mut rx: mpsc::Receiver<Job>, seq: Addr, log: Addr, committed: Rc<Cell<Version>>) {
+/// K5 (đột biến): MỘT lần gửi, lỗi/timeout thì bỏ nội dung batch. Chuỗi version vẫn phải liền (V1) nên batch bị bỏ được
+/// thay bằng batch rỗng cùng `(prev, v)`; `AppendDiverged` nghĩa là lần gửi đầu thật ra đã tới log (mất reply), giữ nguyên.
+async fn append_lossy(
+    log: &RpcClient<LogReq, LogResp>,
+    prev: Version,
+    v: Version,
+    slices: Vec<TxnSlice>,
+) {
+    match log
+        .call(&LogReq::Append { prev, v, slices }, RPC_TIMEOUT)
+        .await
+    {
+        Ok(LogResp::Appended) => return,
+        Ok(other) => panic!("proxy: log từ chối append ({other:?}) cho v={v}"),
+        Err(_) => {}
+    }
+    let mut attempt = 0;
+    loop {
+        let empty = LogReq::Append {
+            prev,
+            v,
+            slices: Vec::new(),
+        };
+        match log.call(&empty, RPC_TIMEOUT).await {
+            Ok(LogResp::Appended | LogResp::AppendDiverged) => return,
+            Ok(other) => panic!("proxy: log từ chối append ({other:?}) cho v={v}"),
+            Err(_) => {
+                sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+async fn core(
+    mut rx: mpsc::Receiver<Job>,
+    seq: Addr,
+    log: Addr,
+    committed: Rc<Cell<Version>>,
+    bugs: BugFlags,
+) {
     let seq = RpcClient::<SeqReq, SeqResp>::new(seq);
     let log = RpcClient::<LogReq, LogResp>::new(log);
     let mut req_id = 0u64;
@@ -99,21 +139,29 @@ async fn core(mut rx: mpsc::Receiver<Job>, seq: Addr, log: Addr, committed: Rc<C
         let (prev, v) = get_version(&seq, req_id).await;
         let (slices, replies): (Vec<TxnSlice>, Vec<_>) =
             jobs.into_iter().map(|j| (j.writes, j.reply)).unzip();
-        append(&log, &LogReq::Append { prev, v, slices }).await;
-        committed.set(v);
-        for (idx, reply) in replies.into_iter().enumerate() {
-            let idx = u32::try_from(idx).expect("batch <= MAX_BATCH");
-            // `Err`: handler đã chết (kết nối đứt); transaction vẫn đã commit, client thấy `Unknown`.
-            let _ = reply.send(PxResp::Committed { cv: v, idx });
+        let ack = |replies: Vec<oneshot::Sender<PxResp>>| {
+            committed.set(v);
+            for (idx, reply) in replies.into_iter().enumerate() {
+                let idx = u32::try_from(idx).expect("batch <= MAX_BATCH");
+                // `Err`: handler đã chết (kết nối đứt); transaction vẫn đã commit, client thấy `Unknown`.
+                let _ = reply.send(PxResp::Committed { cv: v, idx });
+            }
+        };
+        if bugs.k5 {
+            ack(replies);
+            append_lossy(&log, prev, v, slices).await;
+        } else {
+            append(&log, &LogReq::Append { prev, v, slices }).await;
+            ack(replies);
         }
     }
 }
 
 /// Phục vụ GRV và commit trên `listener`; `seq` và `log` là địa chỉ của sequencer và log.
-pub async fn run(listener: Listener, seq: Addr, log: Addr) {
+pub async fn run(listener: Listener, seq: Addr, log: Addr, bugs: BugFlags) {
     let committed = Rc::new(Cell::new(0));
     let (tx, rx) = mpsc::channel::<Job>(QUEUE);
-    let _ = spawn(core(rx, seq, log, Rc::clone(&committed)));
+    let _ = spawn(core(rx, seq, log, Rc::clone(&committed), bugs));
     serve(listener, move |q: PxReq| {
         let (tx, committed) = (tx.clone(), Rc::clone(&committed));
         async move {

@@ -1,6 +1,14 @@
-//! `kv-random` (plan M1 phase 03a): 3 client chạy transaction ngẫu nhiên trên đường commit M1 (client -> proxy ->
-//! sequencer -> log -> storage). Chưa có fault crash (chỉ swarm mạng/partition/trễ); chưa có checker witness: `check`
-//! hiện chỉ kiểm log tự nhất quán và mọi `Committed` thật sự nằm trong log (checker tạm của 03a).
+//! `kv-random` (plan M1 phase 03a/03b): 3 client chạy transaction ngẫu nhiên trên đường commit M1 (client -> proxy ->
+//! sequencer -> log -> storage). Chưa có fault crash (chỉ swarm mạng/partition/trễ). `check` chạy witness
+//! (`witness::check`) trên history và log chốt sau barrier.
+//!
+//! # Bản đúng và fixture đột biến
+//! `KvRandom<OK>` (`kv-random`) chỉ chạy transaction ghi mù và chỉ đọc: hệ chưa có resolver (phase 04) nên transaction
+//! đọc-ghi tranh chấp chưa được serializable. Ba fixture CỐ Ý fail (`golden = false`, không vào CI), mỗi cái chứng minh
+//! witness có răng:
+//! - `NORESOLVER` (`kv-noresolver`): hệ hiện tại, thêm transaction đọc-ghi trộn ⇒ lost update/write skew;
+//! - `K4` (`kv-k4`): storage trả đọc khi `applied < rv` (`BugFlags::k4`);
+//! - `K5` (`kv-k5`): proxy ack trước khi log nhận, append lỗi thì bỏ batch (`BugFlags::k5`).
 //!
 //! # Topology
 //! Sequencer, proxy, log, storage mỗi vai trò một machine, rải trên 3 AZ; mỗi client một machine. Mọi machine và
@@ -15,8 +23,8 @@ use std::rc::Rc;
 use vanta_kv::client::{Client, Error, Transaction};
 use vanta_kv::msg::{LogReq, LogResp};
 use vanta_kv::rpc::RpcClient;
-use vanta_kv::types::{Batch, KeyRange, Mutation, Version};
-use vanta_kv::{RPC_TIMEOUT, log, proxy, sequencer, storage};
+use vanta_kv::types::{Batch, KeyRange, Version};
+use vanta_kv::{BugFlags, RPC_TIMEOUT, log, proxy, sequencer, storage};
 use vanta_rt::sim::{self, AzId, Targets, create_az, create_machine, spawn_process_on};
 use vanta_rt::{
     Addr, Duration, MachineId, Port, ProcessId, Stream, net, sleep, spawn_in, with_rng,
@@ -24,6 +32,7 @@ use vanta_rt::{
 use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, Workload};
 
 use crate::history::{Op, Outcome, Recorder, Txn, feed_log};
+use crate::witness::{self, BARRIER_KEY, MARKER};
 
 const P_SEQ: Port = 9001;
 const P_PX: Port = 9002;
@@ -31,11 +40,19 @@ const P_LOG: Port = 9003;
 const P_ST: Port = 9004;
 const CLIENTS: u8 = 3;
 const KEYS: u64 = 16;
-/// Tiền tố marker: mỗi transaction có ghi đặt `\xff/w/<client>` = id của nó, để log nhận ra từng transaction.
-const MARKER: &[u8] = b"\xff/w/";
-const BARRIER_KEY: &[u8] = b"\xff/barrier";
 
-pub struct KvRandom;
+pub const OK: u8 = 0;
+pub const NORESOLVER: u8 = 1;
+pub const K4: u8 = 2;
+pub const K5: u8 = 3;
+
+/// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
+pub struct KvRandom<const BUG: u8>;
+
+/// Số kiểu transaction: 0 = ghi mù, 1 = chỉ đọc, 2 = trộn (chỉ `NORESOLVER`, vì chưa có resolver).
+const fn modes(bug: u8) -> u64 {
+    if bug == NORESOLVER { 3 } else { 2 }
+}
 
 fn below(n: u64) -> u64 {
     with_rng(Stream::App, |r| r.below(n))
@@ -105,14 +122,14 @@ async fn run_ops(
     Ok(())
 }
 
-async fn one_txn(rec: &Recorder, cl: &Client, cid: u8) {
+async fn one_txn(rec: &Recorder, cl: &Client, cid: u8, modes: u64) {
     let (id, idx) = rec.invoke(cid);
     let mut t = match cl.begin().await {
         Ok(t) => t,
         Err(e) => return rec.finish(idx, Outcome::Aborted(why(e))),
     };
     rec.set_rv(idx, t.read_version());
-    let mode = below(3);
+    let mode = below(modes);
     if let Err(e) = run_ops(rec, idx, id, mode, &mut t).await {
         return rec.finish(idx, Outcome::Aborted(why(e)));
     }
@@ -133,12 +150,12 @@ async fn one_txn(rec: &Recorder, cl: &Client, cid: u8) {
     rec.finish(idx, outcome);
 }
 
-async fn client_loop(rec: Rc<Recorder>, cid: u8, px: Addr, st: Addr) {
+async fn client_loop(rec: Rc<Recorder>, cid: u8, px: Addr, st: Addr, modes: u64) {
     let cl = Client::new(px, st);
     loop {
         // Nghỉ 10..30 ms: ~1000 transaction mỗi seed với 3 client trong 10 s giả lập.
         sleep(Duration::from_millis(10 + below(21))).await;
-        one_txn(&rec, &cl, cid).await;
+        one_txn(&rec, &cl, cid, modes).await;
     }
 }
 
@@ -203,7 +220,7 @@ impl HistoryHash for History {
     }
 }
 
-fn spawn_roles(machines: &[MachineId]) -> (Addr, Addr, Addr, Vec<ProcessId>) {
+fn spawn_roles(machines: &[MachineId], bugs: BugFlags) -> (Addr, Addr, Addr, Vec<ProcessId>) {
     let p = |m| spawn_process_on(m).expect("up");
     let (ps, pp, pl, pt) = (
         p(machines[0]),
@@ -225,20 +242,27 @@ fn spawn_roles(machines: &[MachineId]) -> (Addr, Addr, Addr, Vec<ProcessId>) {
             net::listen(P_PX).expect("listen"),
             (seq, P_SEQ),
             (lg, P_LOG),
+            bugs,
         )
         .await
     })
     .expect("alive");
     spawn_in(pt, async move {
-        storage::run(net::listen(P_ST).expect("listen"), (lg, P_LOG)).await
+        storage::run(net::listen(P_ST).expect("listen"), (lg, P_LOG), bugs).await
     })
     .expect("alive");
     ((px, P_PX), (st, P_ST), (lg, P_LOG), vec![ps, pp, pl, pt])
 }
 
-impl Workload for KvRandom {
+impl<const BUG: u8> Workload for KvRandom<BUG> {
     type History = History;
-    const NAME: &'static str = "kv-random";
+    const NAME: &'static str = match BUG {
+        OK => "kv-random",
+        NORESOLVER => "kv-noresolver",
+        K4 => "kv-k4",
+        K5 => "kv-k5",
+        _ => "kv-?",
+    };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
     // Hiệu chỉnh từ `vsim run --workload kv-random --faults off` (heal = barrier + kéo log).
     const HEAL_BASE: Duration = Duration::from_millis(60);
@@ -253,12 +277,16 @@ impl Workload for KvRandom {
         for i in 0..4 + usize::from(CLIENTS) {
             machines.push(create_machine(azs[i % 3]).expect("root alive"));
         }
-        let (px, st, lg, mut procs) = spawn_roles(&machines);
+        let bugs = BugFlags {
+            k4: BUG == K4,
+            k5: BUG == K5,
+        };
+        let (px, st, lg, mut procs) = spawn_roles(&machines, bugs);
         let rec = Rc::new(Recorder::default());
         let mut clients = Vec::new();
         for cid in 0..CLIENTS {
             let pc = spawn_process_on(machines[4 + usize::from(cid)]).expect("up");
-            spawn_in(pc, client_loop(Rc::clone(&rec), cid, px, st)).expect("alive");
+            spawn_in(pc, client_loop(Rc::clone(&rec), cid, px, st, modes(BUG))).expect("alive");
             clients.push(pc);
         }
         procs.extend(&clients);
@@ -293,67 +321,10 @@ impl Workload for KvRandom {
                 "heal phase (barrier + pull log) did not finish within T".into(),
             );
         };
-        match check_log(h, *barrier_cv, log) {
-            Some(m) => Verdict::SafetyViolation(m),
-            None => Verdict::Pass,
+        // Log phải tới barrier: nếu không, `fin` sai và mọi kết luận sau đó vô nghĩa.
+        if log.last().map(|b| b.0) < Some(*barrier_cv) {
+            return Verdict::SafetyViolation("log does not reach the barrier version".into());
         }
+        witness::check(&h.txns, log)
     }
-}
-
-/// Checker TẠM của 03a (thay bằng witness checker ở phase sau): log tự nhất quán + `Committed` có mặt đúng chỗ +
-/// transaction bị bỏ chắc chắn không có trong log.
-fn check_log(h: &History, barrier_cv: Version, log: &[Batch]) -> Option<String> {
-    if log.windows(2).any(|w| w[0].0 >= w[1].0) {
-        return Some("log versions are not strictly increasing".into());
-    }
-    if log.last().map(|b| b.0) < Some(barrier_cv) {
-        return Some("log does not reach the barrier version".into());
-    }
-    // Marker -> (client, id) của mọi transaction thấy trong log, kèm vị trí; mỗi id chỉ được xuất hiện một lần.
-    let mut seen: std::collections::BTreeMap<(u8, u64), (Version, usize)> = Default::default();
-    for (v, slices) in log {
-        for (i, s) in slices.iter().enumerate() {
-            for m in s {
-                let Mutation::Set(k, val) = m else { continue };
-                let Some(c) = k.strip_prefix(MARKER) else {
-                    continue;
-                };
-                let (&[c], Ok(id)) = (c, <[u8; 8]>::try_from(&val[..])) else {
-                    return Some(format!("malformed marker at ({v}, {i})"));
-                };
-                if seen
-                    .insert((c - b'0', u64::from_be_bytes(id)), (*v, i))
-                    .is_some()
-                {
-                    return Some(format!(
-                        "txn {} appears twice in the log",
-                        u64::from_be_bytes(id)
-                    ));
-                }
-            }
-        }
-    }
-    for t in &h.txns {
-        let at = seen.get(&(t.client, t.id));
-        match (&t.outcome, at) {
-            (Outcome::Committed(cv, idx), Some(&(v, i))) if *cv == v && *idx as usize == i => {}
-            (Outcome::Committed(cv, idx), at) => {
-                return Some(format!(
-                    "txn {} committed at ({cv}, {idx}) but log has {at:?}",
-                    t.id
-                ));
-            }
-            (Outcome::Aborted(why), Some(at)) => {
-                return Some(format!(
-                    "txn {} aborted ({why}) yet is in the log at {at:?}",
-                    t.id
-                ));
-            }
-            (Outcome::ReadOnly, Some(at)) => {
-                return Some(format!("read-only txn {} is in the log at {at:?}", t.id));
-            }
-            _ => {}
-        }
-    }
-    None
 }

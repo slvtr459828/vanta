@@ -17,7 +17,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 22] = [
+pub static WORKLOADS: [Entry; 25] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -42,8 +42,12 @@ pub static WORKLOADS: [Entry; 22] = [
     Entry::of::<codec_fuzz::CodecFuzz>(true),
     // Fuzz decode của message đường transaction M1 (phase 03a); `codec-fuzz` giữ nguyên digest.
     Entry::of::<codec_fuzz::CodecFuzzKv>(true),
-    // Đường transaction M1 (phase 03a): chưa crash, checker tạm; witness checker ở phase sau.
-    Entry::of::<kv_random::KvRandom>(true),
+    // Đường transaction M1 (phase 03a/03b): chưa crash, ghi mù + chỉ đọc, checker witness. Ba fixture đột biến CỐ Ý fail
+    // (không golden, không vào CI): không resolver, K4 (storage đọc sớm), K5 (proxy ack sớm).
+    Entry::of::<kv_random::KvRandom<{ kv_random::OK }>>(true),
+    Entry::of::<kv_random::KvRandom<{ kv_random::NORESOLVER }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::K4 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::K5 }>>(false),
     // Bug giữ kín (phase 07): chỉ đo độ nhạy, không vào CI.
     Entry::of::<hidden_log::HiddenLog<0>>(false),
     Entry::of::<hidden_register::HiddenRegister<{ hidden_register::H2 }>>(false),

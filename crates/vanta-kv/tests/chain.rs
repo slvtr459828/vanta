@@ -14,7 +14,7 @@ use vanta_kv::proxy::HEARTBEAT;
 use vanta_kv::rpc::{RpcClient, serve};
 use vanta_kv::sequencer::Sequencer;
 use vanta_kv::types::{Batch, KeyRange, Mutation, Version};
-use vanta_kv::{RPC_TIMEOUT, log, proxy, sequencer, storage};
+use vanta_kv::{BugFlags, RPC_TIMEOUT, log, proxy, sequencer, storage};
 use vanta_rt::sim::{self, AzId, Cut, Domain, create_machine, spawn_process_on};
 use vanta_rt::sync::oneshot;
 use vanta_rt::{
@@ -69,12 +69,18 @@ where
             net::listen(P_PX).expect("listen"),
             (seq, P_SEQ),
             (log, P_LOG),
+            BugFlags::default(),
         )
         .await
     })
     .expect("alive");
     spawn_in(pt, async move {
-        storage::run(net::listen(P_ST).expect("listen"), (log, P_LOG)).await
+        storage::run(
+            net::listen(P_ST).expect("listen"),
+            (log, P_LOG),
+            BugFlags::default(),
+        )
+        .await
     })
     .expect("alive");
     Cluster {

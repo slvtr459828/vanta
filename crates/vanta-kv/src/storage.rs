@@ -21,7 +21,7 @@ use vanta_rt::{Addr, Duration, Listener, sleep, spawn};
 use crate::msg::{LogReq, LogResp, StReq, StResp};
 use crate::rpc::{RpcClient, serve};
 use crate::types::{Key, KeyRange, Mutation, TxnSlice, Value, Version};
-use crate::{RPC_TIMEOUT, crash_point};
+use crate::{BugFlags, RPC_TIMEOUT, crash_point};
 
 /// Thời gian tối đa một đọc chờ `applied >= rv`. Nhỏ hơn `RPC_TIMEOUT` để `FutureVersion` về kịp client.
 pub const FUTURE_WAIT: Duration = Duration::from_millis(50);
@@ -126,16 +126,18 @@ impl Store {
         }
     }
 
-    async fn handle(&self, q: StReq) -> StResp {
+    async fn handle(&self, q: StReq, bugs: BugFlags) -> StResp {
+        // K4: bỏ chờ `applied >= rv`, đọc ngay phần đã áp (thiếu commit `<= rv` nếu storage đang tụt sau).
+        let stale_ok = bugs.k4;
         match q {
             StReq::Get { key, rv } => {
-                if !self.wait_applied(rv).await {
+                if !stale_ok && !self.wait_applied(rv).await {
                     return StResp::FutureVersion;
                 }
                 StResp::Value(self.get_at(&key, rv))
             }
             StReq::GetRange { range, rv, limit } => {
-                if !self.wait_applied(rv).await {
+                if !stale_ok && !self.wait_applied(rv).await {
                     return StResp::FutureVersion;
                 }
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -168,12 +170,12 @@ async fn pull_loop(store: Rc<Store>, log: Addr) {
 }
 
 /// Kéo log từ `log` và phục vụ đọc trên `listener` cho tới khi process chết.
-pub async fn run(listener: Listener, log: Addr) {
+pub async fn run(listener: Listener, log: Addr, bugs: BugFlags) {
     let store = Rc::new(Store::new());
     let _ = spawn(pull_loop(Rc::clone(&store), log));
     serve(listener, move |q: StReq| {
         let store = Rc::clone(&store);
-        async move { store.handle(q).await }
+        async move { store.handle(q, bugs).await }
     })
     .await;
 }

@@ -201,3 +201,29 @@ Kết luận: 2/2 bug bị bắt trong 10^5 seed (mục tiêu tham chiếu >= 50
   bug kiểu "ack nhầm theo kết nối" rất dễ. 18% liveness là hệ quả thứ hai của cùng bug (suy luận, chưa trace): kết nối giữ lại tới peer chết im lặng không
   bao giờ lỗi (không RST) nên primary không connect lại sau khi peer restart, và mọi push sau đó timeout.
 - Cả hai ghi nhận trên bản sao tại thời điểm viết; điểm crash của register nếu đổi ở `register.rs` không áp cho `hidden_register.rs`.
+
+## Đường transaction M1 (phase 03b)
+
+`kv-random` chạy 3 client (~1350 txn/seed không fault, ~1275 có fault) trên đường commit M1; `check` là witness (`crates/vanta-workload/src/witness.rs`,
+kiểm theo thứ tự tuần tự `(cv, idx)`: xem đầu tệp). Bản đúng chỉ chạy ghi mù và chỉ đọc vì hệ chưa có resolver (phase 04). Ba fixture CỐ Ý fail
+(`golden = false`, không vào CI, `BugFlags` runtime trong `vanta-kv`, mặc định tắt). Đo `vsim run --workload <tên> --seeds 0..N -j 8`, release,
+`--cfg vanta_sim`, swarm mặc định; `p` và median/p95 theo công thức đầu file. Cổng phase 03b: `kv-noresolver` bắt trong <= 10^3 seed, `kv-k4`/`kv-k5` trong <= 10^4.
+
+| Workload | Bug | Cơ chế | Loại | p | median | p95 | Seed fail đầu |
+|---|---|---|---|---|---|---|---|
+| `kv-noresolver` | không resolver | hệ hiện tại + transaction đọc-ghi trộn: hai transaction đọc cùng snapshot rồi cùng ghi, lost update/write skew; witness thấy đọc khác trạng thái ngay trước `(cv, idx)` | safety | 100% (N=10^3) | ~1 | ~1 | 0 |
+| `kv-k4` | K4 | storage trả đọc khi `applied < rv` thay vì chờ: đọc tại `rv` thiếu commit `<= rv` khi storage tụt sau log (trễ/partition log↔storage) | safety | 64.97% | ~1 | ~5 | 0 |
+| `kv-k5` | K5 | proxy ack client và đặt `committed_version` ngay khi gửi `append`; append lỗi/timeout thì bỏ nội dung batch (thay bằng batch rỗng cùng `(prev, v)` để chuỗi version liền): client thấy `Committed` mà log không có | safety | 40.55% | ~2 | ~7 | 1 |
+
+Không fault (`--faults off`, N=10^3): `kv-noresolver` 1000/1000; `kv-k4` 1/1000 (seed 738: race tự nhiên storage tụt sau GRV); `kv-k5` 0/1000. Nên K5 đúng như đã dự đoán là
+cần fault đường proxy↔log (rớt kết nối/partition làm lần `append` đầu lỗi), swarm mặc định đã đủ (40%), không cần tăng fault cho riêng fixture; K4 không cần fault nhưng fault làm nó thường
+xuyên hơn 650 lần. `vsim repro` cho cùng verdict và digest (test `each_mutant_is_caught_by_the_witness_and_repro_is_identical`, `crates/vanta-workload/tests/kv.rs`).
+
+Bản đúng `kv-random`: 10^4 seed sạch với `--faults off` và 10^4 seed sạch với fault bật (swarm mặc định; không crash vì phase 03a chưa có recovery). Thông điệp mẫu:
+- K5: `txn 81 (client 1) committed at (653124, 0) but the log has None` (Bước 0);
+- K4: `txn 619 (client 1) op 0: get_range(k06..k12, limit 1) returned [], expected [k09=618.0] in the snapshot at rv 4932781`;
+- không resolver: `txn 63 (client 1) op 3: get_range(k08..k11, limit 3) returned [], expected [k10=62.2] in the state just before (463183, 0)`.
+
+Ghi chú:
+- K5 ở dạng "bỏ batch hẳn" làm sequencer cấp `prev` của batch kế thủng chuỗi (`AppendGap`, proxy panic): panic là lỗi khác với lỗi checker cần chứng minh, nên batch bị bỏ được thay bằng batch rỗng.
+- `kv-noresolver` bị bắt ở 100% seed vì 3 client, 16 khoá, ~1350 txn/seed gần như chắc chắn có ít nhất một cặp đọc-ghi chồng nhau; không phải dấu hiệu checker báo bừa (bản đúng 20000/20000 sạch, và mỗi ca vi phạm của test đơn vị có ca pass đối xứng).

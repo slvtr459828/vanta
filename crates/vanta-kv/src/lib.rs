@@ -14,6 +14,17 @@ pub mod types;
 use vanta_rt::Duration;
 use vanta_rt::exec::Sleep;
 
+/// Cờ đột biến (CỐ Ý sai) cho fixture của checker (plan M1 phase 03b): truyền lúc dựng vai trò, mặc định tắt, không
+/// `cfg` và không tham số kiểu. Mỗi cờ phá đúng một bất biến của ADR-0015 để chứng minh checker bắt được nó.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BugFlags {
+    /// Storage trả đọc khi `applied < rv` thay vì chờ (phá V5: đọc tại `rv` phải thấy mọi commit `<= rv`).
+    pub k4: bool,
+    /// Proxy ack client ngay khi gửi `append`; append lỗi/timeout thì bỏ nội dung batch (phá V1/V2: ack trước khi
+    /// log bền).
+    pub k5: bool,
+}
+
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition
 /// dài nhất của swarm (`vanta-sim/src/swarm.rs`: một partition dài `[w/200, w/20 + w/5]`, `w` = 10 s, tức 50 ms..2,5 s)
 /// để đường timeout/retry bị chạm, không bị che bởi một timeout dài hơn mọi partition.
