@@ -136,6 +136,27 @@ tiến. Driver **không restart gì**: phục hồi cần code workload, harness
 `[partition_len_min, partition_len_max]`. Machine 0 (harness) không được làm mục tiêu. Chỉ partition theo cặp machine; cặp AZ
 dùng `sim::partition(Domain::Az(..), ..)` trực tiếp.
 
+## M1: mô hình lỗi của đường transaction
+Công bố cho M1 (ADR-0015, `docs/roadmap.md`). Mỗi vai trò là một process sim; ranh giới lỗi là ranh giới process.
+
+**Có (mọi seed của workload gate bật chúng):**
+- trễ và trễ đuôi dài (`LatencyTail`);
+- rớt kết nối (`ConnDrop`);
+- partition đối xứng/bất đối xứng rồi heal;
+- chia và gộp khúc `send` theo seed (trả nợ Net, `net-contract.md`);
+- crash process client (giữa `get`, giữa `commit`: kết quả là `Unknown`);
+- crash process storage rồi restart, dựng lại trạng thái bằng cách kéo log từ version 0 (log RAM không cắt);
+- buggify.
+
+**Không:**
+- crash sequencer, commit proxy, resolver, log;
+- crash máy (`crash_machine`, `SilentPeerDeath`) và mất AZ;
+- fault đĩa (cụm M1 không dùng `Disk`).
+
+**Lý do:** log và resolver chỉ nằm trong RAM, nên crash chúng làm mất commit đã ack, kết quả đó là hiển nhiên chứ không phải bug. Sequencer và proxy chết giữa batch để lại lỗ hổng trong chuỗi version `(prev, v)` (ADR-0015 V1); lấp lỗ hổng cần khoá thế hệ cũ và chọn điểm phục hồi, tức recovery theo epoch. Không có recovery, cụm dừng hẳn và phần lớn seed chết sớm, nên gate sẽ vô nghĩa. Giữ vùng "Không" hẹp và công bố rõ để một seed sạch có nghĩa xác định.
+
+**Xét lại ở M2:** khi có log replicate, coordinator và recovery theo epoch, đưa vào crash sequencer/proxy/resolver/log, crash máy và mất AZ, cùng pause process (spec bên dưới). Mỗi fault mới vẫn cần một bug chứng minh.
+
 ## Pause process: SPEC CHỐT, HOÃN HIỆN THỰC (M2)
 Chưa có trong code (F10; chưa bug nào cần). Khi hiện thực ở M2, ngữ nghĩa là:
 - **Đồng hồ vẫn chạy**: đồng hồ toàn cục và đồng hồ cục bộ của process (offset/trôi phase 03) tiếp tục; pause không dừng thời gian.
