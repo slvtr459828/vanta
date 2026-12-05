@@ -82,3 +82,22 @@ pub fn slice_wire_len(s: &TxnSlice) -> usize {
 pub fn batch_wire_len(b: &Batch) -> usize {
     12 + b.1.iter().map(slice_wire_len).sum::<usize>()
 }
+
+/// Phần của một transaction mà resolver cần (ADR-0015 V4): không có value, chỉ range. `writes` là write conflict range
+/// đã suy ra từ write set (`Set(k)` = `[k, k\0)`, `ClearRange(r)` = `r`) cộng `wranges` tường minh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictTxn {
+    pub rv: Version,
+    pub reads: Vec<KeyRange>,
+    pub writes: Vec<KeyRange>,
+}
+
+/// Quyết định của resolver cho một transaction trong batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Accepted,
+    /// Một write ở version `> rv` (hoặc của transaction đứng trước trong cùng batch) giao read range.
+    Conflict,
+    /// `rv` nằm ngoài cửa sổ của resolver.
+    TooOld,
+}

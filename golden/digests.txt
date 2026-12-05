@@ -1,6 +1,6 @@
 # Golden digest (vsim golden). Dòng: <workload> <seed> <digest>. KHÔNG sửa tay.
 # Digest đổi có chủ ý: tăng SEED_EPOCH (crates/vanta-rt/src/exec/mod.rs) rồi `vsim golden --update`.
-epoch 4
+epoch 5
 codec-fuzz 0 0xeaaf6d88477358bc
 codec-fuzz 1 0x9ebf4187412117c6
 codec-fuzz 2 0xa0dbf25bedc5c472
@@ -21,26 +21,26 @@ codec-fuzz 16 0x6cafd8c96ced9c82
 codec-fuzz 17 0x086459c5b75363b0
 codec-fuzz 18 0x4531609bf24d6f7c
 codec-fuzz 19 0xa041c87445346d68
-codec-fuzz-kv 0 0x0b9a4519be3fbd56
-codec-fuzz-kv 1 0x9ce84d0d75af0478
-codec-fuzz-kv 2 0xf4c01a29211bfdc9
-codec-fuzz-kv 3 0x8eaea8fba2d70496
-codec-fuzz-kv 4 0xd58ebaec6f49ebda
-codec-fuzz-kv 5 0x7b3b78b140e4b53c
-codec-fuzz-kv 6 0x58712b41abc3b18e
-codec-fuzz-kv 7 0x07bfbd507a393484
-codec-fuzz-kv 8 0x18ef1e24b57bcc8f
-codec-fuzz-kv 9 0x9f44bfed665a0429
-codec-fuzz-kv 10 0x5c301a0149c9df3a
-codec-fuzz-kv 11 0xf3129d9abcfa4dc5
-codec-fuzz-kv 12 0xc0dc9b40fd717e7e
-codec-fuzz-kv 13 0x0269c1bf42bd7390
-codec-fuzz-kv 14 0x739747a309d67263
-codec-fuzz-kv 15 0x59b9200a3044183e
-codec-fuzz-kv 16 0x373adf2d58626f5e
-codec-fuzz-kv 17 0xef073d15e0eb7a7f
-codec-fuzz-kv 18 0x84c145f0db3ea313
-codec-fuzz-kv 19 0x718794b5a8d26d94
+codec-fuzz-kv 0 0x89d90dd04c414bd1
+codec-fuzz-kv 1 0xc96c601bfa9e5621
+codec-fuzz-kv 2 0x03af65abb1ea2822
+codec-fuzz-kv 3 0xc63bda7f70fcab1c
+codec-fuzz-kv 4 0x5254d8ef600d31a2
+codec-fuzz-kv 5 0x83d3ebaed76a2f7e
+codec-fuzz-kv 6 0x3f266e2a317cf8d9
+codec-fuzz-kv 7 0x248aad5c846d8ff6
+codec-fuzz-kv 8 0x9f507af7de659ee7
+codec-fuzz-kv 9 0xb3d58836401912a8
+codec-fuzz-kv 10 0x0e2698b9b59a0234
+codec-fuzz-kv 11 0xb3ad1f97b0835457
+codec-fuzz-kv 12 0x875eb409463e1a25
+codec-fuzz-kv 13 0xfbccbbd38af6e114
+codec-fuzz-kv 14 0x6c5fcf02c39bfb01
+codec-fuzz-kv 15 0x6b322e68dd06bfdc
+codec-fuzz-kv 16 0x8d339d9a0fe43d2c
+codec-fuzz-kv 17 0x2b78259e9356b124
+codec-fuzz-kv 18 0xf068b3e59e501385
+codec-fuzz-kv 19 0x03190a585c1a4514
 durablelog 0 0xb5dc60c18a482d28
 durablelog 1 0x0535667270a6b8eb
 durablelog 2 0x25df86016586f953

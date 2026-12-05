@@ -24,6 +24,8 @@ pub struct BugFlags {
     /// Proxy ack client ngay khi gửi `append`; append lỗi/timeout thì bỏ nội dung batch (phá V1/V2: ack trước khi
     /// log bền).
     pub k5: bool,
+    /// Resolver bỏ kiểm read range (K1, phase 04): chỉ còn `TooOld`, mọi transaction khác được chấp nhận.
+    pub k1: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition

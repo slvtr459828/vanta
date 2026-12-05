@@ -8,13 +8,16 @@
 //! | log `append` / `pull` | 10 / 11 | 12 appended, 13 gap, 14 diverged, 15 batches |
 //! | storage `get` / `get_range` | 20 / 21 | 22 value, 23 range, 24 future_version |
 //! | proxy `grv` / `commit` | 30 / 31 | 32 grv, 33 committed, 34 conflict, 35 too_old |
+//! | resolver `resolve` | 40 | 41 resolved, 42 rejected |
 //!
 //! Mọi danh sách khai báo số phần tử và được so với số byte còn lại TRƯỚC khi cấp phát (`get_list`). Golden fixture ở
 //! `tests` khoá từng byte; đổi byte của message đã có = tăng `FORMAT_EPOCH` + sửa bảng.
 use vanta_io::codec::{DecodeError, Reader, Writer};
 
 use crate::rpc::Message;
-use crate::types::{Batch, Key, KeyRange, Mutation, TxnSlice, Value, Version};
+use crate::types::{
+    Batch, ConflictTxn, Decision, Key, KeyRange, Mutation, TxnSlice, Value, Version,
+};
 
 type R<'a> = Reader<'a>;
 type D<T> = Result<T, DecodeError>;
@@ -347,7 +350,7 @@ impl Message for StResp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PxReq {
     Grv,
-    /// `reads` và `wranges` là conflict range tường minh (resolver dùng ở phase 04); `writes` theo thứ tự ghi.
+    /// `reads` và `wranges` là conflict range tường minh (đi tới resolver); `writes` theo thứ tự ghi.
     Commit {
         rv: Version,
         reads: Vec<KeyRange>,
@@ -363,8 +366,7 @@ pub enum PxResp {
         cv: Version,
         idx: u32,
     },
-    /// Verdict của resolver. Phase 03a chưa có resolver nên proxy không gửi hai cái này; format đã chốt để phase 04
-    /// không phải tăng `FORMAT_EPOCH`.
+    /// Decision của resolver: transaction không vào log (V5: chắc chắn chưa commit).
     Conflict,
     TooOld,
 }
@@ -438,6 +440,100 @@ impl Message for PxResp {
     }
 }
 
+// ---------------------------------------------------------------- resolver
+
+fn put_conflict_txn(w: &mut Writer, t: &ConflictTxn) {
+    w.u64(t.rv);
+    put_ranges(w, &t.reads);
+    put_ranges(w, &t.writes);
+}
+fn get_conflict_txn(r: &mut R<'_>) -> D<ConflictTxn> {
+    Ok(ConflictTxn {
+        rv: r.u64()?,
+        reads: get_ranges(r)?,
+        writes: get_ranges(r)?,
+    })
+}
+
+fn put_verdict(w: &mut Writer, v: Decision) {
+    w.u8(match v {
+        Decision::Accepted => 0,
+        Decision::Conflict => 1,
+        Decision::TooOld => 2,
+    });
+}
+fn get_verdict(r: &mut R<'_>) -> D<Decision> {
+    match r.u8()? {
+        0 => Ok(Decision::Accepted),
+        1 => Ok(Decision::Conflict),
+        2 => Ok(Decision::TooOld),
+        t => Err(DecodeError::BadTag(t)),
+    }
+}
+
+/// Batch `v` sau `prev` cho resolver. Retry cùng `(prev, v, txns)` là hợp lệ: resolver trả lại đúng kết quả cũ.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RsReq {
+    Resolve {
+        prev: Version,
+        v: Version,
+        txns: Vec<ConflictTxn>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RsResp {
+    /// Một decision mỗi transaction, theo thứ tự `idx` của request.
+    Resolved(Vec<Decision>),
+    /// Batch trái với chuỗi của resolver (cùng `v` khác nội dung, `v` cũ hơn kết quả đang giữ, `prev` không khớp):
+    /// bug giao thức, không im lặng.
+    Rejected,
+}
+
+impl Message for RsReq {
+    fn kind(&self) -> u16 {
+        40
+    }
+    fn encode(&self, w: &mut Writer) {
+        let RsReq::Resolve { prev, v, txns } = self;
+        w.u64(*prev).u64(*v);
+        put_len(w, txns.len());
+        txns.iter().for_each(|t| put_conflict_txn(w, t));
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            40 => Ok(RsReq::Resolve {
+                prev: r.u64()?,
+                v: r.u64()?,
+                txns: get_list(r, 16, get_conflict_txn)?,
+            }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+impl Message for RsResp {
+    fn kind(&self) -> u16 {
+        match self {
+            RsResp::Resolved(_) => 41,
+            RsResp::Rejected => 42,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        if let RsResp::Resolved(vs) = self {
+            put_len(w, vs.len());
+            vs.iter().for_each(|v| put_verdict(w, *v));
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            41 => Ok(RsResp::Resolved(get_list(r, 1, get_verdict)?)),
+            42 => Ok(RsResp::Rejected),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
 /// Mọi kind của từng cặp, cho `codec-fuzz-kv` (gọi decoder của MỌI kind, kể cả kind lạ).
 pub const SEQ_REQ_KINDS: &[u16] = &[1];
 pub const SEQ_RESP_KINDS: &[u16] = &[2];
@@ -447,6 +543,8 @@ pub const ST_REQ_KINDS: &[u16] = &[20, 21];
 pub const ST_RESP_KINDS: &[u16] = &[22, 23, 24];
 pub const PX_REQ_KINDS: &[u16] = &[30, 31];
 pub const PX_RESP_KINDS: &[u16] = &[32, 33, 34, 35];
+pub const RS_REQ_KINDS: &[u16] = &[40];
+pub const RS_RESP_KINDS: &[u16] = &[41, 42];
 
 #[cfg(test)]
 mod tests {
@@ -644,6 +742,43 @@ mod tests {
             PxResp::TooOld,
             "100000002cf151f6010023000807060504030201",
         );
+        pin(
+            b,
+            "rs-resolve",
+            RsReq::Resolve {
+                prev: 5,
+                v: 9,
+                txns: vec![
+                    ConflictTxn {
+                        rv: 4,
+                        reads: vec![range("a", "c")],
+                        writes: vec![range("x", "y")],
+                    },
+                    ConflictTxn {
+                        rv: 6,
+                        reads: vec![],
+                        writes: vec![],
+                    },
+                ],
+            },
+            "580000008de3286d010028000807060504030201050000000000000009000000000000000200000004000000000000000100000001000000610100000063010000000100000078010000007906000000000000000000000000000000",
+        );
+        pin(
+            b,
+            "rs-resolved",
+            RsResp::Resolved(vec![
+                Decision::Accepted,
+                Decision::Conflict,
+                Decision::TooOld,
+            ]),
+            "17000000741fa75701002900080706050403020103000000000102",
+        );
+        pin(
+            b,
+            "rs-rejected",
+            RsResp::Rejected,
+            "100000008761dd7b01002a000807060504030201",
+        );
         assert!(
             bad.is_empty(),
             "golden đổi/chưa có: nếu cố ý, tăng FORMAT_EPOCH và chép vào bảng:\n{}",
@@ -669,6 +804,28 @@ mod tests {
                 "cut {cut}"
             );
         }
+        let rs = RsReq::Resolve {
+            prev: 1,
+            v: 2,
+            txns: vec![ConflictTxn {
+                rv: 1,
+                reads: vec![range("a", "b")],
+                writes: vec![range("c", "d")],
+            }],
+        };
+        let mut w = Writer::new();
+        rs.encode(&mut w);
+        let b = w.finish();
+        for cut in 0..b.len() {
+            assert!(
+                RsReq::decode(40, &mut Reader::new(&b[..cut])).is_err(),
+                "rs cut {cut}"
+            );
+        }
+        assert_eq!(
+            RsResp::decode(41, &mut Reader::new(&[1, 0, 0, 0, 3])),
+            Err(DecodeError::BadTag(3))
+        );
         // `n = u32::MAX` phần tử nhưng không có byte nào theo sau.
         let lie = [0xFF, 0xFF, 0xFF, 0xFF];
         assert_eq!(

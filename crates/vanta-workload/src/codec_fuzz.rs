@@ -433,9 +433,10 @@ use std::fmt::Debug;
 
 use vanta_kv::msg::{
     LOG_REQ_KINDS, LOG_RESP_KINDS, LogReq, LogResp, PX_REQ_KINDS, PX_RESP_KINDS, PxReq, PxResp,
-    SEQ_REQ_KINDS, SEQ_RESP_KINDS, ST_REQ_KINDS, ST_RESP_KINDS, SeqReq, SeqResp, StReq, StResp,
+    RS_REQ_KINDS, RS_RESP_KINDS, RsReq, RsResp, SEQ_REQ_KINDS, SEQ_RESP_KINDS, ST_REQ_KINDS,
+    ST_RESP_KINDS, SeqReq, SeqResp, StReq, StResp,
 };
-use vanta_kv::types::{Key, KeyRange, Mutation, TxnSlice};
+use vanta_kv::types::{ConflictTxn, Decision, Key, KeyRange, Mutation, TxnSlice};
 
 pub struct CodecFuzzKv;
 
@@ -469,6 +470,14 @@ fn rslices() -> Vec<TxnSlice> {
 
 fn rranges() -> Vec<KeyRange> {
     (0..below(3)).map(|_| rrange()).collect()
+}
+
+fn rdecision() -> Decision {
+    match below(3) {
+        0 => Decision::Accepted,
+        1 => Decision::Conflict,
+        _ => Decision::TooOld,
+    }
 }
 
 /// Message có generator ngẫu nhiên và danh sách kind của nó.
@@ -585,6 +594,33 @@ impl Gen for PxResp {
     }
 }
 
+impl Gen for RsReq {
+    const KINDS: &'static [u16] = RS_REQ_KINDS;
+    fn sample() -> Self {
+        RsReq::Resolve {
+            prev: word64(),
+            v: word64(),
+            txns: (0..below(3))
+                .map(|_| ConflictTxn {
+                    rv: word64(),
+                    reads: rranges(),
+                    writes: rranges(),
+                })
+                .collect(),
+        }
+    }
+}
+impl Gen for RsResp {
+    const KINDS: &'static [u16] = RS_RESP_KINDS;
+    fn sample() -> Self {
+        if below(4) == 0 {
+            RsResp::Rejected
+        } else {
+            RsResp::Resolved((0..below(5)).map(|_| rdecision()).collect())
+        }
+    }
+}
+
 /// `Ok(m)` từ decoder thì encode lại rồi decode ra đúng `m` (K2/K3).
 fn require_roundtrip<M: Gen>(h: &mut History, m: M, code: u64) {
     let again = encode_message(&m, 1);
@@ -679,7 +715,7 @@ impl Workload for CodecFuzzKv {
         let mut h = History::default();
         for _ in 0..CASES {
             h.cases += 1;
-            match below(8) {
+            match below(10) {
                 0 => kv_case::<SeqReq>(&mut h),
                 1 => kv_case::<SeqResp>(&mut h),
                 2 => kv_case::<LogReq>(&mut h),
@@ -687,7 +723,9 @@ impl Workload for CodecFuzzKv {
                 4 => kv_case::<StReq>(&mut h),
                 5 => kv_case::<StResp>(&mut h),
                 6 => kv_case::<PxReq>(&mut h),
-                _ => kv_case::<PxResp>(&mut h),
+                7 => kv_case::<PxResp>(&mut h),
+                8 => kv_case::<RsReq>(&mut h),
+                _ => kv_case::<RsResp>(&mut h),
             }
         }
         h

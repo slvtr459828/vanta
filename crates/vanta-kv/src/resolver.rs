@@ -1,11 +1,36 @@
 //! Resolver (ADR-0006, ADR-0015 V2/V4, plan M1 phase 04).
 //!
-//! `StepMap` là hàm bậc thang từ key tới version của write cuối cùng. Phần vai trò (nhận batch, verdict, dedupe) nằm
-//! bên dưới.
+//! `StepMap` là hàm bậc thang từ key tới version của write cuối cùng. `Resolver` là vai trò: nhận batch `(prev, v,
+//! txns)` theo thứ tự chuỗi, xử lý từng transaction theo `idx` (V4) rồi trả một `Decision` mỗi transaction:
+//! 1. `rv < oldest` ⇒ `TooOld`;
+//! 2. read range giao write ở version `> rv` ⇒ `Conflict`. Write của transaction đứng trước trong cùng batch đã được
+//!    chấp nhận mang version `v > rv` và đã nằm trong `StepMap`, nên cùng một phép kiểm phủ cả hai ca;
+//! 3. còn lại ⇒ `Accepted`, ghi write range với version `v`.
+//!
+//! Dedupe (V2): proxy chỉ có một batch đang bay nên resolver chỉ giữ MỘT kết quả, cùng nội dung của batch đó. Retry
+//! trùng `(prev, v, txns)` trả lại đúng kết quả cũ, không chạy lại (chạy lại sẽ tự xung đột với write của chính nó).
+//! Mọi batch khác mà không nối đúng vào chuỗi (cùng `v` khác nội dung, `v` cũ hơn, `prev` không khớp version cuối) bị
+//! từ chối tường minh, kể cả `prev` vượt version cuối: như log (`AppendGap`), không chờ, vì M1 có một proxy duy nhất
+//! nên batch tới sớm hơn chuỗi chỉ có thể là bug.
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use crate::types::{Key, KeyRange, Version};
+use vanta_rt::Listener;
+
+use crate::BugFlags;
+use crate::msg::{RsReq, RsResp};
+use crate::rpc::serve;
+use crate::types::{ConflictTxn, Decision, Key, KeyRange, Version};
+
+/// Cửa sổ `too_old`: 5 s giả lập = 5·10^6 version (ADR-0015 V1: 1 version = 1 µs). Heartbeat của proxy (V3, 100 ms)
+/// giữ `committed_version`, tức GRV, trong cửa sổ khi hệ rảnh.
+pub const WINDOW: Version = 5_000_000;
+/// Số biên tối thiểu trước khi `expire` chạy; sau mỗi lần chạy ngưỡng thành gấp đôi số biên còn lại, nên `expire`
+/// (O(số biên)) không chạy trên mỗi batch và bộ nhớ không quá ~2 lần số bậc còn sống.
+const EXPIRE_MIN: usize = 4096;
 
 /// Hàm bậc thang `key -> version`: entry `(b, v)` nghĩa là mọi key trong `[b, b_kế)` có write cuối ở version `v`.
 /// Biên đầu tiên luôn là key rỗng (không bao giờ bị xoá), nên mọi key đều thuộc đúng một bậc; version `0` là "chưa ai
@@ -28,6 +53,11 @@ impl Default for StepMap {
 impl StepMap {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Số biên (số bậc), để quyết định lúc nào `expire`.
+    fn len(&self) -> usize {
+        self.steps.len()
     }
 
     /// Version của bậc chứa `k`.
@@ -96,6 +126,96 @@ impl StepMap {
             keep
         });
     }
+}
+
+/// Kết quả đang giữ để trả lại cho retry: đúng một batch (V2).
+struct Cached {
+    prev: Version,
+    v: Version,
+    txns: Vec<ConflictTxn>,
+    decisions: Vec<Decision>,
+}
+
+/// Trạng thái của vai trò resolver; hàm thuần theo trạng thái nên test được không cần runtime.
+pub struct Resolver {
+    map: StepMap,
+    /// Version của batch cuối đã xử lý (0 = chưa có).
+    last: Version,
+    cached: Option<Cached>,
+    expire_at: usize,
+    bugs: BugFlags,
+}
+
+impl Resolver {
+    pub fn new(bugs: BugFlags) -> Self {
+        Resolver {
+            map: StepMap::new(),
+            last: 0,
+            cached: None,
+            expire_at: EXPIRE_MIN,
+            bugs,
+        }
+    }
+
+    /// Decision của từng transaction của batch `(prev, v)`, hoặc `None` nếu batch bị từ chối (xem đầu file).
+    pub fn resolve(
+        &mut self,
+        prev: Version,
+        v: Version,
+        txns: Vec<ConflictTxn>,
+    ) -> Option<Vec<Decision>> {
+        if let Some(c) = &self.cached
+            && c.v == v
+        {
+            return (c.prev == prev && c.txns == txns).then(|| c.decisions.clone());
+        }
+        if prev != self.last || v <= prev {
+            return None;
+        }
+        let oldest = v.saturating_sub(WINDOW);
+        let decisions: Vec<Decision> = txns
+            .iter()
+            .map(|t| {
+                if t.rv < oldest {
+                    Decision::TooOld
+                // K1 (đột biến): bỏ kiểm read range.
+                } else if !self.bugs.k1 && t.reads.iter().any(|r| self.map.conflicts(r, t.rv)) {
+                    Decision::Conflict
+                } else {
+                    t.writes.iter().for_each(|w| self.map.insert(w, v));
+                    Decision::Accepted
+                }
+            })
+            .collect();
+        self.last = v;
+        if self.map.len() > self.expire_at {
+            self.map.expire(oldest);
+            self.expire_at = (2 * self.map.len()).max(EXPIRE_MIN);
+        }
+        self.cached = Some(Cached {
+            prev,
+            v,
+            txns,
+            decisions: decisions.clone(),
+        });
+        Some(decisions)
+    }
+}
+
+/// Phục vụ `resolve` trên `listener` cho tới khi process chết.
+pub async fn run(listener: Listener, bugs: BugFlags) {
+    let r = Rc::new(RefCell::new(Resolver::new(bugs)));
+    serve(listener, move |q: RsReq| {
+        let r = Rc::clone(&r);
+        async move {
+            let RsReq::Resolve { prev, v, txns } = q;
+            match r.borrow_mut().resolve(prev, v, txns) {
+                Some(decisions) => RsResp::Resolved(decisions),
+                None => RsResp::Rejected,
+            }
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -246,5 +366,161 @@ mod tests {
         assert_eq!((sm.at(b""), sm.at(&c), sm.at(&d)), (13, 0, 0));
         assert_eq!(sm.steps.len(), 2);
         let _ = (a, b);
+    }
+
+    fn rng(b: &str, e: &str) -> KeyRange {
+        KeyRange::new(b, e)
+    }
+
+    fn txn(rv: Version, reads: &[KeyRange], writes: &[KeyRange]) -> ConflictTxn {
+        ConflictTxn {
+            rv,
+            reads: reads.to_vec(),
+            writes: writes.to_vec(),
+        }
+    }
+
+    fn resolve(
+        r: &mut Resolver,
+        prev: Version,
+        v: Version,
+        txns: Vec<ConflictTxn>,
+    ) -> Vec<Decision> {
+        r.resolve(prev, v, txns).expect("batch hợp lệ")
+    }
+
+    #[test]
+    fn verdicts_follow_the_chain_in_idx_order() {
+        use Decision::{Accepted, Conflict, TooOld};
+        let mut r = Resolver::new(BugFlags::default());
+        // Batch 10: A ghi [a,c) rồi B đọc [b,d) cùng batch (rv 5 < 10): conflict với write của A đứng trước.
+        // C đọc [x,y) không giao: nhận. D chỉ ghi, không đọc: nhận dù giao write của A.
+        let a = txn(5, &[], &[rng("a", "c")]);
+        let b = txn(5, &[rng("b", "d")], &[rng("m", "n")]);
+        let c = txn(5, &[rng("x", "y")], &[rng("p", "q")]);
+        let d = txn(5, &[], &[rng("a", "b")]);
+        assert_eq!(
+            resolve(&mut r, 0, 10, vec![a, b, c, d]),
+            [Accepted, Conflict, Accepted, Accepted]
+        );
+        // B abort nên [m,n) không được ghi: batch kế đọc nó với rv 5 vẫn qua; đọc [a,b) rv 9 conflict (write ở 10);
+        // đọc với rv 10 (write đúng bằng rv) không conflict.
+        let t = |rv, k: &str, e: &str| txn(rv, &[rng(k, e)], &[]);
+        assert_eq!(
+            resolve(
+                &mut r,
+                10,
+                20,
+                vec![t(5, "m", "n"), t(9, "a", "b"), t(10, "a", "b")]
+            ),
+            [Accepted, Conflict, Accepted]
+        );
+        // TooOld: `rv < v - WINDOW`; đúng bằng thì còn trong cửa sổ.
+        let v = WINDOW + 100;
+        assert_eq!(
+            resolve(&mut r, 20, v, vec![t(99, "a", "b"), t(100, "k", "l")]),
+            [TooOld, Accepted]
+        );
+        // Transaction chỉ ghi nhưng `rv` quá cũ cũng bị `TooOld` (spec: bước 1 áp cho mọi transaction).
+        assert_eq!(
+            resolve(&mut r, v, v + 1, vec![txn(0, &[], &[rng("a", "b")])]),
+            [TooOld]
+        );
+    }
+
+    #[test]
+    fn empty_batch_advances_the_chain() {
+        let mut r = Resolver::new(BugFlags::default());
+        assert_eq!(resolve(&mut r, 0, 5, vec![]), []);
+        assert_eq!(
+            resolve(&mut r, 5, 9, vec![txn(1, &[], &[rng("a", "b")])]),
+            [Decision::Accepted]
+        );
+    }
+
+    #[test]
+    fn retry_of_the_same_batch_returns_the_same_verdicts_without_rerunning() {
+        use Decision::{Accepted, Conflict};
+        let mut r = Resolver::new(BugFlags::default());
+        // Hai transaction: T0 ghi [a,b); T1 đọc [a,b) (xung đột trong batch). Chạy lại thật sự sẽ cho T0 `Conflict`
+        // (tự xung đột với write của chính nó ở version 10 nếu rv của nó là 10) hoặc đổi bitmap; cache thì không.
+        let batch = vec![
+            txn(5, &[rng("a", "b")], &[rng("a", "b")]),
+            txn(5, &[rng("a", "b")], &[]),
+        ];
+        let first = resolve(&mut r, 0, 10, batch.clone());
+        assert_eq!(first, [Accepted, Conflict]);
+        for _ in 0..3 {
+            assert_eq!(resolve(&mut r, 0, 10, batch.clone()), first);
+        }
+        // Batch kế nối đúng chuỗi vẫn chạy bình thường sau các retry.
+        assert_eq!(
+            resolve(&mut r, 10, 11, vec![txn(5, &[rng("a", "b")], &[])]),
+            [Conflict]
+        );
+    }
+
+    #[test]
+    fn batches_off_the_chain_are_rejected_explicitly() {
+        let mut r = Resolver::new(BugFlags::default());
+        let batch = vec![txn(1, &[], &[rng("a", "b")])];
+        assert!(r.resolve(0, 10, batch.clone()).is_some());
+        // cùng v khác nội dung / khác prev
+        assert_eq!(r.resolve(0, 10, vec![txn(1, &[], &[rng("a", "c")])]), None);
+        assert_eq!(r.resolve(3, 10, batch.clone()), None);
+        assert!(r.resolve(10, 20, vec![]).is_some());
+        // v cũ hơn kết quả đang giữ (kể cả đúng batch cũ đã bị thay): lỗi, không đoán
+        assert_eq!(r.resolve(0, 10, batch.clone()), None);
+        // prev vượt version cuối (lỗ hổng), prev cũ với v mới, v <= prev
+        assert_eq!(r.resolve(30, 40, batch.clone()), None);
+        assert_eq!(r.resolve(10, 30, batch.clone()), None);
+        assert_eq!(r.resolve(20, 20, batch), None);
+        // chuỗi không bị các lần từ chối làm lệch
+        assert!(r.resolve(20, 21, vec![]).is_some());
+    }
+
+    #[test]
+    fn k1_skips_the_read_check_but_keeps_too_old() {
+        let mut r = Resolver::new(BugFlags {
+            k1: true,
+            ..BugFlags::default()
+        });
+        let w = txn(0, &[], &[rng("a", "b")]);
+        let rd = txn(0, &[rng("a", "b")], &[]);
+        assert_eq!(resolve(&mut r, 0, 10, vec![w, rd]), [Decision::Accepted; 2]);
+        let v = WINDOW + 50;
+        assert_eq!(
+            resolve(&mut r, 10, v, vec![txn(1, &[], &[])]),
+            [Decision::TooOld]
+        );
+    }
+
+    #[test]
+    fn expire_runs_when_boundaries_pile_up_and_keeps_verdicts_correct() {
+        let mut r = Resolver::new(BugFlags::default());
+        let key = |i: u32| format!("k{i:06}");
+        // Nhiều ghi điểm rời nhau ở version cũ, rồi một batch ở xa hơn WINDOW: expire gộp, kết quả đọc không đổi.
+        let writes: Vec<ConflictTxn> = (0..3 * EXPIRE_MIN as u32)
+            .map(|i| txn(0, &[], &[KeyRange::point(key(i).as_bytes())]))
+            .collect();
+        assert!(
+            resolve(&mut r, 0, 10, writes)
+                .iter()
+                .all(|v| *v == Decision::Accepted)
+        );
+        assert!(r.map.len() > EXPIRE_MIN);
+        // Sau batch đầu ngưỡng đã nhảy lên 2x số biên; đặt lại để batch sau chạm nhánh `expire`.
+        assert!(r.expire_at > r.map.len());
+        r.expire_at = EXPIRE_MIN;
+        let far = 10 * WINDOW;
+        // rv = far - WINDOW: còn trong cửa sổ; mọi write ở version 10 đã cũ hơn rv nên không conflict.
+        let rd = txn(far - WINDOW, &[rng("k", "l")], &[rng("zz", "zzz")]);
+        assert_eq!(resolve(&mut r, 10, far, vec![rd]), [Decision::Accepted]);
+        assert_eq!(r.map.len(), 3, "{{\"\"→0, zz→far, zzz→0}} sau expire");
+        let rd = txn(far - 1, &[rng("zz", "zzy")], &[]);
+        assert_eq!(
+            resolve(&mut r, far, far + 1, vec![rd]),
+            [Decision::Conflict]
+        );
     }
 }

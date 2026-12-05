@@ -280,6 +280,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         let bugs = BugFlags {
             k4: BUG == K4,
             k5: BUG == K5,
+            ..BugFlags::default()
         };
         let (px, st, lg, mut procs) = spawn_roles(&machines, bugs);
         let rec = Rc::new(Recorder::default());
