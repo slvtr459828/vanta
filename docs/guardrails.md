@@ -77,6 +77,19 @@ Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong da
 `vsim allocs` đếm số alloc và byte yêu cầu của `run(seed)` cho 20 seed (0..20) mỗi workload golden, so với `golden/allocs.txt`, tolerance 0: tăng hay giảm đều đỏ, thông báo in từng dòng `workload seed: allocs A→B (+d), bytes X→Y` kèm tổng mỗi workload. Sim đơn luồng và `vsim` chạy mỗi seed một thread nên số đếm tất định; lệnh tự kiểm `-j1` so với `-jN` và đỏ nếu khác nhau.
 - Chỉ gate ở release x86_64 (debug bị từ chối: LLVM bỏ alloc ở release mà debug thì không). Đo ở `crates/vanta-sim-run/src/alloc_count.rs` (`#[global_allocator]` bọc `System`, bộ đếm `thread_local!` const, đếm `alloc`/`alloc_zeroed`/`realloc`, không đếm dealloc), reset/read nằm trong closure `catch_unwind` quanh `run(seed)` ở `runner.rs`.
 - Đổi có chủ ý (đường dữ liệu dài hơn hoặc ngắn đi, đổi toolchain làm `std` đổi alloc): `vsim allocs --update` (build release sim), commit diff của `golden/allocs.txt`. Không gắn với `SEED_EPOCH`.
+## Tất định chéo kiến trúc (ADR-0013 A6)
+- **Phạm vi**: chỉ sim. Digest của 1000 seed cho mỗi workload golden (>= 3) phải giống hệt giữa x86_64 và aarch64. Không
+  chạy `cargo test` hay backend thật (io_uring) trên ARM, không gate alloc trên aarch64.
+- **Một script, hai nơi gọi**: `scripts/arch-digests.sh <out-file>` (biến `VSIM` là lệnh, có thể có tiền tố qemu) chạy
+  `vsim golden` rồi `vsim digests` từng workload; hai nơi chạy rồi `cmp` hai tệp.
+- **GitHub là nơi có thẩm quyền**: `.github/workflows/cross-arch.yml` build native trên `ubuntu-24.04` và
+  `ubuntu-24.04-arm`, job `compare` chạy `cmp`. Workflow chưa chạy cho tới khi repo được push và bật Actions; trước khi
+  bật phải kiểm giá phút chạy ARM cho repo private. Không chạy `ci.sh` đầy đủ trên GitHub.
+- **Local tuỳ chọn**: `ci.sh` có bước "aarch64 (qemu, tuỳ chọn)" (target dir `target/sim-aarch64`). Muốn chạy thật:
+  cài `qemu-aarch64-static` và `rustup target add aarch64-unknown-linux-musl`; thiếu một trong hai thì bước in `SKIP`.
+  Không thêm `targets` vào `rust-toolchain.toml` để máy khác khỏi tải target không dùng.
+- **Fixture âm** (thử tay, không commit): làm digest của một workload phụ thuộc `cfg!(target_arch = "aarch64")` thì
+  bước aarch64 của `ci.sh` đỏ ở `cmp`.
 
 ## Lỗ hổng đã biết
 - **Float literal suy luận**: `let x = 1.5; x > 0.0` không bị bắt (không có tên kiểu, không phải số học, không phải `==`). Chỉ phép toán số học, so sánh bằng, và chỗ viết tên `f32`/`f64` bị bắt.

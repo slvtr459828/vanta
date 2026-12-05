@@ -38,6 +38,9 @@ fn usage() -> &'static str {
   vsim allocs [--update] [--file PATH] [-j N]
       Kiểm (hoặc ghi) baseline alloc: số alloc/byte của 20 seed cố định mỗi workload golden, tolerance 0 (tăng hay
       giảm đều đỏ). Tự kiểm -j1 vs -jN. Chỉ chạy ở build release (golden/allocs.txt).
+  vsim digests --workload W --seeds A..B [-j N]
+      In `D <seed> <kind> 0x<digest>` mỗi seed (dùng bởi `determinism` và `scripts/arch-digests.sh`: so digest chéo
+      kiến trúc).
   vsim workloads
       Liệt kê workload.
 
@@ -74,7 +77,7 @@ fn main() -> ExitCode {
         "run" => runner::cmd_run(&flags),
         "repro" => runner::cmd_repro(&flags),
         "determinism" => determinism::cmd_determinism(&flags),
-        "digests" => determinism::cmd_digests(&flags), // nội bộ: process con của `determinism`
+        "digests" => determinism::cmd_digests(&flags),
         "golden" => golden::cmd_golden(&flags),
         "allocs" => allocs::cmd_allocs(&flags),
         _ => Err(format!("lệnh lạ: {cmd}")),

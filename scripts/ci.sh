@@ -86,6 +86,23 @@ scripts/check-features.sh
 step "symbol"
 scripts/check-symbols.sh
 
+step "aarch64 (qemu, tuỳ chọn): digest sim khớp x86_64 (ADR-0013 A6)"
+if command -v qemu-aarch64-static >/dev/null && rustup target list --installed 2>/dev/null | grep -qx aarch64-unknown-linux-musl; then
+  A64_DIR="$ROOT/target/sim-aarch64"
+  RUSTFLAGS="--cfg vanta_sim -C linker=rust-lld" CARGO_TARGET_DIR="$A64_DIR" \
+    cargo build --release -q -p vanta-sim-run --bin vsim --target aarch64-unknown-linux-musl
+  A64_OUT="$A64_DIR/digests"; mkdir -p "$A64_OUT"
+  VSIM="qemu-aarch64-static $A64_DIR/aarch64-unknown-linux-musl/release/vsim" scripts/arch-digests.sh "$A64_OUT/aarch64.txt"
+  VSIM="$VSIM" scripts/arch-digests.sh "$A64_OUT/x86_64.txt"
+  if ! cmp "$A64_OUT/x86_64.txt" "$A64_OUT/aarch64.txt"; then
+    diff "$A64_OUT/x86_64.txt" "$A64_OUT/aarch64.txt" | head || true
+    echo "FAIL: digest x86_64 và aarch64 lệch nhau"; exit 1
+  fi
+  echo "ok  digest x86_64 == aarch64 (qemu)"
+else
+  echo "SKIP aarch64: không có qemu/target; GitHub CI (cross-arch.yml) là nơi kiểm có thẩm quyền"
+fi
+
 step "fixtures clippy: mỗi fixture phải đỏ ĐÚNG lint mong đợi"
 cd guardrail-fixtures
 export CARGO_TARGET_DIR="$FX_DIR"

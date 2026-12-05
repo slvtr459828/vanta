@@ -1,0 +1,36 @@
+# Kiểm tất định chéo kiến trúc (ADR-0013 A6): digest sim x86_64 == aarch64. Chỉ làm việc này; ci.sh đầy đủ không chạy ở đây.
+name: cross-arch
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  digests:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Image ARM có thể thiếu rustup: cài nếu chưa có. `rustup show` để rust-toolchain.toml tự cài đúng phiên bản.
+      - name: rustup
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup show
+      - name: build vsim
+        run: RUSTFLAGS="--cfg vanta_sim" cargo build --release -p vanta-sim-run --bin vsim
+      - name: digests
+        run: VSIM=target/release/vsim scripts/arch-digests.sh "digests-${{ matrix.os }}.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digests-${{ matrix.os }}
+          path: digests-${{ matrix.os }}.txt
+  compare:
+    needs: digests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - run: cmp digests-ubuntu-24.04/*.txt digests-ubuntu-24.04-arm/*.txt
