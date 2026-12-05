@@ -222,8 +222,13 @@ pub async fn run(listener: Listener, bugs: BugFlags) {
 mod tests {
     use super::*;
 
-    /// Không gian key nhỏ: `[k]` với `k` trong `0..KEYS`; `end = KEYS` là "sau key cuối".
-    const KEYS: usize = 12;
+    /// Không gian key đã sắp xếp, gồm biên đầu `""`, key 1-3 byte, và các cặp `k`/`k\0` (key liền kề nhau trong thứ
+    /// tự) để chạm biên đầu và biên `[k, k\0)` của point range. `end = KEYS` là "sau key cuối".
+    const UNIVERSE: [&[u8]; 16] = [
+        b"", b"\0", b"\0\0", b"a", b"a\0", b"a\0\0", b"ab", b"b", b"k", b"k\0", b"k\0\0", b"kk",
+        b"kz", b"z", b"z\0", b"\xff",
+    ];
+    const KEYS: usize = UNIVERSE.len();
 
     struct Lcg(u64);
     impl Lcg {
@@ -238,7 +243,9 @@ mod tests {
 
     fn key(i: usize) -> Key {
         // `KEYS` là mốc "sau cùng" (vẫn là một key hợp lệ lớn hơn mọi key khác).
-        vec![u8::try_from(i).expect("small")]
+        UNIVERSE
+            .get(i)
+            .map_or_else(|| vec![0xff; 4], |k| k.to_vec())
     }
 
     fn range(g: &mut Lcg) -> (usize, usize) {
@@ -280,6 +287,11 @@ mod tests {
             assert_eq!(sm.at(&key(k)), m.0[k], "{ctx}: key {k}");
         }
         assert_eq!(sm.steps.keys().next(), Some(&Key::new()), "{ctx}: biên đầu");
+    }
+
+    #[test]
+    fn universe_is_strictly_sorted() {
+        assert!((0..KEYS).all(|i| key(i) < key(i + 1)));
     }
 
     #[test]
