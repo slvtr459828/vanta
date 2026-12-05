@@ -3,11 +3,10 @@
 //! (`witness::check`) trên history và log chốt sau barrier.
 //!
 //! # Bản đúng và fixture đột biến
-//! `KvRandom<OK>` (`kv-random`) chỉ chạy transaction ghi mù và chỉ đọc: hệ chưa có resolver (phase 04) nên transaction
-//! đọc-ghi tranh chấp chưa được serializable. Ba fixture CỐ Ý fail (`golden = false`, không vào CI), mỗi cái chứng minh
-//! witness có răng:
-//! - `NORESOLVER` (`kv-noresolver`): proxy bỏ qua resolver (`BugFlags::no_resolver`), thêm transaction đọc-ghi trộn ⇒ lost
-//!   update/write skew;
+//! `KvRandom<OK>` (`kv-random`) chạy ba kiểu transaction: ghi mù, chỉ đọc, và trộn đọc-ghi trên 16 key chung (tranh chấp
+//! cao): resolver phải bắt `Conflict` để lịch sử vẫn serializable theo `(cv, idx)`. Các fixture CỐ Ý fail
+//! (`golden = false`, không vào CI), mỗi cái chứng minh witness có răng:
+//! - `NORESOLVER` (`kv-noresolver`): proxy bỏ qua resolver (`BugFlags::no_resolver`) ⇒ lost update/write skew;
 //! - `K4` (`kv-k4`): storage trả đọc khi `applied < rv` (`BugFlags::k4`);
 //! - `K5` (`kv-k5`): proxy ack trước khi log nhận, append lỗi thì bỏ batch (`BugFlags::k5`).
 //!
@@ -51,10 +50,8 @@ pub const K5: u8 = 3;
 /// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
 pub struct KvRandom<const BUG: u8>;
 
-/// Số kiểu transaction: 0 = ghi mù, 1 = chỉ đọc, 2 = trộn (chỉ `NORESOLVER`, vì chưa có resolver).
-const fn modes(bug: u8) -> u64 {
-    if bug == NORESOLVER { 3 } else { 2 }
-}
+/// Số kiểu transaction: 0 = ghi mù, 1 = chỉ đọc, 2 = trộn.
+const MODES: u64 = 3;
 
 fn below(n: u64) -> u64 {
     with_rng(Stream::App, |r| r.below(n))
@@ -124,14 +121,14 @@ async fn run_ops(
     Ok(())
 }
 
-async fn one_txn(rec: &Recorder, cl: &Client, cid: u8, modes: u64) {
+async fn one_txn(rec: &Recorder, cl: &Client, cid: u8) {
     let (id, idx) = rec.invoke(cid);
     let mut t = match cl.begin().await {
         Ok(t) => t,
         Err(e) => return rec.finish(idx, Outcome::Aborted(why(e))),
     };
     rec.set_rv(idx, t.read_version());
-    let mode = below(modes);
+    let mode = below(MODES);
     if let Err(e) = run_ops(rec, idx, id, mode, &mut t).await {
         return rec.finish(idx, Outcome::Aborted(why(e)));
     }
@@ -152,12 +149,12 @@ async fn one_txn(rec: &Recorder, cl: &Client, cid: u8, modes: u64) {
     rec.finish(idx, outcome);
 }
 
-async fn client_loop(rec: Rc<Recorder>, cid: u8, px: Addr, st: Addr, modes: u64) {
+async fn client_loop(rec: Rc<Recorder>, cid: u8, px: Addr, st: Addr) {
     let cl = Client::new(px, st);
     loop {
         // Nghỉ 10..30 ms: ~1000 transaction mỗi seed với 3 client trong 10 s giả lập.
         sleep(Duration::from_millis(10 + below(21))).await;
-        one_txn(&rec, &cl, cid, modes).await;
+        one_txn(&rec, &cl, cid).await;
     }
 }
 
@@ -307,7 +304,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         let mut clients = Vec::new();
         for cid in 0..CLIENTS {
             let pc = spawn_process_on(machines[5 + usize::from(cid)]).expect("up");
-            spawn_in(pc, client_loop(Rc::clone(&rec), cid, px, st, modes(BUG))).expect("alive");
+            spawn_in(pc, client_loop(Rc::clone(&rec), cid, px, st)).expect("alive");
             clients.push(pc);
         }
         procs.extend(&clients);
