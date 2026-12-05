@@ -16,6 +16,9 @@
 //! `rv < cv` NGHIÊM NGẶT: ADR-0015 V3, GRV = `committed_version` và version mới cấp luôn lớn hơn mọi version đã cấp,
 //! nên `rv == cv` cũng là bịa.
 //!
+//! Cũng với transaction đã vào log: `cv - rv <= WINDOW` (`resolver::WINDOW`); lâu hơn thì resolver phải trả `TooOld`
+//! nên không bao giờ có slice của nó trong log.
+//!
 //! Log tự nhất quán: version tăng nghiêm ngặt (chuỗi `prev` của `Batch` chính là version đứng trước nên không còn gì
 //! để kiểm thêm).
 //!
@@ -49,6 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::ops::Bound;
 
+use vanta_kv::resolver::WINDOW;
 use vanta_kv::types::{Batch, Key, KeyRange, Mutation, Value, Version, key_after};
 use vanta_sim::Verdict;
 
@@ -225,14 +229,22 @@ fn match_log(txns: &[Txn], log: &[Batch]) -> Result<Matched, String> {
         }
     }
     for (t, at) in txns.iter().zip(&at) {
-        if let (Some(p), Some(rv)) = (at, t.rv)
-            && rv >= p.0
-        {
-            return Err(format!(
-                "{} read version {rv} >= its commit version {}",
-                label(t),
-                p.0
-            ));
+        if let (Some(p), Some(rv)) = (at, t.rv) {
+            if rv >= p.0 {
+                return Err(format!(
+                    "{} read version {rv} >= its commit version {}",
+                    label(t),
+                    p.0
+                ));
+            }
+            // Resolver trả `TooOld` khi `rv < v - WINDOW`: transaction ngủ lâu hơn cửa sổ không được vào log.
+            if p.0 - rv > WINDOW {
+                return Err(format!(
+                    "{} read version {rv} is more than WINDOW ({WINDOW}) behind its commit version {}: the resolver must answer too_old",
+                    label(t),
+                    p.0
+                ));
+            }
         }
     }
     Ok(Matched { at, owners })
@@ -1353,5 +1365,19 @@ mod tests {
         let w = wr(1, 0, vec![clear("a", "m")], 10, 0);
         let t2 = conflict(base(2, Some(5), vec![get("f", None)], Outcome::Unknown));
         pass(&[w.clone(), t2], &[batch(10, &[&w])]);
+    }
+
+    #[test]
+    fn commit_further_than_the_window_behind_its_read_version_is_a_violation() {
+        // cv - rv = WINDOW + 1: resolver phải trả TooOld.
+        let late = wr(1, 10, vec![set("a", "1")], 11 + WINDOW, 0);
+        fail(
+            std::slice::from_ref(&late),
+            &[batch(11 + WINDOW, &[&late])],
+            "more than WINDOW",
+        );
+        // đối xứng: cv - rv == WINDOW thì `rv >= v - WINDOW`, resolver còn nhận.
+        let edge = wr(1, 10, vec![set("a", "1")], 10 + WINDOW, 0);
+        pass(std::slice::from_ref(&edge), &[batch(10 + WINDOW, &[&edge])]);
     }
 }
