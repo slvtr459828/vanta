@@ -34,13 +34,22 @@
 //! chứng minh snapshot isolation). Transaction chưa vào log (`Aborted`, `ReadOnly`, `Unknown` chưa commit): đọc khớp
 //! snapshot tại `rv`. `get_range` được tái tính từ range + `limit` đã ghi, trộn write set cục bộ rồi mới cắt (như client).
 //!
+//! # (c) Abort oan
+//! Resolver trả `Conflict` bừa (ví dụ cho mọi transaction có đọc) không làm history sai theo (a)/(b): transaction bị abort
+//! không vào log, nên replay không có gì để so. Kiểm riêng: mỗi `Aborted("conflict")` phải có một transaction đã vào log
+//! (kể cả `Unknown`) với `cv' > rv` ghi vào read range của nó (tính lại từ op như client: `get` không đọc từ write set
+//! cục bộ là điểm, `get_range` là `[begin, key_cuối\0)` nếu chạm `limit`, không thì cả range) VÀ `invoke(T') <=
+//! response(T)`: T' không thể là nguyên nhân nếu invoke sau khi T đã nhận trả lời. Đây là cận dưới: history không ghi
+//! version `v` của batch chứa T (thêm vào sẽ đổi wire format), nên không chặn được nguyên nhân là một writer muộn hơn
+//! batch của T nếu nó vẫn invoke trước `response(T)`.
+//!
 //! Chi phí replay: `ClearRange` duyệt cả trạng thái (`retain`), O(|state|). Workload M1 chỉ có ~20 key nên rẻ; đổi
 //! workload sang keyspace lớn thì xét lại (điều kiện xoá: dùng `BTreeMap::extract_if` hoặc range xoá có chỉ mục).
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::ops::Bound;
 
-use vanta_kv::types::{Batch, Key, KeyRange, Mutation, Value, Version};
+use vanta_kv::types::{Batch, Key, KeyRange, Mutation, Value, Version, key_after};
 use vanta_sim::Verdict;
 
 use crate::history::{Op, Outcome, Txn};
@@ -81,7 +90,8 @@ fn verify(txns: &[Txn], log: &[Batch]) -> Result<(), String> {
     }
     let m = match_log(txns, log)?;
     real_time(txns, &m.at)?;
-    replay(txns, log, &m)
+    replay(txns, log, &m)?;
+    justified_conflicts(txns, log, &m)
 }
 
 fn pos(v: Version, i: usize) -> Pos {
@@ -474,6 +484,76 @@ fn check_reads(t: &Txn, state: &State, at: Where) -> Result<(), String> {
     Ok(())
 }
 
+/// Read range mà client đã gửi cho resolver, tính lại từ op theo đúng quy tắc của `Transaction::get`/`get_range`.
+fn read_ranges(t: &Txn) -> Vec<KeyRange> {
+    let mut out = Vec::new();
+    for (n, op) in t.ops.iter().enumerate() {
+        match op {
+            Op::Get { key, .. } if local_get(&t.ops[..n], key).is_none() => {
+                out.push(KeyRange::point(key));
+            }
+            Op::Range { range, limit, rows } => out.push(if range.is_empty() {
+                range.clone()
+            } else if *limit == 0 {
+                KeyRange::new(range.begin.clone(), range.begin.clone())
+            } else if rows.len() == *limit {
+                KeyRange::new(range.begin.clone(), key_after(&rows[rows.len() - 1].0))
+            } else {
+                range.clone()
+            }),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Một mutation của slice có giao một trong các read range không.
+fn writes_into(s: &[Mutation], reads: &[KeyRange]) -> bool {
+    s.iter().any(|m| {
+        reads.iter().any(|r| match m {
+            Mutation::Set(k, _) => r.contains(k),
+            Mutation::ClearRange(c) => {
+                !c.is_empty() && !r.is_empty() && c.begin < r.end && r.begin < c.end
+            }
+        })
+    })
+}
+
+/// Mục (c) đầu file: mỗi `Aborted("conflict")` phải có nguyên nhân khả dĩ trong log.
+fn justified_conflicts(txns: &[Txn], log: &[Batch], m: &Matched) -> Result<(), String> {
+    for t in txns
+        .iter()
+        .filter(|t| t.outcome == Outcome::Aborted("conflict"))
+    {
+        let (Some(rv), Some(resp)) = (t.rv, t.response) else {
+            return Err(format!(
+                "{} aborted (conflict) without a read version or response",
+                label(t)
+            ));
+        };
+        let reads = read_ranges(t);
+        let first = m.owners.partition_point(|((v, _), _)| *v <= rv);
+        let cause = m.owners[first..].iter().any(|&((v, i), o)| {
+            txns[o].invoke <= resp
+                && log
+                    .binary_search_by_key(&v, |b| b.0)
+                    .is_ok_and(|b| writes_into(&log[b].1[i as usize], &reads))
+        });
+        if !cause {
+            return Err(format!(
+                "{} aborted (conflict) at read version {rv} but no transaction that committed after it, and invoked by its response, wrote into its read ranges [{}]",
+                label(t),
+                reads
+                    .iter()
+                    .map(|r| format!("{}..{}", show(&r.begin), show(&r.end)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,7 +937,7 @@ mod tests {
             1,
             Some(0),
             vec![set("a", "5"), get("a", Some("5"))],
-            Outcome::Aborted("conflict"),
+            Outcome::Aborted("reset"),
         );
         pass(&[ab], &[]);
         let ab = base(
@@ -964,11 +1044,11 @@ mod tests {
         let log = [batch(10, &[&t])];
         // Aborted mà có trong log.
         let mut ab = t.clone();
-        ab.outcome = Outcome::Aborted("conflict");
+        ab.outcome = Outcome::Aborted("reset");
         fail(
             std::slice::from_ref(&ab),
             &log,
-            "aborted (conflict) yet is in the log",
+            "aborted (reset) yet is in the log",
         );
         pass(&[ab], &[]);
         // ReadOnly mà có trong log.
@@ -1185,5 +1265,93 @@ mod tests {
             ranges_cut > 2_000,
             "phải có đủ ca limit cắt giữa: {ranges_cut}"
         );
+    }
+
+    fn conflict(mut t: Txn) -> Txn {
+        t.outcome = Outcome::Aborted("conflict");
+        t
+    }
+
+    /// T2 (rv 5) chạy `t2_ops` rồi bị abort `conflict`; T1 ghi `writer_key` ở cv 10 (invoke/response mặc định 0/1000).
+    /// `init`: T0 ghi sẵn các key này ở cv 3, để `get_range` của T2 có hàng trả về.
+    fn conflict_over(init: &[&str], writer_key: &str, t2_ops: Vec<Op>) -> (Vec<Txn>, Vec<Batch>) {
+        let t0 = wr(9, 0, init.iter().map(|k| set(k, "0")).collect(), 3, 0);
+        let w = wr(1, 3, vec![set(writer_key, "1")], 10, 0);
+        let t2 = conflict(base(2, Some(5), t2_ops, Outcome::Unknown));
+        let mut log = vec![batch(3, &[&t0]), batch(10, &[&w])];
+        let mut txns = vec![t0, w, t2];
+        if init.is_empty() {
+            txns.remove(0);
+            log.remove(0);
+        }
+        (txns, log)
+    }
+
+    fn conflict_case(writer_key: &str, t2_ops: Vec<Op>) -> (Vec<Txn>, Vec<Batch>) {
+        conflict_over(&[], writer_key, t2_ops)
+    }
+
+    #[test]
+    fn conflict_needs_a_committed_writer_into_its_read_set() {
+        let (t, l) = conflict_case("a", vec![get("a", None), set("b", "9")]);
+        pass(&t, &l);
+        // writer ghi key khác: abort oan.
+        let (t, l) = conflict_case("c", vec![get("a", None), set("b", "9")]);
+        fail(&t, &l, "aborted (conflict)");
+        // không đọc gì thì không thể xung đột.
+        let (t, l) = conflict_case("a", vec![set("b", "9")]);
+        fail(&t, &l, "aborted (conflict)");
+        // không có writer nào sau rv: writer cv 10 <= rv 10.
+        let w = wr(1, 0, vec![set("a", "1")], 10, 0);
+        let t2 = conflict(base(
+            2,
+            Some(10),
+            vec![get("a", Some("1"))],
+            Outcome::Unknown,
+        ));
+        fail(&[w.clone(), t2], &[batch(10, &[&w])], "aborted (conflict)");
+        // đối xứng: rv 9 < cv 10.
+        let t2 = conflict(base(2, Some(9), vec![get("a", None)], Outcome::Unknown));
+        pass(&[w.clone(), t2], &[batch(10, &[&w])]);
+    }
+
+    #[test]
+    fn conflict_cause_must_have_been_invoked_before_the_abort_was_answered() {
+        // T1 invoke 2000 > response 1000 của T2: không thể là nguyên nhân.
+        let w = when(wr(1, 0, vec![set("a", "1")], 10, 0), 2000, 3000);
+        let t2 = conflict(base(2, Some(5), vec![get("a", None)], Outcome::Unknown));
+        fail(
+            &[w.clone(), t2.clone()],
+            &[batch(10, &[&w])],
+            "aborted (conflict)",
+        );
+        let w = when(w, 500, 3000);
+        pass(&[w.clone(), t2], &[batch(10, &[&w])]);
+        // `Unknown` đã vào log vẫn là nguyên nhân hợp lệ.
+        let mut u = unknown(1, 0, vec![set("a", "1")]);
+        u.invoke = 0;
+        let t2 = conflict(base(2, Some(5), vec![get("a", None)], Outcome::Unknown));
+        pass(&[u.clone(), t2], &[batch(10, &[&u])]);
+    }
+
+    #[test]
+    fn conflict_read_range_follows_the_client_rules() {
+        // `get_range` chạm limit: read range là [a, b\0), nên ghi `c` ngoài nó không phải nguyên nhân...
+        let hit = vec![range("a", "z", 2, &[("a", "0"), ("b", "0")])];
+        let (t, l) = conflict_over(&["a", "b"], "c", hit.clone());
+        fail(&t, &l, "aborted (conflict)");
+        // ... còn ghi `b` (key cuối) thì có.
+        let (t, l) = conflict_over(&["a", "b"], "b", hit);
+        pass(&t, &l);
+        // chưa chạm limit: cả range [a, z).
+        let (t, l) = conflict_over(&["a"], "c", vec![range("a", "z", 5, &[("a", "0")])]);
+        pass(&t, &l);
+        // `get` đọc từ write set cục bộ không thêm read range.
+        let (t, l) = conflict_case("a", vec![set("a", "7"), get("a", Some("7"))]);
+        fail(&t, &l, "aborted (conflict)");
+        // `ClearRange` của writer giao read range.
+        let w = wr(1, 0, vec![clear("a", "m")], 10, 0);
+        let t2 = conflict(base(2, Some(5), vec![get("f", None)], Outcome::Unknown));
+        pass(&[w.clone(), t2], &[batch(10, &[&w])]);
     }
 }
