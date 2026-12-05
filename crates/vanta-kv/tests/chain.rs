@@ -9,8 +9,8 @@ use std::future::Future;
 use std::rc::Rc;
 
 use vanta_kv::client::{Client, Error};
-use vanta_kv::msg::{LogReq, LogResp, RsReq, RsResp, SeqReq, SeqResp};
-use vanta_kv::proxy::HEARTBEAT;
+use vanta_kv::msg::{LogReq, LogResp, PxReq, PxResp, RsReq, RsResp, SeqReq, SeqResp};
+use vanta_kv::proxy::{COMMIT_WAIT, HEARTBEAT};
 use vanta_kv::resolver::{Resolver, WINDOW};
 use vanta_kv::rpc::{RpcClient, serve};
 use vanta_kv::sequencer::Sequencer;
@@ -20,7 +20,7 @@ use vanta_rt::sim::{self, AzId, Cut, Domain, create_machine, spawn_process_on};
 use vanta_rt::sync::oneshot;
 use vanta_rt::{
     Config, Duration, Listener, MachineId, Port, ProcessId, Runtime, SIM_BACKEND, net, now, sleep,
-    spawn_in,
+    spawn, spawn_in,
 };
 
 const P_SEQ: Port = 9001;
@@ -395,6 +395,50 @@ fn partition_between_proxy_and_log_then_heal_appends_the_inflight_batch_once() {
             assert_eq!(count("after"), 1, "seed {seed}");
         });
     }
+}
+
+/// (2b) Core kẹt retry `append` trong partition dài: handler commit hết hạn (`COMMIT_WAIT`) và trả slot, nên GRV không
+/// nghẹt. 5 kết nối x 64 commit > `SERVE_MAX_INFLIGHT` (256): không có hạn thì mọi slot bị giữ mãi và GRV timeout.
+#[test]
+fn stuck_core_does_not_exhaust_proxy_slots_so_grv_still_answers() {
+    if !SIM_BACKEND {
+        return;
+    }
+    run(11, async move {
+        let c = boot(sequencer::run);
+        let (px, st) = (c.px_addr(), c.st_addr());
+        let (pxm, logm) = (c.px, c.log);
+        on(c.client, async move {
+            sim::partition(Domain::Machine(pxm), Domain::Machine(logm), Cut::Both).expect("root");
+            for _ in 0..5 {
+                let rpc = Rc::new(RpcClient::<PxReq, PxResp>::new(px));
+                for i in 0..64u32 {
+                    let rpc = Rc::clone(&rpc);
+                    let _ = spawn(async move {
+                        let req = PxReq::Commit {
+                            rv: 0,
+                            reads: Vec::new(),
+                            writes: vec![kv(&format!("k{i}"), "v")],
+                            wranges: Vec::new(),
+                        };
+                        let _ = rpc.call(&req, RPC_TIMEOUT).await;
+                    });
+                }
+            }
+            // Qua `COMMIT_WAIT` mà partition vẫn còn: mọi handler đã trả slot.
+            sleep(COMMIT_WAIT + Duration::from_millis(100)).await;
+            let grv = RpcClient::<PxReq, PxResp>::new(px);
+            let r = grv.call(&PxReq::Grv, RPC_TIMEOUT).await;
+            assert!(matches!(r, Ok(PxResp::Grv(_))), "GRV nghẹt: {r:?}");
+            sim::heal(Domain::Machine(pxm), Domain::Machine(logm)).expect("root");
+            sleep(Duration::from_millis(300)).await;
+            let cl = Client::new(px, st);
+            let mut t = cl.begin().await.expect("grv sau heal");
+            t.set(b"after", b"1");
+            t.commit().await.expect("commit tiếp tục sau heal");
+        })
+        .await;
+    });
 }
 
 /// (3) Rảnh 30 s giả lập rồi commit: thành công, GRV không lạc hậu quá vài chu kỳ heartbeat (V3).

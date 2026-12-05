@@ -36,6 +36,11 @@ pub const MAX_BATCH_BYTES: usize = 512 * 1024;
 /// Rảnh quá chu kỳ này thì phát batch rỗng. Phải ≪ cửa sổ `too_old` của resolver (`resolver::WINDOW`, 5 s).
 pub const HEARTBEAT: Duration = Duration::from_millis(100);
 const QUEUE: usize = 256;
+/// Hạn handler `commit` chờ `core`. Client ghi `Unknown` sau `RPC_TIMEOUT` rồi không còn ai đọc reply, nên giữ slot
+/// `SERVE_MAX_INFLIGHT` lâu hơn là vô ích; để `core` kẹt retry `append` (partition) không chiếm hết slot rồi nghẹt cả GRV.
+/// Phải lớn hơn `RPC_TIMEOUT`: handler bắt đầu sau khi client bắt đầu `call`, nên hết hạn ở handler thì client đã hết hạn.
+pub const COMMIT_WAIT: Duration = Duration::from_nanos(2 * RPC_TIMEOUT.as_nanos());
+const _: () = assert!(COMMIT_WAIT.as_nanos() > RPC_TIMEOUT.as_nanos());
 
 struct Job {
     rv: Version,
@@ -255,13 +260,22 @@ pub async fn run(listener: Listener, seq: Addr, resolver: Addr, log: Addr, bugs:
                         wranges,
                         reply: otx,
                     };
-                    // `core` sống cùng process với handler này: kênh chỉ đóng khi process chết, lúc đó không ai đọc reply.
-                    if tx.send(job).await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                    match orx.await {
-                        Ok(r) => r,
-                        Err(_) => std::future::pending().await,
+                    // Hết hạn thì trả một reply bỏ đi: client đã timeout (`COMMIT_WAIT > RPC_TIMEOUT`) nên `RpcClient` loại
+                    // reply muộn theo `corr_id`, không bao giờ khớp một `call` đang chờ. Job đã vào hàng đợi vẫn được `core`
+                    // xử lý (có thể đã commit): client thấy `Unknown`, như khi handler chết cùng kết nối.
+                    let wait = async {
+                        // `core` sống cùng process với handler này: kênh chỉ đóng khi process chết, lúc đó không ai đọc reply.
+                        if tx.send(job).await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                        match orx.await {
+                            Ok(r) => r,
+                            Err(_) => std::future::pending().await,
+                        }
+                    };
+                    match select2(Box::pin(wait), Box::pin(sleep(COMMIT_WAIT))).await {
+                        Either::Left(r) => r,
+                        Either::Right(()) => PxResp::Grv(0),
                     }
                 }
             }
