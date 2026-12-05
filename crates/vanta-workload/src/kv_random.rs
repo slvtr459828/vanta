@@ -18,7 +18,9 @@ use vanta_rt::Duration;
 use vanta_sim::{Ctx, Verdict, Workload};
 
 use crate::history::{Op, Outcome, Recorder};
-use crate::kv_harness::{History, Scenario, abort, begin, below, check_kv, commit_marked, run_kv};
+use crate::kv_harness::{
+    History, Scenario, abort, begin, below, check_kv, commit_marked, run_kv, stats,
+};
 use crate::witness;
 
 const KEYS: u64 = 16;
@@ -135,6 +137,10 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
 
     fn check(h: &History) -> Verdict {
         check_kv(h, witness::check)
+    }
+
+    fn stats(h: &History) -> Vec<(&'static str, u64)> {
+        stats(h)
     }
 }
 
@@ -277,6 +283,7 @@ mod tests {
         let h = History {
             txns: Vec::new(),
             fin: None,
+            expires: 0,
             stuck: Some("heal phase did not finish within T: stuck at step 'barrier'".into()),
         };
         let v = KvRandom::<OK>::check(&h);

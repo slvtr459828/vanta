@@ -39,6 +39,7 @@ pub struct Agg {
     buggify: BTreeMap<CrashSite, SiteAgg>,
     crash: BTreeMap<CrashSite, u64>,
     untracked: u64,
+    stats: BTreeMap<&'static str, u64>,
 }
 
 impl Agg {
@@ -78,6 +79,9 @@ impl Agg {
             *self.crash.entry(*site).or_default() += n;
         }
         self.untracked += r.crash_untracked;
+        for (name, n) in &r.stats {
+            *self.stats.entry(name).or_default() += n;
+        }
     }
 }
 
@@ -192,6 +196,12 @@ pub fn print_run(
         a.heal_max / 1_000
     );
 
+    if !a.stats.is_empty() {
+        println!("\n== workload stats (cộng qua các seed)");
+        for (name, v) in &a.stats {
+            println!("  {name:<28} {v:>12}");
+        }
+    }
     println!("\n== coverage ({n} seeds, faults {faults})");
     println!("{:<20} {:>10} {:>8}", "fault kind", "hits", "seeds");
     let mut cov_ok = true;

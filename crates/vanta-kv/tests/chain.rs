@@ -106,7 +106,9 @@ where
     F: FnOnce(Listener) -> Fut + 'static,
     Fut: Future<Output = ()> + 'static,
 {
-    boot_with(seq_run, |l| resolver::run(l, BugFlags::default()))
+    boot_with(seq_run, |l| {
+        resolver::run(l, BugFlags::default(), Rc::default())
+    })
 }
 
 fn run<T: 'static>(seed: u64, f: impl Future<Output = T> + 'static) -> T {

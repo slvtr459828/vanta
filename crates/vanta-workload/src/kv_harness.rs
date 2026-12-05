@@ -170,6 +170,8 @@ pub(crate) struct Cluster<S: Scenario> {
     pub(crate) st: Addr,
     pub(crate) lg: Addr,
     bugs: BugFlags,
+    /// Số lần `expire` của resolver đã chạy (`resolver::run`).
+    expires: Rc<Cell<u32>>,
     /// Process storage (restart cùng `ProcessId` nên `Targets` của `Driver` vẫn đúng).
     pub(crate) pst: ProcessId,
     /// Process client theo slot.
@@ -187,6 +189,7 @@ impl<S: Scenario> Cluster<S> {
     /// `machines`: sequencer, proxy, log, storage, resolver, rồi một machine cho mỗi client.
     pub(crate) fn boot(machines: &[MachineId], bugs: BugFlags) -> Rc<Cluster<S>> {
         let p = |m| spawn_process_on(m).expect("up");
+        let expires = Rc::new(Cell::new(0));
         let (ps, pp, pl, pt, pr) = (
             p(machines[0]),
             p(machines[1]),
@@ -209,8 +212,9 @@ impl<S: Scenario> Cluster<S> {
             log::run(net::listen(P_LOG).expect("listen")).await
         })
         .expect("alive");
+        let ex = Rc::clone(&expires);
         spawn_in(pr, async move {
-            resolver::run(net::listen(P_RS).expect("listen"), bugs).await
+            resolver::run(net::listen(P_RS).expect("listen"), bugs, ex).await
         })
         .expect("alive");
         spawn_in(pp, async move {
@@ -237,6 +241,7 @@ impl<S: Scenario> Cluster<S> {
             st: (st, P_ST),
             lg: (lg, P_LOG),
             bugs,
+            expires,
             pst: pt,
             clients: machines[5..5 + usize::from(CLIENTS)]
                 .iter()
@@ -422,6 +427,8 @@ pub struct History {
     /// `None` nếu heal quá hạn; khi đó `stuck` nói kẹt ở bước nào.
     pub(crate) fin: Option<Fin>,
     pub(crate) stuck: Option<String>,
+    /// Số lần `expire` của resolver đã chạy (số đo; không vào digest).
+    pub(crate) expires: u32,
 }
 
 impl HistoryHash for History {
@@ -509,6 +516,7 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         txns: c.rec.snapshot(),
         fin,
         stuck,
+        expires: c.expires.get(),
     }
 }
 
@@ -532,4 +540,24 @@ pub(crate) fn check_kv(h: &History, f: impl FnOnce(&[Txn], &[Batch]) -> Verdict)
         );
     }
     f(&h.txns, &fin.log)
+}
+
+/// `Workload::stats` chung: cơ cấu outcome của mọi transaction và số lần `expire` của resolver.
+pub(crate) fn stats(h: &History) -> Vec<(&'static str, u64)> {
+    let n = |f: &dyn Fn(&Outcome) -> bool| h.txns.iter().filter(|t| f(&t.outcome)).count() as u64;
+    let aborted = |why: &str| n(&|o| matches!(o, Outcome::Aborted(w) if *w == why));
+    let (conflict, too_old) = (aborted("conflict"), aborted("too_old"));
+    vec![
+        ("txns", h.txns.len() as u64),
+        ("committed", n(&|o| matches!(o, Outcome::Committed(..)))),
+        ("read_only", n(&|o| matches!(o, Outcome::ReadOnly))),
+        ("unknown", n(&|o| matches!(o, Outcome::Unknown))),
+        ("aborted_conflict", conflict),
+        ("aborted_too_old", too_old),
+        (
+            "aborted_other",
+            n(&|o| matches!(o, Outcome::Aborted(_))) - conflict - too_old,
+        ),
+        ("resolver_expires", u64::from(h.expires)),
+    ]
 }

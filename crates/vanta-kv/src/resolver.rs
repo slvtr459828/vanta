@@ -12,7 +12,7 @@
 //! Mọi batch khác mà không nối đúng vào chuỗi (cùng `v` khác nội dung, `v` cũ hơn, `prev` không khớp version cuối) bị
 //! từ chối tường minh, kể cả `prev` vượt version cuối: như log (`AppendGap`), không chờ, vì M1 có một proxy duy nhất
 //! nên batch tới sớm hơn chuỗi chỉ có thể là bug.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use std::collections::BTreeMap;
@@ -143,6 +143,8 @@ pub struct Resolver {
     last: Version,
     cached: Option<Cached>,
     expire_at: usize,
+    /// Số lần `expire` chạy với `oldest > 0`, tức có thể xoá bậc cũ (workload báo coverage của nhánh này).
+    expires: u32,
     bugs: BugFlags,
 }
 
@@ -153,6 +155,7 @@ impl Resolver {
             last: 0,
             cached: None,
             expire_at: EXPIRE_MIN,
+            expires: 0,
             bugs,
         }
     }
@@ -190,6 +193,8 @@ impl Resolver {
         self.last = v;
         if self.map.len() > self.expire_at {
             self.map.expire(oldest);
+            // Chỉ tính lần `oldest > 0`: trước đó không bậc nào có version `< oldest`, `expire` chỉ gộp bậc kề nhau.
+            self.expires += u32::from(oldest > 0);
             self.expire_at = (2 * self.map.len()).max(EXPIRE_MIN);
         }
         self.cached = Some(Cached {
@@ -202,14 +207,17 @@ impl Resolver {
     }
 }
 
-/// Phục vụ `resolve` trên `listener` cho tới khi process chết.
-pub async fn run(listener: Listener, bugs: BugFlags) {
+/// Phục vụ `resolve` trên `listener` cho tới khi process chết. `expires` luôn bằng số lần `expire` có `oldest > 0` đã chạy.
+pub async fn run(listener: Listener, bugs: BugFlags, expires: Rc<Cell<u32>>) {
     let r = Rc::new(RefCell::new(Resolver::new(bugs)));
     serve(listener, move |q: RsReq| {
-        let r = Rc::clone(&r);
+        let (r, expires) = (Rc::clone(&r), Rc::clone(&expires));
         async move {
             let RsReq::Resolve { prev, v, txns } = q;
-            match r.borrow_mut().resolve(prev, v, txns) {
+            let mut r = r.borrow_mut();
+            let out = r.resolve(prev, v, txns);
+            expires.set(r.expires);
+            match out {
                 Some(decisions) => RsResp::Resolved(decisions),
                 None => RsResp::Rejected,
             }
@@ -521,6 +529,7 @@ mod tests {
                 .all(|v| *v == Decision::Accepted)
         );
         assert!(r.map.len() > EXPIRE_MIN);
+        assert_eq!(r.expires, 0, "oldest = 0: chưa bậc nào đủ cũ");
         // Sau batch đầu ngưỡng đã nhảy lên 2x số biên; đặt lại để batch sau chạm nhánh `expire`.
         assert!(r.expire_at > r.map.len());
         r.expire_at = EXPIRE_MIN;
@@ -528,6 +537,7 @@ mod tests {
         // rv = far - WINDOW: còn trong cửa sổ; mọi write ở version 10 đã cũ hơn rv nên không conflict.
         let rd = txn(far - WINDOW, &[rng("k", "l")], &[rng("zz", "zzz")]);
         assert_eq!(resolve(&mut r, 10, far, vec![rd]), [Decision::Accepted]);
+        assert_eq!(r.expires, 1);
         assert_eq!(r.map.len(), 3, "{{\"\"→0, zz→far, zzz→0}} sau expire");
         let rd = txn(far - 1, &[rng("zz", "zzy")], &[]);
         assert_eq!(

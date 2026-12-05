@@ -66,6 +66,11 @@ pub trait Workload: 'static {
 
     fn run(ctx: Ctx) -> impl Future<Output = Self::History> + 'static;
     fn check(history: &Self::History) -> Verdict;
+    /// Số đếm của một seed (tên, giá trị) để `vsim run` cộng qua các seed và in; không vào digest. Mặc định không có.
+    /// Chỉ là số đo (coverage của nhánh khó chạm, tỷ lệ abort): không phải bất biến, không đổi verdict.
+    fn stats(_history: &Self::History) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
 }
 
 /// Ngữ cảnh một seed, đưa cho `Workload::run`. Clone rẻ (số + một `Rc`).

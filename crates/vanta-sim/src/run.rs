@@ -56,6 +56,8 @@ pub struct SeedReport {
     pub heal_ns: Option<u64>,
     /// Trace `[tag, a, b]` nếu `Opts::trace`.
     pub trace: Vec<[u64; 3]>,
+    /// `Workload::stats` của history (rỗng nếu seed không chạy xong).
+    pub stats: Vec<(&'static str, u64)>,
 }
 
 pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
@@ -88,14 +90,15 @@ pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
     let res = rt.run(W::run(ctx));
 
     let mut fold = Fx64::default();
-    let (verdict, polls, end_ns) = match res {
+    let (verdict, polls, end_ns, stats) = match res {
         Ok(out) => {
             let verdict = W::check(&out.value);
+            let stats = W::stats(&out.value);
             let mut h = HistHasher::new();
             out.value.feed(&mut h);
             fold.write_u64(out.digest);
             fold.write_u64(h.finish());
-            (verdict, out.polls, out.end.as_nanos())
+            (verdict, out.polls, out.end.as_nanos(), stats)
         }
         Err(lv) => {
             let why = match lv.kind {
@@ -110,7 +113,7 @@ pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
                 lv.polls,
                 lv.now.as_nanos()
             ));
-            (v, lv.polls, lv.now.as_nanos())
+            (v, lv.polls, lv.now.as_nanos(), Vec::new())
         }
     };
     fold.write_u64(verdict.tag());
@@ -131,6 +134,7 @@ pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
         crash_untracked,
         heal_ns: heal_took.get(),
         trace: rt.take_trace(),
+        stats,
         verdict,
     }
 }
