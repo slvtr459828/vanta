@@ -22,6 +22,8 @@ pub enum DecodeError {
     BadEpoch(u16),
     /// `kind` của frame không thuộc message nào mà bên nhận hiểu (do `Message::decode` của tầng trên trả).
     BadKind(u16),
+    /// Tag của một biến thể/`Option` bên trong payload không hợp lệ (khác `BadKind`: kind nằm ở header frame).
+    BadTag(u8),
 }
 
 impl fmt::Display for DecodeError {
@@ -33,6 +35,7 @@ impl fmt::Display for DecodeError {
             DecodeError::BadCrc => f.write_str("crc mismatch"),
             DecodeError::BadEpoch(e) => write!(f, "format epoch {e}, expected {FORMAT_EPOCH}"),
             DecodeError::BadKind(k) => write!(f, "unknown message kind {k}"),
+            DecodeError::BadTag(t) => write!(f, "unknown variant tag {t}"),
         }
     }
 }

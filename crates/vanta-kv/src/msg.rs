@@ -1,0 +1,703 @@
+//! Message của đường transaction M1 (ADR-0015, ADR-0013 D2). Mỗi RPC có một cặp request/response kiểu domain, tự
+//! `encode`/`decode` (không DTO); `kind: u16` ở header frame chọn biến thể. Bảng kind (không trùng nhau giữa các cặp
+//! để một frame lạc sang nhầm cặp cho `BadKind`, không ra message giả):
+//!
+//! | RPC | request | response |
+//! |---|---|---|
+//! | sequencer `get_version` | 1 | 2 |
+//! | log `append` / `pull` | 10 / 11 | 12 appended, 13 gap, 14 diverged, 15 batches |
+//! | storage `get` / `get_range` | 20 / 21 | 22 value, 23 range, 24 future_version |
+//! | proxy `grv` / `commit` | 30 / 31 | 32 grv, 33 committed, 34 conflict, 35 too_old |
+//!
+//! Mọi danh sách khai báo số phần tử và được so với số byte còn lại TRƯỚC khi cấp phát (`get_list`). Golden fixture ở
+//! `tests` khoá từng byte; đổi byte của message đã có = tăng `FORMAT_EPOCH` + sửa bảng.
+use vanta_io::codec::{DecodeError, Reader, Writer};
+
+use crate::rpc::Message;
+use crate::types::{Batch, Key, KeyRange, Mutation, TxnSlice, Value, Version};
+
+type R<'a> = Reader<'a>;
+type D<T> = Result<T, DecodeError>;
+
+fn put_len(w: &mut Writer, n: usize) {
+    w.u32(u32::try_from(n).expect("list fits u32"));
+}
+
+/// Danh sách `[n: u32][phần tử]*`. `min` = số byte tối thiểu của một phần tử; `n * min` phải vừa số byte còn lại, nên
+/// kẻ tấn công không chọn được kích thước cấp phát.
+fn get_list<T>(r: &mut R<'_>, min: usize, mut f: impl FnMut(&mut R<'_>) -> D<T>) -> D<Vec<T>> {
+    let n = usize::try_from(r.u32()?).map_err(|_| DecodeError::Truncated)?;
+    if n.checked_mul(min).is_none_or(|need| need > r.remaining()) {
+        return Err(DecodeError::Truncated);
+    }
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(f(r)?);
+    }
+    Ok(v)
+}
+
+fn put_range(w: &mut Writer, k: &KeyRange) {
+    w.bytes(&k.begin).bytes(&k.end);
+}
+fn get_range(r: &mut R<'_>) -> D<KeyRange> {
+    Ok(KeyRange {
+        begin: r.bytes()?.to_vec(),
+        end: r.bytes()?.to_vec(),
+    })
+}
+
+fn put_mutation(w: &mut Writer, m: &Mutation) {
+    match m {
+        Mutation::Set(k, v) => {
+            w.u8(0).bytes(k).bytes(v);
+        }
+        Mutation::ClearRange(k) => {
+            w.u8(1);
+            put_range(w, k);
+        }
+    }
+}
+fn get_mutation(r: &mut R<'_>) -> D<Mutation> {
+    match r.u8()? {
+        0 => Ok(Mutation::Set(r.bytes()?.to_vec(), r.bytes()?.to_vec())),
+        1 => Ok(Mutation::ClearRange(get_range(r)?)),
+        t => Err(DecodeError::BadTag(t)),
+    }
+}
+
+fn put_slice(w: &mut Writer, s: &TxnSlice) {
+    put_len(w, s.len());
+    s.iter().for_each(|m| put_mutation(w, m));
+}
+fn get_slice(r: &mut R<'_>) -> D<TxnSlice> {
+    get_list(r, 9, get_mutation)
+}
+
+fn put_slices(w: &mut Writer, s: &[TxnSlice]) {
+    put_len(w, s.len());
+    s.iter().for_each(|x| put_slice(w, x));
+}
+fn get_slices(r: &mut R<'_>) -> D<Vec<TxnSlice>> {
+    get_list(r, 4, get_slice)
+}
+
+fn put_ranges(w: &mut Writer, v: &[KeyRange]) {
+    put_len(w, v.len());
+    v.iter().for_each(|k| put_range(w, k));
+}
+fn get_ranges(r: &mut R<'_>) -> D<Vec<KeyRange>> {
+    get_list(r, 8, get_range)
+}
+
+// ---------------------------------------------------------------- sequencer
+
+/// `get_version(req_id)`: idempotent, retry cùng `req_id` nhận lại đúng `(prev, v)` (ADR-0015 V1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeqReq {
+    pub req_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeqResp {
+    pub prev: Version,
+    pub v: Version,
+}
+
+impl Message for SeqReq {
+    fn kind(&self) -> u16 {
+        1
+    }
+    fn encode(&self, w: &mut Writer) {
+        w.u64(self.req_id);
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            1 => Ok(SeqReq { req_id: r.u64()? }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+impl Message for SeqResp {
+    fn kind(&self) -> u16 {
+        2
+    }
+    fn encode(&self, w: &mut Writer) {
+        w.u64(self.prev).u64(self.v);
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            2 => Ok(SeqResp {
+                prev: r.u64()?,
+                v: r.u64()?,
+            }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- log
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogReq {
+    /// Nối batch `v` sau `prev`. Retry cùng `(prev, v, slices)` là hợp lệ (idempotent).
+    Append {
+        prev: Version,
+        v: Version,
+        slices: Vec<TxnSlice>,
+    },
+    /// Các batch có version > `from`, nguyên vẹn, tối đa khoảng `max_bytes` (luôn ít nhất một batch nếu có). Không có
+    /// gì mới thì server chờ (long-poll) rồi trả rỗng kèm `last_version`.
+    Pull { from: Version, max_bytes: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogResp {
+    Appended,
+    /// `prev` vượt `last_version` của log: lỗ hổng trong chuỗi, từ chối.
+    AppendGap {
+        last: Version,
+    },
+    /// Batch trái với log (cùng `v` khác nội dung, `v` đã qua mà không có, `prev` sai): bug, không im lặng.
+    AppendDiverged,
+    Batches {
+        last_version: Version,
+        batches: Vec<Batch>,
+    },
+}
+
+impl Message for LogReq {
+    fn kind(&self) -> u16 {
+        match self {
+            LogReq::Append { .. } => 10,
+            LogReq::Pull { .. } => 11,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            LogReq::Append { prev, v, slices } => {
+                w.u64(*prev).u64(*v);
+                put_slices(w, slices);
+            }
+            LogReq::Pull { from, max_bytes } => {
+                w.u64(*from).u32(*max_bytes);
+            }
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            10 => Ok(LogReq::Append {
+                prev: r.u64()?,
+                v: r.u64()?,
+                slices: get_slices(r)?,
+            }),
+            11 => Ok(LogReq::Pull {
+                from: r.u64()?,
+                max_bytes: r.u32()?,
+            }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+impl Message for LogResp {
+    fn kind(&self) -> u16 {
+        match self {
+            LogResp::Appended => 12,
+            LogResp::AppendGap { .. } => 13,
+            LogResp::AppendDiverged => 14,
+            LogResp::Batches { .. } => 15,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            LogResp::Appended | LogResp::AppendDiverged => {}
+            LogResp::AppendGap { last } => {
+                w.u64(*last);
+            }
+            LogResp::Batches {
+                last_version,
+                batches,
+            } => {
+                w.u64(*last_version);
+                put_len(w, batches.len());
+                for (v, slices) in batches {
+                    w.u64(*v);
+                    put_slices(w, slices);
+                }
+            }
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            12 => Ok(LogResp::Appended),
+            13 => Ok(LogResp::AppendGap { last: r.u64()? }),
+            14 => Ok(LogResp::AppendDiverged),
+            15 => Ok(LogResp::Batches {
+                last_version: r.u64()?,
+                batches: get_list(r, 12, |r| Ok((r.u64()?, get_slices(r)?)))?,
+            }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- storage
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StReq {
+    Get {
+        key: Key,
+        rv: Version,
+    },
+    /// Tối đa `limit` cặp trong `range` theo thứ tự key tăng, tại `rv`.
+    GetRange {
+        range: KeyRange,
+        rv: Version,
+        limit: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StResp {
+    Value(Option<Value>),
+    Range(Vec<(Key, Value)>),
+    /// Storage chưa áp tới `rv` sau một timeout (ADR-0015 V5): lỗi đọc, client abort transaction.
+    FutureVersion,
+}
+
+impl Message for StReq {
+    fn kind(&self) -> u16 {
+        match self {
+            StReq::Get { .. } => 20,
+            StReq::GetRange { .. } => 21,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            StReq::Get { key, rv } => {
+                w.bytes(key).u64(*rv);
+            }
+            StReq::GetRange { range, rv, limit } => {
+                put_range(w, range);
+                w.u64(*rv).u32(*limit);
+            }
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            20 => Ok(StReq::Get {
+                key: r.bytes()?.to_vec(),
+                rv: r.u64()?,
+            }),
+            21 => Ok(StReq::GetRange {
+                range: get_range(r)?,
+                rv: r.u64()?,
+                limit: r.u32()?,
+            }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+impl Message for StResp {
+    fn kind(&self) -> u16 {
+        match self {
+            StResp::Value(_) => 22,
+            StResp::Range(_) => 23,
+            StResp::FutureVersion => 24,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            StResp::Value(None) => {
+                w.u8(0);
+            }
+            StResp::Value(Some(v)) => {
+                w.u8(1).bytes(v);
+            }
+            StResp::Range(rows) => {
+                put_len(w, rows.len());
+                for (k, v) in rows {
+                    w.bytes(k).bytes(v);
+                }
+            }
+            StResp::FutureVersion => {}
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            22 => match r.u8()? {
+                0 => Ok(StResp::Value(None)),
+                1 => Ok(StResp::Value(Some(r.bytes()?.to_vec()))),
+                t => Err(DecodeError::BadTag(t)),
+            },
+            23 => Ok(StResp::Range(get_list(r, 8, |r| {
+                Ok((r.bytes()?.to_vec(), r.bytes()?.to_vec()))
+            })?)),
+            24 => Ok(StResp::FutureVersion),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- proxy
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PxReq {
+    Grv,
+    /// `reads` và `wranges` là conflict range tường minh (resolver dùng ở phase 04); `writes` theo thứ tự ghi.
+    Commit {
+        rv: Version,
+        reads: Vec<KeyRange>,
+        writes: TxnSlice,
+        wranges: Vec<KeyRange>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PxResp {
+    Grv(Version),
+    Committed {
+        cv: Version,
+        idx: u32,
+    },
+    /// Verdict của resolver. Phase 03a chưa có resolver nên proxy không gửi hai cái này; format đã chốt để phase 04
+    /// không phải tăng `FORMAT_EPOCH`.
+    Conflict,
+    TooOld,
+}
+
+impl Message for PxReq {
+    fn kind(&self) -> u16 {
+        match self {
+            PxReq::Grv => 30,
+            PxReq::Commit { .. } => 31,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        if let PxReq::Commit {
+            rv,
+            reads,
+            writes,
+            wranges,
+        } = self
+        {
+            w.u64(*rv);
+            put_ranges(w, reads);
+            put_slice(w, writes);
+            put_ranges(w, wranges);
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            30 => Ok(PxReq::Grv),
+            31 => Ok(PxReq::Commit {
+                rv: r.u64()?,
+                reads: get_ranges(r)?,
+                writes: get_slice(r)?,
+                wranges: get_ranges(r)?,
+            }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+impl Message for PxResp {
+    fn kind(&self) -> u16 {
+        match self {
+            PxResp::Grv(_) => 32,
+            PxResp::Committed { .. } => 33,
+            PxResp::Conflict => 34,
+            PxResp::TooOld => 35,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            PxResp::Grv(v) => {
+                w.u64(*v);
+            }
+            PxResp::Committed { cv, idx } => {
+                w.u64(*cv).u32(*idx);
+            }
+            PxResp::Conflict | PxResp::TooOld => {}
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            32 => Ok(PxResp::Grv(r.u64()?)),
+            33 => Ok(PxResp::Committed {
+                cv: r.u64()?,
+                idx: r.u32()?,
+            }),
+            34 => Ok(PxResp::Conflict),
+            35 => Ok(PxResp::TooOld),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+/// Mọi kind của từng cặp, cho `codec-fuzz-kv` (gọi decoder của MỌI kind, kể cả kind lạ).
+pub const SEQ_REQ_KINDS: &[u16] = &[1];
+pub const SEQ_RESP_KINDS: &[u16] = &[2];
+pub const LOG_REQ_KINDS: &[u16] = &[10, 11];
+pub const LOG_RESP_KINDS: &[u16] = &[12, 13, 14, 15];
+pub const ST_REQ_KINDS: &[u16] = &[20, 21];
+pub const ST_RESP_KINDS: &[u16] = &[22, 23, 24];
+pub const PX_REQ_KINDS: &[u16] = &[30, 31];
+pub const PX_RESP_KINDS: &[u16] = &[32, 33, 34, 35];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::{decode_message, encode_message};
+    use vanta_io::frame::decode_frame;
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn set(k: &str, v: &str) -> Mutation {
+        Mutation::Set(k.into(), v.into())
+    }
+    fn range(a: &str, b: &str) -> KeyRange {
+        KeyRange::new(a, b)
+    }
+
+    /// Ghi nhận lệch (không panic giữa chừng) để một lần chạy in đủ hex mới của mọi dòng.
+    fn pin<M: Message + PartialEq + std::fmt::Debug>(
+        bad: &mut Vec<String>,
+        name: &str,
+        m: M,
+        want: &str,
+    ) {
+        let got = hex(&encode_message(&m, 0x0102_0304_0506_0708));
+        if got != want {
+            bad.push(format!("{name} => {got}"));
+            return;
+        }
+        let bytes = unhex(want);
+        let f = decode_frame(&bytes).expect("decode golden frame");
+        assert_eq!(decode_message::<M>(&f), Ok(m), "{name}: roundtrip");
+    }
+
+    /// Golden fixture của MỌI message: hex frame đầy đủ (len, crc32c, epoch, kind, corr_id, payload). Test đỏ in hex
+    /// mới; chép vào bảng CÓ CHỦ Ý và tăng `FORMAT_EPOCH` (không có công cụ `--update`).
+    #[test]
+    fn golden_fixture_pins_every_byte() {
+        let mut bad = Vec::new();
+        let b = &mut bad;
+        pin(
+            b,
+            "seq-req",
+            SeqReq { req_id: 7 },
+            "180000006835b5d40100010008070605040302010700000000000000",
+        );
+        pin(
+            b,
+            "seq-resp",
+            SeqResp { prev: 5, v: 9 },
+            "2000000082bd511b01000200080706050403020105000000000000000900000000000000",
+        );
+        let slices = vec![
+            vec![set("a", "1"), Mutation::ClearRange(range("b", "d"))],
+            vec![],
+        ];
+        pin(
+            b,
+            "log-append",
+            LogReq::Append {
+                prev: 5,
+                v: 9,
+                slices: slices.clone(),
+            },
+            "4200000090779fb001000a0008070605040302010500000000000000090000000000000002000000020000000001000000610100000031010100000062010000006400000000",
+        );
+        pin(
+            b,
+            "log-pull",
+            LogReq::Pull {
+                from: 3,
+                max_bytes: 4096,
+            },
+            "1c000000b2dc0c7c01000b000807060504030201030000000000000000100000",
+        );
+        pin(
+            b,
+            "log-appended",
+            LogResp::Appended,
+            "10000000724f77d501000c000807060504030201",
+        );
+        pin(
+            b,
+            "log-gap",
+            LogResp::AppendGap { last: 4 },
+            "18000000f5ab1d4901000d0008070605040302010400000000000000",
+        );
+        pin(
+            b,
+            "log-diverged",
+            LogResp::AppendDiverged,
+            "10000000c9ce374601000e000807060504030201",
+        );
+        pin(
+            b,
+            "log-batches",
+            LogResp::Batches {
+                last_version: 9,
+                batches: vec![(9, slices.clone()), (10, vec![])],
+            },
+            "52000000ce966f8501000f0008070605040302010900000000000000020000000900000000000000020000000200000000010000006101000000310101000000620100000064000000000a0000000000000000000000",
+        );
+        pin(
+            b,
+            "st-get",
+            StReq::Get {
+                key: b"k".to_vec(),
+                rv: 8,
+            },
+            "1d000000ce871bf9010014000807060504030201010000006b0800000000000000",
+        );
+        pin(
+            b,
+            "st-get-range",
+            StReq::GetRange {
+                range: range("a", "z"),
+                rv: 8,
+                limit: 3,
+            },
+            "26000000573951cf0100150008070605040302010100000061010000007a080000000000000003000000",
+        );
+        pin(
+            b,
+            "st-value-none",
+            StResp::Value(None),
+            "110000003241aa1801001600080706050403020100",
+        );
+        pin(
+            b,
+            "st-value-some",
+            StResp::Value(Some(b"v".to_vec())),
+            "1600000040edade8010016000807060504030201010100000076",
+        );
+        pin(
+            b,
+            "st-range",
+            StResp::Range(vec![
+                (b"a".to_vec(), b"1".to_vec()),
+                (b"b".to_vec(), vec![]),
+            ]),
+            "27000000b67628bc0100170008070605040302010200000001000000610100000031010000006200000000",
+        );
+        pin(
+            b,
+            "st-future",
+            StResp::FutureVersion,
+            "10000000e9ecaf7b010018000807060504030201",
+        );
+        pin(
+            b,
+            "px-grv",
+            PxReq::Grv,
+            "10000000d51882cb01001e000807060504030201",
+        );
+        pin(
+            b,
+            "px-commit",
+            PxReq::Commit {
+                rv: 8,
+                reads: vec![range("a", "c")],
+                writes: vec![set("a", "1"), Mutation::ClearRange(range("b", "d"))],
+                wranges: vec![range("x", "y")],
+            },
+            "4e0000001a425edb01001f0008070605040302010800000000000000010000000100000061010000006302000000000100000061010000003101010000006201000000640100000001000000780100000079",
+        );
+        pin(
+            b,
+            "px-grv-ok",
+            PxResp::Grv(8),
+            "180000000c05728b0100200008070605040302010800000000000000",
+        );
+        pin(
+            b,
+            "px-committed",
+            PxResp::Committed { cv: 9, idx: 2 },
+            "1c0000009942feaf010021000807060504030201090000000000000002000000",
+        );
+        pin(
+            b,
+            "px-conflict",
+            PxResp::Conflict,
+            "10000000898a073d010022000807060504030201",
+        );
+        pin(
+            b,
+            "px-too-old",
+            PxResp::TooOld,
+            "100000002cf151f6010023000807060504030201",
+        );
+        assert!(
+            bad.is_empty(),
+            "golden đổi/chưa có: nếu cố ý, tăng FORMAT_EPOCH và chép vào bảng:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// Mọi tiền tố cắt cụt của payload hợp lệ cho `Err`, không panic, và danh sách khai báo dối không cấp phát lớn.
+    #[test]
+    fn truncation_and_lying_lengths_are_errors() {
+        let big = PxReq::Commit {
+            rv: 1,
+            reads: vec![range("a", "b")],
+            writes: vec![set("k", "v"), Mutation::ClearRange(range("a", "c"))],
+            wranges: vec![],
+        };
+        let mut w = Writer::new();
+        big.encode(&mut w);
+        let b = w.finish();
+        for cut in 0..b.len() {
+            assert!(
+                PxReq::decode(31, &mut Reader::new(&b[..cut])).is_err(),
+                "cut {cut}"
+            );
+        }
+        // `n = u32::MAX` phần tử nhưng không có byte nào theo sau.
+        let lie = [0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(
+            LogResp::decode(15, &mut Reader::new(&[&[0u8; 8][..], &lie].concat())),
+            Err(DecodeError::Truncated)
+        );
+        assert_eq!(
+            get_slices(&mut Reader::new(&lie)),
+            Err(DecodeError::Truncated)
+        );
+        assert_eq!(
+            get_mutation(&mut Reader::new(&[9])),
+            Err(DecodeError::BadTag(9))
+        );
+        assert_eq!(
+            StResp::decode(22, &mut Reader::new(&[2])),
+            Err(DecodeError::BadTag(2))
+        );
+    }
+
+    #[test]
+    fn foreign_kind_is_rejected() {
+        assert_eq!(
+            SeqReq::decode(2, &mut Reader::new(&[0; 8])),
+            Err(DecodeError::BadKind(2))
+        );
+        assert_eq!(
+            PxResp::decode(31, &mut Reader::new(&[])),
+            Err(DecodeError::BadKind(31))
+        );
+    }
+}

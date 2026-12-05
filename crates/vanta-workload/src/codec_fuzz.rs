@@ -421,3 +421,282 @@ impl Workload for CodecFuzz {
         }
     }
 }
+
+// ================================================================ `codec-fuzz-kv`: message của đường transaction M1
+//
+// Workload riêng (không chạm `codec-fuzz`: digest của nó giữ nguyên). Với MỖI cặp message của `vanta_kv::msg`:
+// - K1 message hợp lệ encode -> frame -> decode ra đúng nó;
+// - K2 byte ngẫu nhiên đưa vào decoder của mọi kind (kể cả kind lạ): không panic; `Ok(m)` thì encode lại ra `m`;
+// - K3 payload hợp lệ bị lật byte, CRC tính lại, nên byte lọt tới decoder message: không panic, `Ok(m)` thì roundtrip;
+// - K4 payload hợp lệ bị cắt cụt thì `Err`; nối rác thì `Err` (`decode_message` kiểm byte thừa).
+use std::fmt::Debug;
+
+use vanta_kv::msg::{
+    LOG_REQ_KINDS, LOG_RESP_KINDS, LogReq, LogResp, PX_REQ_KINDS, PX_RESP_KINDS, PxReq, PxResp,
+    SEQ_REQ_KINDS, SEQ_RESP_KINDS, ST_REQ_KINDS, ST_RESP_KINDS, SeqReq, SeqResp, StReq, StResp,
+};
+use vanta_kv::types::{Key, KeyRange, Mutation, TxnSlice};
+
+pub struct CodecFuzzKv;
+
+fn word64() -> u64 {
+    with_rng(Stream::App, |r| r.next_u64())
+}
+
+fn rkey() -> Key {
+    bytes(below_usize(6))
+}
+
+fn rrange() -> KeyRange {
+    KeyRange::new(rkey(), rkey())
+}
+
+fn rmut() -> Mutation {
+    if below(2) == 0 {
+        Mutation::Set(rkey(), bytes(below_usize(8)))
+    } else {
+        Mutation::ClearRange(rrange())
+    }
+}
+
+fn rslice() -> TxnSlice {
+    (0..below(4)).map(|_| rmut()).collect()
+}
+
+fn rslices() -> Vec<TxnSlice> {
+    (0..below(4)).map(|_| rslice()).collect()
+}
+
+fn rranges() -> Vec<KeyRange> {
+    (0..below(3)).map(|_| rrange()).collect()
+}
+
+/// Message có generator ngẫu nhiên và danh sách kind của nó.
+trait Gen: Message + Clone + PartialEq + Debug {
+    const KINDS: &'static [u16];
+    fn sample() -> Self;
+}
+
+impl Gen for SeqReq {
+    const KINDS: &'static [u16] = SEQ_REQ_KINDS;
+    fn sample() -> Self {
+        SeqReq { req_id: word64() }
+    }
+}
+impl Gen for SeqResp {
+    const KINDS: &'static [u16] = SEQ_RESP_KINDS;
+    fn sample() -> Self {
+        SeqResp {
+            prev: word64(),
+            v: word64(),
+        }
+    }
+}
+impl Gen for LogReq {
+    const KINDS: &'static [u16] = LOG_REQ_KINDS;
+    fn sample() -> Self {
+        if below(2) == 0 {
+            LogReq::Append {
+                prev: word64(),
+                v: word64(),
+                slices: rslices(),
+            }
+        } else {
+            LogReq::Pull {
+                from: word64(),
+                max_bytes: word32(),
+            }
+        }
+    }
+}
+impl Gen for LogResp {
+    const KINDS: &'static [u16] = LOG_RESP_KINDS;
+    fn sample() -> Self {
+        match below(4) {
+            0 => LogResp::Appended,
+            1 => LogResp::AppendGap { last: word64() },
+            2 => LogResp::AppendDiverged,
+            _ => LogResp::Batches {
+                last_version: word64(),
+                batches: (0..below(3)).map(|_| (word64(), rslices())).collect(),
+            },
+        }
+    }
+}
+impl Gen for StReq {
+    const KINDS: &'static [u16] = ST_REQ_KINDS;
+    fn sample() -> Self {
+        if below(2) == 0 {
+            StReq::Get {
+                key: rkey(),
+                rv: word64(),
+            }
+        } else {
+            StReq::GetRange {
+                range: rrange(),
+                rv: word64(),
+                limit: word32(),
+            }
+        }
+    }
+}
+impl Gen for StResp {
+    const KINDS: &'static [u16] = ST_RESP_KINDS;
+    fn sample() -> Self {
+        match below(4) {
+            0 => StResp::Value(None),
+            1 => StResp::Value(Some(bytes(below_usize(8)))),
+            2 => StResp::Range(
+                (0..below(4))
+                    .map(|_| (rkey(), bytes(below_usize(8))))
+                    .collect(),
+            ),
+            _ => StResp::FutureVersion,
+        }
+    }
+}
+impl Gen for PxReq {
+    const KINDS: &'static [u16] = PX_REQ_KINDS;
+    fn sample() -> Self {
+        if below(3) == 0 {
+            PxReq::Grv
+        } else {
+            PxReq::Commit {
+                rv: word64(),
+                reads: rranges(),
+                writes: rslice(),
+                wranges: rranges(),
+            }
+        }
+    }
+}
+impl Gen for PxResp {
+    const KINDS: &'static [u16] = PX_RESP_KINDS;
+    fn sample() -> Self {
+        match below(4) {
+            0 => PxResp::Grv(word64()),
+            1 => PxResp::Committed {
+                cv: word64(),
+                idx: word32(),
+            },
+            2 => PxResp::Conflict,
+            _ => PxResp::TooOld,
+        }
+    }
+}
+
+/// `Ok(m)` từ decoder thì encode lại rồi decode ra đúng `m` (K2/K3).
+fn require_roundtrip<M: Gen>(h: &mut History, m: M, code: u64) {
+    let again = encode_message(&m, 1);
+    let ok = decode_frame(&again)
+        .ok()
+        .and_then(|g| decode_message::<M>(&g).ok())
+        == Some(m);
+    h.require(ok, code);
+}
+
+fn kv_case<M: Gen>(h: &mut History) {
+    // K1
+    let m = M::sample();
+    let frame = encode_message(&m, 7);
+    h.frames_ok += 1;
+    let back = decode_frame(&frame)
+        .ok()
+        .and_then(|f| decode_message::<M>(&f).ok());
+    h.require(back.as_ref() == Some(&m), 1);
+
+    // K2: mọi kind (kèm một kind lạ) trên byte thuần.
+    let b = bytes(below_usize(64));
+    let unknown = u16::try_from(1000 + below(100)).expect("small");
+    for &k in M::KINDS.iter().chain(std::iter::once(&unknown)) {
+        match M::decode(k, &mut Reader::new(&b)) {
+            Ok(m2) => {
+                h.msgs_ok += 1;
+                require_roundtrip(h, m2, 2);
+            }
+            Err(_) => h.msgs_err += 1,
+        }
+    }
+
+    // K3: lật byte payload, CRC tính lại.
+    let mut f = encode_message(&m, 8);
+    if f.len() > 20 {
+        for _ in 0..1 + below_usize(3) {
+            let i = 20 + below_usize(f.len() - 20); // sau header 20 byte: payload
+            f[i] ^= 1 << below_usize(8);
+        }
+        fix_crc(&mut f);
+        if let Ok(fr) = decode_frame(&f) {
+            h.frames_ok += 1;
+            match decode_message::<M>(&fr) {
+                Ok(m3) => {
+                    h.msgs_ok += 1;
+                    require_roundtrip(h, m3, 3);
+                }
+                Err(_) => h.msgs_err += 1,
+            }
+        }
+    }
+
+    // K4: cắt cụt payload, nối rác.
+    let payload = &encode_message(&m, 9)[20..];
+    if !payload.is_empty() {
+        let cut = &payload[..below_usize(payload.len())];
+        let fr = encode_frame_of(&m, cut);
+        h.require(
+            decode_frame(&fr)
+                .ok()
+                .and_then(|g| decode_message::<M>(&g).ok())
+                .is_none(),
+            4,
+        );
+    }
+    let mut more = payload.to_vec();
+    more.extend_from_slice(&bytes(1 + below_usize(8)));
+    let fr = encode_frame_of(&m, &more);
+    h.require(
+        decode_frame(&fr)
+            .ok()
+            .and_then(|g| decode_message::<M>(&g).ok())
+            .is_none(),
+        4,
+    );
+}
+
+/// Frame mang `kind` của `m` nhưng payload tuỳ ý.
+fn encode_frame_of<M: Gen>(m: &M, payload: &[u8]) -> Vec<u8> {
+    vanta_io::frame::encode_frame(m.kind(), 9, payload)
+}
+
+impl Workload for CodecFuzzKv {
+    type History = History;
+    const NAME: &'static str = "codec-fuzz-kv";
+    // Như `codec-fuzz`: không fault, driver, heal.
+    const FAULT_WINDOW: Duration = Duration::from_millis(1);
+    const HEAL_BASE: Duration = Duration::from_millis(1);
+
+    async fn run(_ctx: Ctx) -> History {
+        let mut h = History::default();
+        for _ in 0..CASES {
+            h.cases += 1;
+            match below(8) {
+                0 => kv_case::<SeqReq>(&mut h),
+                1 => kv_case::<SeqResp>(&mut h),
+                2 => kv_case::<LogReq>(&mut h),
+                3 => kv_case::<LogResp>(&mut h),
+                4 => kv_case::<StReq>(&mut h),
+                5 => kv_case::<StResp>(&mut h),
+                6 => kv_case::<PxReq>(&mut h),
+                _ => kv_case::<PxResp>(&mut h),
+            }
+        }
+        h
+    }
+
+    fn check(h: &History) -> Verdict {
+        match h.violation {
+            None => Verdict::Pass,
+            Some(v) => Verdict::SafetyViolation(format!("codec-fuzz-kv: bất biến K{v} bị phá")),
+        }
+    }
+}

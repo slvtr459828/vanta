@@ -14,7 +14,7 @@ mod wire;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 20] = [
+pub static WORKLOADS: [Entry; 21] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -37,6 +37,8 @@ pub static WORKLOADS: [Entry; 20] = [
     Entry::of::<durablelog::DurableLog<12>>(false),
     // Fuzz decode (ADR-0013 D2): ngẫu nhiên thuần, gọi mọi decoder; không fault, không đĩa/mạng.
     Entry::of::<codec_fuzz::CodecFuzz>(true),
+    // Fuzz decode của message đường transaction M1 (phase 03a); `codec-fuzz` giữ nguyên digest.
+    Entry::of::<codec_fuzz::CodecFuzzKv>(true),
     // Bug giữ kín (phase 07): chỉ đo độ nhạy, không vào CI.
     Entry::of::<hidden_log::HiddenLog<0>>(false),
     Entry::of::<hidden_register::HiddenRegister<{ hidden_register::H2 }>>(false),

@@ -42,6 +42,8 @@ step "durablelog: 10^4 seed sạch, fault on, coverage gate (N=100 mọi fault k
 "$VSIM" run --workload durablelog --seeds 0..10000 --min-fault-hits 100 --min-crash-sites 10
 step "codec-fuzz: 10^4 seed (ADR-0013 D2: decode là hàm toàn phần, panic hoặc treo = đỏ)"
 "$VSIM" run --workload codec-fuzz --seeds 0..10000
+step "codec-fuzz-kv: 10^4 seed (mọi message của đường transaction M1: decode toàn phần, roundtrip, cắt cụt, byte thừa)"
+"$VSIM" run --workload codec-fuzz-kv --seeds 0..10000
 step "determinism: 200 seed, lần chạy thứ hai ở process mới (env sạch, -j khác)"
 "$VSIM" determinism --workload smoke --seeds 0..200
 step "determinism: debug vs release, 50 seed"
