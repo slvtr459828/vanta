@@ -1,0 +1,73 @@
+# Hợp đồng Net (sim và real)
+
+Nguồn: red-team F11, ADR-0002. Hiện thực sim: `crates/vanta-rt/src/sim/net.rs`. Mã tham chiếu tới tài liệu này:
+`sim/mod.rs`, `sim/net.rs`, `vanta-rt-real/src/lib.rs`.
+
+## API
+```rust
+type Addr = (MachineId, Port);
+net::listen(port) -> IoResult<Listener>            // đồng bộ; AddrInUse nếu cổng đã có người nghe trên machine
+net::connect(addr) -> IoResult<Conn>               // bất đồng bộ
+Listener::accept() -> IoResult<Conn>
+Conn::send(buf: IoBuf) -> (IoResult<()>, IoBuf);   Conn::recv() -> IoResult<IoBuf>
+```
+`Drop` của `Conn` đóng kết nối (xem dưới). `recv`/`send` từ process không `Alive` trả `Err(Dead)`.
+
+## Hợp đồng
+1. **Có thứ tự trong từng kết nối, từng chiều.** Tin gửi sau không bao giờ tới trước tin gửi trước. Giữa hai kết nối
+   hoặc hai chiều: không có thứ tự.
+2. **`send` Ok không có nghĩa là bên kia đã nhận**, chỉ là dữ liệu đã vào buffer gửi. (Sim: `send` hoàn tất ngay khi
+   vào buffer, không có trạng thái in-flight; real io_uring hoàn tất khi kernel nhận. Người gọi thấy cùng ngữ nghĩa.)
+3. **Reset ⇒ byte trong buffer mất**: dữ liệu đang bay và dữ liệu đã tới `recv_q` mà chưa `recv` đều bị bỏ.
+4. **Buffer gửi có giới hạn ⇒ backpressure.** `send` chờ (await) khi số byte đã gửi mà peer chưa `recv` vượt
+   `SEND_BUF_BYTES` (64 KiB, mỗi chiều). Một tin lớn hơn giới hạn vẫn được nhận khi buffer rỗng. Tín dụng chỉ được trả
+   khi peer `recv`, hoặc khi peer đã đóng.
+5. **Chia khúc không được bảo đảm.** `recv` trả một khúc dữ liệu; real (TCP) có thể gộp/chia tuỳ ý. Sim hiện giữ
+   nguyên ranh giới tin gửi. Code KHÔNG được dựa vào ranh giới (framing là việc của RPC, M1).
+
+## Ba cách một kết nối kết thúc
+| Sự kiện | Peer thấy |
+|---|---|
+| Đóng đàng hoàng (`drop Conn`, hết dữ liệu chưa đọc) | sau khi `recv` hết dữ liệu đã tới: `Err(Closed)` (FIN) |
+| Đóng khi còn dữ liệu chưa đọc, hoặc **crash process** (machine còn sống) | `recv` và `send` trả `Err(Reset)` (RST) một trễ link sau; dữ liệu chưa đọc bị bỏ. Kernel của machine còn sống đóng socket của process chết, nên RST là thật. Cổng listen của process chết được giải phóng. |
+| **Crash machine / mất AZ / mất điện** | **Im lặng tuyệt đối**: không FIN, không RST. `recv` chỉ kết thúc nhờ timeout của tầng trên (`select2` + `sleep`). `send` vẫn Ok cho tới khi buffer đầy rồi kẹt vì tín dụng không bao giờ về. `connect` tới machine đó không bao giờ xong. |
+
+Quy tắc phát hiện lỗi: tầng trên PHẢI có timeout cho mọi `recv`/`connect`; hợp đồng không bảo đảm gì hơn.
+
+Process đang `Dying` không gửi gì từ `Drop` (`Conn::drop` bỏ qua); việc báo RST do hook `on_process_killed` của
+backend làm khi kill, để quy tắc "Drop không có hiệu ứng ra ngoài" của phase 02 vẫn đúng.
+
+## Topology, độ trễ, partition
+- `Cluster → Az → Machine → Process`; mỗi machine một đĩa. Điều khiển (task-side, `vanta_rt::sim`): `create_az`,
+  `create_machine`, `spawn_process_on`, `crash_process`, `crash_machine`, `restart_machine`, `lose_az`.
+  Machine 0 (az 0) có sẵn, chứa ROOT và mọi process tạo bằng `spawn_process()`; không crash được.
+- Đặc tính `Link {base, jitter, partitioned}` theo **cặp miền, từng chiều**: tra theo `(Machine a, Machine b)`, rồi
+  `(Az a, Az b)`, rồi `DEFAULT_LINK` (200us + [0, 100us), không partition). Trễ một chiều rút từ `Stream::Net`.
+- **Loopback** (cùng machine) luôn là `LOOPBACK` (10us, không jitter, không bao giờ partition); bảng link bị bỏ qua.
+- `partitioned = true`: gói **tới nơi** khi đường đang cắt bị **giữ lại theo thứ tự** (cùng mọi gói tới sau nó trên cùng
+  endpoint gửi), và được **giao ngay, đúng thứ tự gửi, lúc heal** (`sim::heal` hoặc `set_link` bỏ cờ). Không bỏ gói, không kẹt
+  vĩnh viễn. Cắt một chiều (`Cut::AtoB`/`BtoA`) cho partition bất đối xứng. `connect` cần cả hai chiều thông: đang cắt thì
+  chờ, heal thì xong. Quy tắc đầy đủ và lý do: `docs/fault-model.md`. Điều khiển: `sim::partition`, `sim::heal`; xếp lịch
+  theo thời gian ảo: `sim::Driver`. Mặc định: không partition.
+- Fault theo kết nối (khi `FaultConfig::enabled`): trễ đuôi dài (`tail_ppm`, giữ nguyên thứ tự) và rớt kết nối
+  (`conn_drop_ppm`: hai đầu thấy `Reset`).
+
+## Sim KHÔNG mô hình
+Băng thông giới hạn; gói mất/lặp/đảo trong kết nối sống (TCP che giấu); TCP bỏ cuộc sau partition rất dài (kết nối không
+tự reset, tầng trên phải timeout); SYN mất; half-open
+sau khi peer đóng rồi nhận tiếp dữ liệu (gói tới endpoint đã đóng bị bỏ im lặng thay vì RST); keepalive, nagle, MTU;
+UDP; DNS; TLS.
+
+## Nợ đã biết
+Sim giữ nguyên ranh giới tin gửi, còn TCP thì không. Code dựa vào ranh giới (ví dụ coi mỗi `recv` là một yêu cầu
+nguyên vẹn) vẫn xanh trên sim và hỏng trên real. Điều kiện xoá: khi M1 thêm RPC framing, thêm chế độ chia/gộp khúc
+theo seed vào `deliver` (`sim/net.rs`) để mọi code không-framing bị bắt trên sim.
+
+## Backend real (phase 04): khác sim ở đâu
+- Mọi `MachineId` ánh xạ về `127.0.0.1` (một host); `listen(port)` bind `127.0.0.1:port`. Topology/địa chỉ thật là việc của M1.
+- `recv` trả tối đa 64 KiB mỗi lần, chia/gộp theo TCP (nợ ranh giới ở mục trên áp dụng nguyên vẹn). `send` hoàn tất khi kernel đã nhận
+  TOÀN BỘ buffer (lặp qua send một phần). FIN ⇒ `Closed`; RST/EPIPE/ECONNRESET ⇒ `Reset`; ECONNREFUSED ⇒ `Refused`.
+- Drop future `accept` sau khi kernel đã nhận kết nối (CQE về, chưa ai poll lại): real ĐÃ tiêu thụ kết nối nên đóng socket
+  đó (peer thấy EOF, `Reactor::discard`); sim chưa lấy kết nối khỏi hàng đợi (chỉ lấy lúc poll) nên kết nối còn đó cho
+  `accept` sau. Code không được dựa vào cả hai (test `drop_accept_future_after_completion_closes_the_accepted_socket`, chỉ real).
+- Không mô hình partition/crash machine (không có gì để mô hình: là mạng thật).

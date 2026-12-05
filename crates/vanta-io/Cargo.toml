@@ -1,0 +1,12 @@
+[package]
+name = "vanta-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Kiểu dùng chung của bề mặt I/O (IoBuf, IoError, Addr). Crate lõi, không cfg, không std::fs/net:
+# cả `vanta-rt` (sim) lẫn `vanta-rt-real` phụ thuộc vào đây, còn hai bên không phụ thuộc nhau.
+[lints]
+workspace = true

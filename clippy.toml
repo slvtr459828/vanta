@@ -1,0 +1,87 @@
+# Danh sách cấm của crate LÕI. Mỗi path viết đầy đủ, không glob (red-team F5).
+# Crate miễn trừ có clippy.toml rỗng riêng (clippy lấy file gần nhất đi lên từ thư mục crate, không merge).
+# Mỗi mục đều có fixture trong guardrail-fixtures/ chứng minh nó nổ; xem docs/guardrails.md.
+
+disallowed-methods = [
+  # đồng hồ
+  "std::time::Instant::now",
+  "std::time::Instant::elapsed",
+  "std::time::SystemTime::now",
+  "std::time::SystemTime::elapsed",
+  # luồng
+  "std::thread::spawn",
+  "std::thread::sleep",
+  "std::thread::current",
+  "std::thread::scope",
+  "std::thread::park",
+  "std::thread::available_parallelism",
+  "std::thread::Builder::spawn",
+  "std::thread::Builder::spawn_scoped",
+  # môi trường
+  "std::env::var",
+  "std::env::var_os",
+  "std::env::vars",
+  "std::env::vars_os",
+  "std::env::args",
+  "std::env::args_os",
+  "std::env::current_dir",
+  "std::env::current_exe",
+  # process
+  "std::process::id",
+  "std::process::exit",
+  "std::process::abort",
+  "std::process::Command::new",
+  # ngẫu nhiên
+  "std::hash::RandomState::new",
+  "rand::thread_rng",
+  # filesystem
+  "std::fs::File::open",
+  "std::fs::File::create",
+  "std::fs::File::create_new",
+  "std::fs::File::options",
+  "std::fs::OpenOptions::new",
+  "std::fs::OpenOptions::open",
+  "std::fs::read",
+  "std::fs::read_to_string",
+  "std::fs::read_dir",
+  "std::fs::read_link",
+  "std::fs::write",
+  "std::fs::copy",
+  "std::fs::rename",
+  "std::fs::remove_file",
+  "std::fs::remove_dir",
+  "std::fs::remove_dir_all",
+  "std::fs::create_dir",
+  "std::fs::create_dir_all",
+  "std::fs::hard_link",
+  "std::fs::canonicalize",
+  "std::fs::metadata",
+  "std::fs::symlink_metadata",
+  "std::fs::exists",
+  "std::fs::set_permissions",
+  # mạng
+  "std::net::TcpStream::connect",
+  "std::net::TcpStream::connect_timeout",
+  "std::net::TcpListener::bind",
+  "std::net::UdpSocket::bind",
+  "std::net::ToSocketAddrs::to_socket_addrs",
+  "std::os::unix::net::UnixStream::connect",
+  "std::os::unix::net::UnixListener::bind",
+  "std::os::unix::net::UnixDatagram::bind",
+]
+
+disallowed-types = [
+  "std::collections::HashMap",
+  "std::collections::HashSet",
+  "std::hash::RandomState",
+  "std::time::Instant",
+  "std::time::SystemTime",
+  # clippy chấp nhận kiểu nguyên thủy ở đây, nhưng chỉ bắt chỗ viết tên kiểu.
+  # Literal suy luận (`let x = 1.5;`) do `float_arithmetic` + `float_cmp` bù.
+  "f32",
+  "f64",
+]
+
+disallowed-macros = [
+  "std::thread_local",
+]

@@ -1,0 +1,2 @@
+# Crate miễn trừ: cố ý để trống để clippy không nạp ban list ở ../../clippy.toml.
+# Crate này được phép dùng std::fs/net/thread/env/time. Không đưa dữ liệu cho sim (xem docs/guardrails.md).

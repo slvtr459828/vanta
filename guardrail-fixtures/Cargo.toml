@@ -1,0 +1,22 @@
+# Workspace RIÊNG cho fixture: mỗi crate trong clippy/ vi phạm đúng một luật và PHẢI làm clippy đỏ.
+# clippy.toml là symlink tới ../clippy.toml. Bảng lints bên dưới phải giống ../Cargo.toml (ci.sh kiểm).
+[workspace]
+resolver = "3"
+members = ["clippy/*", "coverage"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(vanta_sim)'] }
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
+disallowed_macros = "deny"
+allow_attributes_without_reason = "deny"
+float_arithmetic = "deny"
+float_cmp = "deny"

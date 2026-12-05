@@ -1,0 +1,29 @@
+[package]
+name = "vanta-sim-run"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vsim"
+path = "src/main.rs"
+
+# Demo cho scripts/kill9.sh: backend thật, chỉ kiểm đường crash ở mức process (không phải mất điện).
+[[bin]]
+name = "kill9-log"
+path = "src/bin/kill9_log.rs"
+
+[dependencies]
+vanta-rt.workspace = true
+vanta-rt-real.workspace = true
+vanta-sim.workspace = true
+vanta-toy.workspace = true
+
+# Miễn trừ: không kế thừa [workspace.lints] (cần unsafe, std::fs/net/thread). Vẫn giữ check-cfg.
+[lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(vanta_sim)'] }
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"

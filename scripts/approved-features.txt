@@ -1,0 +1,34 @@
+0vanta_io 
+
+0vanta_rt 
+1vanta-io feature "default" (command-line)
+2vanta_io 
+1vanta-rt-real feature "default" (command-line)
+2vanta_rt_real 
+3io_uring 
+4libc std
+4bitflags feature "default"
+5bitflags 
+4cfg-if feature "default"
+5cfg_if 
+3vanta-io feature "default" (command-line) (*)
+3libc feature "std"
+4libc std
+
+0vanta_rt_real  (*)
+
+0vanta_sim 
+1vanta-rt feature "default" (command-line)
+2vanta_rt  (*)
+
+0 
+1vanta-rt feature "default" (command-line) (*)
+1vanta-rt-real feature "default" (command-line) (*)
+1vanta-sim feature "default" (command-line)
+2vanta_sim  (*)
+1vanta-toy feature "default" (command-line)
+2vanta_toy 
+3vanta-rt feature "default" (command-line) (*)
+3vanta-sim feature "default" (command-line) (*)
+
+0vanta_toy  (*)

@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# guardrail-fixtures là workspace riêng, cố ý vi phạm luật; không được lẫn vào đây.
+exclude = ["guardrail-fixtures"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+vanta-io = { path = "crates/vanta-io" }
+vanta-rt = { path = "crates/vanta-rt" }
+vanta-rt-real = { path = "crates/vanta-rt-real" }
+vanta-sim = { path = "crates/vanta-sim" }
+vanta-toy = { path = "crates/vanta-toy" }
+
+# Lint cho crate LÕI (vanta-rt, vanta-sim, vanta-toy). Nguồn duy nhất.
+# Crate miễn trừ (vanta-rt-real, vanta-sim-run) KHÔNG kế thừa bảng này và có bảng [lints] riêng.
+# guardrail-fixtures/Cargo.toml chép nguyên bảng này; scripts/ci.sh kiểm hai bản giống nhau.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(vanta_sim)'] }
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
+disallowed_macros = "deny"
+allow_attributes_without_reason = "deny"
+float_arithmetic = "deny"
+float_cmp = "deny"

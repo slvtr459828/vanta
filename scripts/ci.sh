@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# CI phase 01: rào chắn tất định. Chạy từ bất kỳ đâu. Thoát khác 0 ở lỗi đầu tiên.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd); cd "$ROOT"
+step() { printf '\n== %s\n' "$*"; }
+SIM_DIR="$ROOT/target/sim"          # target dir riêng cho build --cfg vanta_sim
+FX_DIR="$ROOT/target/fixtures"      # target dir riêng cho guardrail-fixtures
+ENV_CARGO=(env -u RUSTFLAGS)
+
+step "fmt"
+cargo fmt --all --check
+(cd guardrail-fixtures && cargo fmt --all --check)
+
+step "build (thường)"
+"${ENV_CARGO[@]}" cargo build --workspace --all-targets -q
+step "build (--cfg vanta_sim, target dir riêng)"
+RUSTFLAGS="--cfg vanta_sim" CARGO_TARGET_DIR="$SIM_DIR" cargo build --workspace --all-targets -q
+
+step "test vanta-rt (--cfg vanta_sim, target dir riêng)"
+RUSTFLAGS="--cfg vanta_sim" CARGO_TARGET_DIR="$SIM_DIR" cargo test -p vanta-rt --lib --tests -q
+step "harness: test vanta-sim, vanta-toy, vanta-sim-run (--cfg vanta_sim, target dir riêng)"
+RUSTFLAGS="--cfg vanta_sim" CARGO_TARGET_DIR="$SIM_DIR" cargo test -p vanta-sim -p vanta-toy -p vanta-sim-run -q
+step "harness: build vsim release (--cfg vanta_sim)"
+RUSTFLAGS="--cfg vanta_sim" CARGO_TARGET_DIR="$SIM_DIR" cargo build --release -q -p vanta-sim-run --bin vsim
+VSIM="$SIM_DIR/release/vsim"
+# 10^3 seed khói mỗi lần CI (nhanh). 10^4 seed/PR và 10^5/gate là của workload thật (phase 07), plan.md "Số đo spike".
+# Ngưỡng coverage tỉ lệ theo số seed: N=100 ở 10^4, N=1000 ở 10^5 => N=10 ở 10^3. Điểm await có crash: workload khói
+# chỉ có ~9 điểm nên đặt 8 (ngưỡng 10 của plan áp cho workload thật).
+step "smoke: 10^3 seed, fault on, coverage gate"
+"$VSIM" run --workload smoke --seeds 0..1000 --min-fault-hits 10 --min-crash-sites 8
+step "smoke: 10^3 seed, fault off (lần chạy sạch, hiệu chỉnh heal)"
+"$VSIM" run --workload smoke --seeds 0..1000 --faults off >/dev/null
+# PrimaryBackupRegister (phase 07B): 10^4 seed bản đúng phải sạch. Workload không dùng đĩa nên --min-fault-hits (áp cho cả
+# 15 loại) không dùng được: tự kiểm >= 100 lần chạm ở 10^4 cho đúng các loại mà nó chạm. Điểm await có crash đo được 10 (APPLY/READ là sleep có nhãn).
+step "register: 10^4 seed bản đúng, fault on, coverage gate"
+REG_OUT=$("$VSIM" run --workload register --seeds 0..10000 --min-crash-sites 10)
+echo "$REG_OUT" | sed -n '1,3p'
+for k in machine_crash process_crash latency_tail conn_drop partition_sym partition_asym heal partition_blocked silent_peer_death; do
+  echo "$REG_OUT" | awk -v k="$k" '$1==k && $2>=100 {ok=1} END {exit !ok}' || { echo "FAIL: register chạm $k < 100 lần"; exit 1; }
+done
+step "durablelog: 10^4 seed sạch, fault on, coverage gate (N=100 mọi fault kind, >=10 điểm crash)"
+"$VSIM" run --workload durablelog --seeds 0..10000 --min-fault-hits 100 --min-crash-sites 10
+step "determinism: 200 seed, lần chạy thứ hai ở process mới (env sạch, -j khác)"
+"$VSIM" determinism --workload smoke --seeds 0..200
+step "determinism: debug vs release, 50 seed"
+scripts/determinism-dr.sh smoke 0..50
+step "golden digest (20 seed): đỏ nếu digest đổi mà SEED_EPOCH không tăng"
+"$VSIM" golden
+step "vanta-sim-run không sinh dữ liệu cho sim (grep)"
+scripts/check-sim-run.sh
+step "test vanta-io (IoBuf)"
+"${ENV_CARGO[@]}" cargo test -p vanta-io -q
+step "facade I/O type-check không-sim (cùng chữ ký với sim)"
+"${ENV_CARGO[@]}" cargo test -p vanta-rt --test facade_api -q
+step "buggify!() là hằng false ở bản không-sim"
+"${ENV_CARGO[@]}" cargo test -p vanta-rt --test buggify_off -q
+step "semantics chung trên backend thật (cùng file chạy ở sim trong bước trên). ASAN/kill9: scripts/asan.sh, scripts/kill9.sh (ngoài CI)"
+"${ENV_CARGO[@]}" cargo test -p vanta-rt --test semantics -q
+
+step "clippy (thường, -D warnings)"
+"${ENV_CARGO[@]}" cargo clippy --workspace --all-targets -q -- -D warnings
+step "clippy (--cfg vanta_sim, -D warnings)"
+RUSTFLAGS="--cfg vanta_sim" CARGO_TARGET_DIR="$SIM_DIR" cargo clippy --workspace --all-targets -q -- -D warnings
+
+step "bảng lints của fixture khớp workspace"
+diff <(sed -n '/^\[workspace.lints.rust\]/,$p' Cargo.toml) <(sed -n '/^\[workspace.lints.rust\]/,$p' guardrail-fixtures/Cargo.toml)
+test "$(readlink guardrail-fixtures/clippy.toml)" = ../clippy.toml
+
+step "cấu trúc: cfg(vanta_sim), allow, forbid(unsafe), build.rs, proc-macro, crate ngoài"
+scripts/check-structure.sh crates/*
+
+step "cargo deny (bans, licenses, sources)"
+cargo deny --log-level error check bans licenses sources
+
+step "gate feature"
+scripts/check-features.sh
+
+step "symbol"
+scripts/check-symbols.sh
+
+step "fixtures clippy: mỗi fixture phải đỏ ĐÚNG lint mong đợi"
+cd guardrail-fixtures
+export CARGO_TARGET_DIR="$FX_DIR"
+while IFS=$'\t' read -r name lint; do
+  pkg="fx-${name//_/-}"
+  rc=0; out=$("${ENV_CARGO[@]}" cargo clippy -q -p "$pkg" --message-format=json 2>/dev/null) || rc=$?
+  codes=$(jq -r 'select(.reason=="compiler-message") | .message.code.code // empty' <<<"$out" | sort -u)
+  if [ "$rc" -eq 0 ]; then echo "FAIL: $name xanh (phải đỏ)"; exit 1; fi
+  if ! grep -qx "$lint" <<<"$codes"; then echo "FAIL: $name đỏ nhưng không có $lint (có: $(echo $codes))"; exit 1; fi
+  echo "ok  $name -> $lint"
+done < expected.tsv
+
+step "fixture phủ: mọi mục trong clippy.toml phải nổ"
+want=$(sed 's/#.*//' ../clippy.toml | grep -oE '^\s*"[^"]+"' | tr -d ' "' | grep -vx 'rand::thread_rng' | sort -u)
+out=$("${ENV_CARGO[@]}" cargo clippy -q -p fx-coverage --message-format=json 2>/dev/null) || true
+got=$(jq -r 'select(.reason=="compiler-message") | .message.message' <<<"$out" | sed -nE 's/^use of a disallowed (method|type|macro) `(.*)`$/\2/p' | sort -u)
+if ! diff <(echo "$want") <(echo "$got"); then echo "FAIL: clippy.toml và fixture phủ lệch nhau (< chưa nổ, > thừa)"; exit 1; fi
+echo "ok  $(echo "$want" | wc -l) mục đều nổ"
+
+step "fixtures cấu trúc: mỗi fixture phải đỏ đúng TAG"
+for pair in cfg_outside_rt:CFG build_rs:BUILDRS proc_macro_dep:PROCMACRO allow_disallowed:ALLOW-DISALLOWED allow_unsafe_elsewhere:ALLOW-UNSAFE \
+  dup_allow_unsafe/vanta-rt:ALLOW-DUP dup_allow_macros/vanta-rt:ALLOW-DUP tl_outside_raw/vanta-rt:THREAD-LOCAL allow_macros_elsewhere/vanta-rt:ALLOW-DISALLOWED; do
+  n=${pair%%:*}; tag=${pair##*:}
+  rc=0; out=$(../scripts/check-structure.sh "structure/$n") || rc=$?
+  if [ "$rc" -eq 0 ]; then echo "FAIL: $n xanh (phải đỏ)"; exit 1; fi
+  grep -q "^FAIL\[$tag\]" <<<"$out" || { echo "FAIL: $n không có FAIL[$tag]: $out"; exit 1; }
+  echo "ok  $n -> $tag"
+done
+
+printf '\nCI OK\n'

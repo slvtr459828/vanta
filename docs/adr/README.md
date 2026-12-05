@@ -1,0 +1,21 @@
+# Architecture Decision Records
+
+Mỗi ADR ghi một quyết định đã chốt: bối cảnh, quyết định, cái giá phải trả (trade-off), điều kiện khiến phải xét lại, và các phương án đã loại.
+ADR không được sửa nội dung sau khi `Accepted`. Muốn đổi thì viết ADR mới, rồi đánh dấu ADR cũ là `Superseded by NNNN`.
+
+Template: [`0000-template.md`](0000-template.md)
+
+| # | Quyết định | Trạng thái |
+|---|---|---|
+| [0001](0001-deterministic-simulation-tu-ngay-0.md) | Deterministic simulation từ ngày 0 | Accepted |
+| [0002](0002-runtime-tu-viet-khong-tokio.md) | Runtime tự viết, không Tokio ở lõi; backend chọn bằng `cfg` | Accepted |
+| [0003](0003-thread-per-core-moi-core-mot-process.md) | Thread-per-core: mỗi core là một process logic, giao tiếp qua Net | Accepted |
+| [0004](0004-kien-truc-unbundled-thay-multi-raft.md) | Kiến trúc unbundled kiểu FDB thay Multi-Raft | Accepted |
+| [0005](0005-commit-la-append-nguyen-tu-khong-2pc.md) | Commit = append nguyên tử vào log tier, không 2PC | Accepted |
+| [0006](0006-strict-serializable-qua-resolver.md) | Strict serializable qua resolver kiểm tra range conflict | Accepted |
+| [0007](0007-mot-region-sequencer-lam-tso.md) | 1 region, sequencer làm nguồn version | Accepted |
+| [0008](0008-versioned-btree-thay-rocksdb.md) | Versioned B+tree tự viết thay RocksDB | Accepted |
+| [0009](0009-sql-hep-khong-cascades.md) | SQL hẹp, planner theo luật, không Cascades | Accepted |
+| [0010](0010-pgwire-tu-viet-o-gateway.md) | PostgreSQL wire protocol tự viết ở gateway | Accepted |
+| [0011](0011-rpc-tu-viet-khong-grpc.md) | RPC framed tự viết, không gRPC | Accepted |
+| [0012](0012-gia-dinh-phan-cung-luu-tru.md) | Giả định phần cứng lưu trữ: FLUSH/FUA, nguyên tử 512B, ext4/xfs, x86_64 | Accepted |

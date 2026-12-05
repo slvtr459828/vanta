@@ -1,0 +1,18 @@
+[package]
+name = "vanta-rt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vanta-io.workspace = true
+
+# Build thường: facade trỏ tới backend thật. Build `--cfg vanta_sim`: backend thật
+# không được biên dịch, càng không được link vào binary sim.
+[target.'cfg(not(vanta_sim))'.dependencies]
+vanta-rt-real.workspace = true
+
+[lints]
+workspace = true

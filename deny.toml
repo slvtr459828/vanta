@@ -1,0 +1,53 @@
+# Allowlist crate ngoài (phase 01). Chỉ io-uring và libc, chỉ cho vanta-rt-real, kèm feature được phép.
+# Quy tắc "crate lõi không build.rs / proc-macro" nằm ở scripts/check-structure.sh (cargo-deny không kiểm được).
+# Feature được duyệt cụ thể: scripts/check-features.sh so với scripts/approved-features.txt.
+# Không chạy `advisories` ở CI: cần tải DB qua mạng. Chạy tay: `cargo deny check advisories`.
+
+[graph]
+all-features = false
+targets = [{ triple = "x86_64-unknown-linux-gnu" }]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+# Có `allow` => mọi crate ngoài danh sách (kể cả transitive) bị cấm.
+# "Chỉ vanta-rt-real được dùng" cargo-deny không biểu đạt được cùng allowlist (wrappers chỉ có ở `deny`);
+# phần đó do scripts/check-structure.sh (crate lõi dưới --cfg vanta_sim không có crate ngoài nào) đảm nhiệm.
+allow = [
+  # crate của workspace
+  { crate = "vanta-io", reason = "workspace" },
+  { crate = "vanta-rt", reason = "workspace" },
+  { crate = "vanta-rt-real", reason = "workspace" },
+  { crate = "vanta-sim", reason = "workspace" },
+  { crate = "vanta-sim-run", reason = "workspace" },
+  { crate = "vanta-toy", reason = "workspace" },
+  # ngoài
+  { crate = "io-uring", reason = "backend thật, chỉ vanta-rt-real; phase 04" },
+  { crate = "libc", reason = "backend thật, chỉ vanta-rt-real (io-uring kéo theo)" },
+  { crate = "bitflags", reason = "io-uring kéo theo (không feature)" },
+  { crate = "cfg-if", reason = "io-uring kéo theo" },
+]
+
+# Feature được phép bật cho từng crate. Danh sách đã duyệt cụ thể: scripts/approved-features.txt.
+[[bans.features]]
+crate = "io-uring"
+allow = []
+
+[[bans.features]]
+crate = "libc"
+allow = ["std"]
+
+[[bans.features]]
+crate = "bitflags"
+allow = []
+
+[licenses]
+allow = ["MIT", "Apache-2.0"]
+unused-allowed-license = "allow"
+private = { ignore = true }
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

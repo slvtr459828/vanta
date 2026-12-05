@@ -1,0 +1,43 @@
+//! Workload toy + registry. Phase 06: chỉ `smoke` (và fixture `smoke-bug`) để kiểm harness trước khi có workload
+//! thật (DurableLog, PrimaryBackupRegister: phase 07 thêm vào `WORKLOADS`).
+#![forbid(unsafe_code)]
+
+pub mod durablelog;
+pub mod hidden_log;
+pub mod hidden_register;
+pub mod linearizability;
+pub mod register;
+pub mod smoke;
+
+use vanta_sim::Entry;
+
+/// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
+pub static WORKLOADS: [Entry; 19] = [
+    Entry::of::<smoke::Smoke<false>>(true),
+    // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
+    Entry::of::<smoke::Smoke<true>>(false),
+    // PrimaryBackupRegister: bản đúng (golden) và các bug của catalog (fixture, CỐ Ý fail).
+    Entry::of::<register::Register<{ register::OK }>>(true),
+    Entry::of::<register::Register<{ register::B6 }>>(false),
+    Entry::of::<register::Register<{ register::B7 }>>(false),
+    Entry::of::<register::Register<{ register::B8 }>>(false),
+    Entry::of::<register::Register<{ register::B9 }>>(false),
+    Entry::of::<register::Register<{ register::C2 }>>(false),
+    // DurableLog: bản đúng (golden) và các bug của catalog (fixture, CỐ Ý fail).
+    Entry::of::<durablelog::DurableLog<0>>(true),
+    Entry::of::<durablelog::DurableLog<1>>(false),
+    Entry::of::<durablelog::DurableLog<2>>(false),
+    Entry::of::<durablelog::DurableLog<3>>(false),
+    Entry::of::<durablelog::DurableLog<4>>(false),
+    Entry::of::<durablelog::DurableLog<5>>(false),
+    Entry::of::<durablelog::DurableLog<10>>(false),
+    Entry::of::<durablelog::DurableLog<11>>(false),
+    Entry::of::<durablelog::DurableLog<12>>(false),
+    // Bug giữ kín (phase 07): chỉ đo độ nhạy, không vào CI.
+    Entry::of::<hidden_log::HiddenLog<0>>(false),
+    Entry::of::<hidden_register::HiddenRegister<{ hidden_register::H2 }>>(false),
+];
+
+pub fn find(name: &str) -> Option<&'static Entry> {
+    WORKLOADS.iter().find(|e| e.name == name)
+}

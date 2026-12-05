@@ -1,0 +1,148 @@
+# Mô hình fault của sim (phase 05)
+
+Nguồn: plan M0 phase 05, red-team F1/F4/F7/F10/F11/F15. Hiện thực: `crates/vanta-rt/src/sim/faults.rs` (cấu hình, bộ đếm,
+chính sách crash, buggify, driver) cùng các điểm cắm trong `sim/{mod,disk,net,store}.rs`. Hợp đồng nền: `disk-contract.md`,
+`net-contract.md`. Luật: **mỗi fault M0 phải có một bug trong catalog (phase 07) chứng minh nó** (cột cuối; các bug được
+viết ở phase 07, chưa có ở thời điểm phase 05 xong).
+
+## Bảng fault M0
+
+| Fault | Cơ chế (nơi cắm) | Tham số `FaultConfig` | `FaultKind` | Bug |
+|---|---|---|---|---|
+| Crash máy, mất tập con sector pending | `Disk::crash` + `DataPolicy` | `survive_ppm` | `MachineCrash`, `SubsetLoss` | B1, C1 |
+| Xé ở ranh giới `unit` (512B) | `DataPolicy`, mảnh theo offset tuyệt đối | `torn_ppm` (+ `survive_ppm`) | `TornWrite` | B3, C1 |
+| Metadata chưa `sync_dir` thì mất | `Disk::crash` closure thư mục | `dir_survive_ppm` | `MetaLost` | B2 |
+| `sync` trả lỗi | `disk::complete`, `Disk::discard` | `sync_error_ppm` | `SyncError` | B5 (B4 cần thêm process crash) |
+| Bit flip lúc lưu | `flip_at_rest` (lúc crash máy) | `bitflip_ppm` | `BitFlip` | B3 |
+| Zombie write | `disk::zombie_delay` | `zombie_ppm`, `zombie_delay_max` | `ZombieWrite` | B11 |
+| Crash process (đĩa nguyên) | `sim::crash_process` | `crash_process_every` (driver) | `ProcessCrash` | B4, B10 |
+| Trễ đuôi dài | `faults::tail_latency` (đĩa và gói tin) | `tail_ppm` | `LatencyTail` | B6 |
+| Rớt kết nối | `net::reset_connection` | `conn_drop_ppm` | `ConnDrop` | B6 |
+| Partition đối xứng / bất đối xứng, có heal | `sim::partition`/`heal`, `net::deliver` | `partition_every`, `partition_len_*`, `partition_asym_ppm` (driver) | `PartitionSym`, `PartitionAsym`, `Heal`, `PartitionBlocked` | B7, B9 |
+| Peer chết im lặng | `crash_machine` bỏ socket không báo | `crash_machine_every` (driver) | `SilentPeerDeath`, `MachineCrash` | B8 |
+
+Nguồn của cột Bug: ablation trong `bug-catalog.md` (nguyên nhân THẬT, đo bằng `--disable-fault`), không phải dự đoán lúc thiết kế: B4 cần process crash (để recovery đọc đuôi pending) cộng machine crash hoặc `sync` lỗi của incarnation cũ, không cần `SubsetLoss`/`TornWrite`; B7 do partition (crash không cần); B8 do mọi cái chết im lặng; C1 cần `TornWrite` + `SubsetLoss` + crash.
+
+**Hoãn (không hiện thực, không có chỗ trong `FaultConfig`)**: misdirected write, latent sector error, đĩa đầy (-> M3);
+băng thông giới hạn (-> M2); pause process (-> M2, spec bên dưới).
+
+## Hai loại fault, một công tắc
+
+- **Ngẫu nhiên theo op** chỉ chạy khi `FaultConfig::enabled` (cài bằng `sim::set_faults`, thường đầu `main`). Mỗi quyết định
+  rút từ stream của chính subsystem (`Disk`, `Net`, `Buggify`), nên **tắt = không rút gì = digest giữ nguyên từng byte**
+  (test `faults_off_leaves_the_digest_untouched`; `golden.rs` không đổi, `SEED_EPOCH` lúc đó vẫn 1; nay 2, xem bug-catalog "Sửa lỗi bản đúng"). `Stream::Buggify` thêm ở
+  CUỐI enum nên không đổi luồng nào đã có.
+- **Điều khiển tường minh** (`crash_machine`, `crash_process`, `lose_az`, `partition`, `heal`, `set_link`) luôn dùng được.
+  `Driver` chỉ là thứ xếp lịch chúng.
+- `*_ppm = 0` hoặc chu kỳ `Duration::ZERO` = tắt fault đó. `FaultConfig::none()` = mọi thứ tắt (và là `Default`).
+- Xác suất là **phần triệu, số nguyên**. Không có `f32`/`f64` (xem "Lấy mẫu").
+- Digest: mọi lần rút RNG đã vào digest (qua `Draw`). Khi `enabled`, mỗi sự kiện fault còn được băm thêm
+  (`TAG_FAULT`, loại, hai tham số). Khi tắt, bộ đếm vẫn tăng nhưng KHÔNG băm (sự kiện nào đã có nhãn digest cũ thì dùng nhãn đó).
+
+## Ngữ nghĩa từng fault
+
+### Crash máy: tập con sector, xé, metadata
+Áp ở `crash_machines` cho mọi thứ chưa bền vững. Khi `enabled`:
+1. Mỗi **write pending** (theo `seq`) rút một lần `keep_op` (sống với xác suất `survive_ppm`) và một lần `tear` (xác suất
+   `torn_ppm`). Mảnh = sector `unit` theo ranh giới TUYỆT ĐỐI của offset file (đã có sẵn trong `fold_durable`).
+   - Write không `tear`: mọi mảnh sống hoặc mất cùng nhau (write **nguyên tử**, mạnh hơn hợp đồng; swarm tắt `torn_ppm` để thử mô hình này).
+   - Write `tear`: từng mảnh sống độc lập với `survive_ppm`. Chỉ xé ở ranh giới sector, không bao giờ trong một sector.
+   - Đơn vị nguyên tử là tham số `Config::disk_atomic_unit`; policy dùng đúng giá trị đó.
+2. `SetLen` pending là một mảnh, theo `keep_op`. Dữ liệu sống nằm quá size bền vững bị cắt (đã có từ phase 03).
+3. Mỗi **thay đổi thư mục** chưa `sync_dir` sống độc lập với `dir_survive_ppm`. Thay đổi phụ thuộc cái đã mất thì thành
+   no-op (rename một tên không tồn tại).
+4. Phiên bản cũ của một sector có thể sống khi phiên bản mới mất (hợp đồng đĩa), nên "tiền tố bền vững" không được giả định.
+Khi `survive_ppm = torn_ppm = dir_survive_ppm = 0`, mọi thứ chưa bền vững mất hết (như sim không lỗi). `SubsetLoss` = một lần
+crash có cả mảnh sống lẫn mất; `TornWrite` = một write nhiều sector có cả mảnh sống lẫn mất.
+
+### Bit flip: lật lúc crash máy, không phải lúc đọc
+Sau khi chính sách crash đã chạy, mỗi file có dữ liệu bền vững bị lật **một bit** của ảnh bền vững với xác suất `bitflip_ppm`
+(byte và bit rút đều). Lý do chọn thời điểm này:
+- Mô hình bit rot được phát hiện khi khởi động lại: đúng chỗ recovery đọc đĩa và phải kiểm checksum (B3).
+- Lật lúc đọc làm hai lần đọc liên tiếp cho kết quả khác nhau (hoặc phải lưu thêm trạng thái), và thêm một nhánh vào
+  đường đọc nóng. Lật ở chỗ có sẵn một điểm cắm thì rẻ hơn.
+- Hệ quả (trade-off): máy không bao giờ mất điện thì không bao giờ có bit flip; rot trên máy đang chạy không mô hình.
+
+### `sync` lỗi
+`complete` của op `Sync`, với xác suất `sync_error_ppm`: trả `Err(IoError::Io(5))` (EIO) và **mọi op pending của file có
+`seq < upto` bị mất hẳn** (`Disk::discard`): `read` không còn thấy, không bao giờ bền vững, size tính lại. Retry `sync` sau đó
+trả `Ok` mà không chốt gì (bẫy fsyncgate, B5). Hợp đồng: process phải crash sau lỗi; sim không tự crash.
+
+### Zombie write (F1)
+Cơ chế: op đĩa nằm trong bảng backend và hoàn tất độc lập với process (phase 03), kèm thẻ `who = (process, incarnation)`.
+Khi op `Write` tới hạn mà incarnation phát ra nó đã chết hoặc đã bị thay (`!alive || incarnation hiện tại != who.1`), với
+xác suất `zombie_ppm` nó bị hoãn thêm `[1, zombie_delay_max]` ns (mỗi op rút đúng một lần, `OpKind::Disk::zombied`) để có
+thể đáp xuống SAU khi process restart và sau khi recovery của incarnation mới đã ghi/sync. Quan sát: `FaultKind::ZombieWrite`
+tăng mỗi khi một write đáp xuống mà incarnation hiện tại của process khác `who.1` (kể cả khi không bị hoãn), dữ liệu của nó
+nhìn thấy qua `read_at`, và thẻ cũ nằm trên extent pending (`sim::disk_pending_writers`). Crash máy vẫn xoá mọi op đang bay
+(không có zombie qua mất điện: kỷ nguyên đĩa đổi).
+
+### Crash process
+`sim::crash_process` = `kill` + đếm `ProcessCrash`. Đĩa nguyên, write đang bay vẫn đáp xuống, socket bị đóng kèm RST cho peer.
+
+### Trễ đuôi dài, rớt kết nối
+- Với xác suất `tail_ppm`, trễ của một op đĩa hoặc một gói tin nhân với một hệ số lấy từ bảng `TAIL_Q8` (32 phân vị
+  Pareto alpha=1, 2.03x .. 128x, fixed-point Q8, `i` rút đều). Gói tin vẫn giữ thứ tự theo kết nối (`last_deliver`).
+- Với xác suất `conn_drop_ppm` mỗi `send`: kết nối bị reset ngay. Đầu gửi thấy `Err(Reset)` (và về sau mọi thao tác), đầu
+  kia nhận `Rst` sau trễ link, xếp sau dữ liệu đã gửi; tin đang gửi và byte chưa đọc ở đầu gửi mất.
+
+### Partition: quy tắc heal (sửa nợ phase 03)
+- `sim::partition(a, b, Cut::{Both, AtoB, BtoA})` bật cờ `partitioned` của `Link` một hoặc hai chiều (giữ `base`/`jitter`);
+  `sim::heal(a, b)` tắt cả hai. `set_link` trực tiếp cũng được. Cặp theo `Domain` (machine hoặc AZ). Loopback không bao giờ bị cắt.
+- Partition xét lúc gói **tới nơi**. Gói tới nơi khi đường đang cắt, hoặc khi endpoint gửi đã có gói đang bị giữ, bị
+  **giữ lại theo thứ tự** (`Net::parked`, theo endpoint gửi, sống cả khi endpoint đã đóng). Không còn "kẹt vĩnh viễn", không
+  còn cờ `wire_dead`.
+- **Heal giao ngay, đúng thứ tự gửi, mọi gói đang giữ của đường đã thông** (và hẹn lại các `connect` đang chờ). Giao ngay
+  là cố ý: mọi gói bị giữ có thời điểm tới nằm TRƯỚC lúc heal, nên giao ở lúc heal không bao giờ vượt mặt gói tới sau heal.
+  Dữ liệu bị giữ vẫn tính vào `used`, nên buffer gửi đầy thì backpressure chặn sender như thường.
+- Machine gửi mất điện: gói nó đang bị giữ mất theo. Machine nhận mất điện trước/trong lúc heal: gói bị bỏ im lặng.
+- `connect` cần cả hai chiều thông (SYN và SYN-ACK). Đang cắt thì op nằm chờ (không bao giờ xong nếu không heal), heal thì
+  hoàn tất sau một RTT mới. Partition bắt đầu giữa lúc bắt tay thì bắt tay bị giữ lại.
+- Không mô hình: TCP bỏ cuộc (reset) sau một partition rất dài. Tầng trên vẫn phải có timeout cho mọi `recv`/`connect`.
+
+### Peer chết im lặng
+Chính là `crash_machine`: socket và listener biến mất không báo ai. `SilentPeerDeath` đếm mỗi socket mất mà peer vẫn nằm
+trên một machine còn sống.
+
+## Lấy mẫu
+Chỉ số nguyên. Trễ đuôi dài lấy bằng bảng tra fixed-point (`TAIL_Q8`, sinh một lần bằng script ngoài rồi dán thành hằng).
+`Draw::chance(num, den)` và `below` là số nguyên (Lemire). Lưu ý lỗ hổng lint đã biết (`docs/guardrails.md`): float literal
+suy luận không bị bắt; không viết cái nào.
+
+## Buggify
+`vanta_rt::buggify!()` đặt ở callsite, trả `bool`. Trạng thái nằm trong ctx của executor (`BTreeMap` khoá `(file, line, column)` của
+chính lời gọi), không static.
+- Chỉ hoạt động khi `enabled` **và** `buggify_site_ppm > 0` **và** `buggify_fire_ppm > 0`; ngược lại trả `false`, không rút
+  gì, không đụng ctx (đường không-lỗi không đổi).
+- Hoạt động (kiểu FoundationDB): lần chạm ĐẦU TIÊN một điểm rút từ `Stream::Buggify` để quyết định điểm đó bật hay tắt cho cả
+  seed (xác suất `buggify_site_ppm`); điểm bật nổ với xác suất `buggify_fire_ppm` mỗi lần chạm; điểm tắt không bao giờ nổ.
+  Mỗi lần chạm tăng `hits`, mỗi lần nổ tăng `fired` (và băm vào digest).
+- Bản không-sim: `buggify_at` là `const fn` trả `false`, `#[inline(always)]`, không cần executor. `cfg(vanta_sim)` chỉ nằm
+  trong `vanta-rt`; macro gọi một hàm của `vanta-rt`, nên không rò cfg ra crate gọi.
+- Ngoài executor ở bản sim: `false`.
+- Đọc: `Runtime::buggify_sites()` (sau `run`, kể cả khi liveness lỗi) trả `((file, line, col), BuggifySite{enabled, hits, fired})`
+  theo thứ tự khoá. Phase 06 dùng cho coverage.
+
+## Bộ đếm (cho coverage phase 06)
+`FaultCounts` (mảng theo `FaultKind`, `get`, `iter`), lưu trong ctx. Đọc bằng `sim::fault_counts()` (trong task) hoặc
+`Runtime::fault_counts()` (sau `run`). Quy ước đếm: `MachineCrash`, `ProcessCrash` đếm cả khi gọi tường minh; sự kiện chỉ
+sinh ra khi fault bật (`MetaLost`, `ZombieWrite`, `SubsetLoss`, `TornWrite`...) chỉ đếm khi `enabled`.
+
+## Driver
+`sim::Driver::new(cfg, Targets{machines, processes})` rồi `driver.next().await -> Result<FaultEvent, Dead>` trong một task của
+ROOT. Lịch rút từ `Stream::Fault` (chỉ driver rút ở đó, nên lịch **không dịch theo workload**; có test). Khoảng cách hai lần
+đều trong `(0, 2 * chu kỳ]`. Fault không áp dụng được (máy đã tắt, process đã chết, cặp đang bị cắt) bị bỏ qua và lịch vẫn
+tiến. Driver **không restart gì**: phục hồi cần code workload, harness làm theo `FaultEvent`. Partition tự heal sau
+`[partition_len_min, partition_len_max]`. Machine 0 (harness) không được làm mục tiêu. Chỉ partition theo cặp machine; cặp AZ
+dùng `sim::partition(Domain::Az(..), ..)` trực tiếp.
+
+## Pause process: SPEC CHỐT, HOÃN HIỆN THỰC (M2)
+Chưa có trong code (F10; chưa bug nào cần). Khi hiện thực ở M2, ngữ nghĩa là:
+- **Đồng hồ vẫn chạy**: đồng hồ toàn cục và đồng hồ cục bộ của process (offset/trôi phase 03) tiếp tục; pause không dừng thời gian.
+- **Task không được poll**: mọi task của process bị loại khỏi hàng đợi sẵn sàng; wake trong lúc pause chỉ đặt cờ `queued`.
+- **Timer dồn lại, kích hoạt hàng loạt khi resume**: timer đến hạn trong lúc pause không bị bỏ, không bị dời; ngay khi resume
+  chúng nổ hết (theo thứ tự khoá `(hạn, nguồn, seq)`) trước khi task chạy lại, nên lease/timeout hết hạn trong lúc pause thấy
+  nhau "cùng lúc".
+- I/O đang bay vẫn hoàn tất (đĩa, mạng không biết process bị pause); kết quả chờ trong bảng op tới khi resume.
+- Socket giữ nguyên (không RST); peer thấy một process im lặng nhưng còn sống. Khác crash process và khác chết im lặng.
+- Gate/`Dying`: pause không đổi `ProcState`; kill một process đang pause hợp lệ.
