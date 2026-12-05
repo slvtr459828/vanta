@@ -39,6 +39,24 @@ Quy tắc phát hiện lỗi: tầng trên PHẢI có timeout cho mọi `recv`/`
 Process đang `Dying` không gửi gì từ `Drop` (`Conn::drop` bỏ qua); việc báo RST do hook `on_process_killed` của
 backend làm khi kill, để quy tắc "Drop không có hiệu ứng ra ngoài" của phase 02 vẫn đúng.
 
+## RPC trên Net (`vanta-kv::rpc`, ADR-0011)
+Tầng trên `Conn`; hiện thực: `crates/vanta-kv/src/rpc.rs`. Frame: `vanta_io::frame` (golden fixture khoá từng byte).
+- **Outcome.** `call(req, timeout)` trả `Ok(resp)`, `Err(NotSent)` hoặc `Err(Unknown)`. `NotSent` CHỈ khi chưa byte nào
+  của request được giao cho `Conn::send` (hết hạn khi chờ chỗ, chờ kết nối, hoặc còn xếp hàng sau một `send` đang kẹt):
+  thử lại luôn an toàn. Mọi trường hợp còn lại sau khi đã bắt đầu `send` là `Unknown`, kể cả timeout khi `send` còn chờ
+  tín dụng (mục 4), reset, hay reply không giải mã được. Ánh xạ sang outcome của client: ADR-0015 V5.
+- **Một kết nối mỗi cặp process**, do task quản lý của `RpcClient` giữ; tái kết nối khi `Reset`/`Closed`/`Refused`. Mọi
+  vòng retry `sleep(backoff)`: luỹ thừa từ `BACKOFF_BASE` tới `BACKOFF_CAP`, jitter đều trong `[d/2, d]` từ RNG app;
+  `BACKOFF_CAP` < timeout của mọi `call` (`call` assert). `connect` quá `CONNECT_TIMEOUT` bị bỏ rồi thử lại (đích mất
+  điện hay partition không bao giờ xong). Một `call` đã gửi mà cả timeout không nhận frame nào trên kết nối thì bỏ
+  kết nối (chết im lặng), lần sau đi đường tái kết nối.
+- **Không deadlock tín dụng.** Mỗi kết nối có reader và writer là hai task; server spawn một handler mỗi request, không
+  dispatch inline; trần `MAX_INFLIGHT` request đang bay mỗi kết nối. Reader không bao giờ chờ writer.
+- **Thế hệ.** `corr_id` đơn điệu cho cả `RpcClient`, không reset khi tái kết nối. Bảng `corr_id -> oneshot` gắn thế hệ
+  kết nối; frame mang `corr_id` của thế hệ khác bị bỏ và đếm (`stale_generation_frames`), reply tới sau khi `call` đã
+  timeout bị bỏ và đếm (`late_replies`). Kết nối chết thì mọi `call` còn chờ trên nó nhận kết quả ngay.
+- Server không gỡ kết nối của peer chết im lặng (trade-off; xét lại khi client crash machine nhiều lần trong một run dài): task treo tới khi process server chết.
+
 ## Topology, độ trễ, partition
 - `Cluster → Az → Machine → Process`; mỗi machine một đĩa. Điều khiển (task-side, `vanta_rt::sim`): `create_az`,
   `create_machine`, `spawn_process_on`, `crash_process`, `crash_machine`, `restart_machine`, `lose_az`.
