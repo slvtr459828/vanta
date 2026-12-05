@@ -7,7 +7,7 @@
 #      1. Danh sách cấm tuyệt đối cho những symbol mà binary rỗng KHÔNG import (clock_gettime, getrandom,
 #         pthread_create, socket, connect, bind, ...). Thấy là đỏ.
 #      2. So với baseline: tập import của binary sim phải là tập con của tập import của `fn main(){}`.
-#         Bất kỳ symbol libc mới nào do vanta-rt/sim/toy kéo vào đều đỏ, kể cả cái không có trong danh sách cấm.
+#         Bất kỳ symbol libc mới nào do vanta-rt/sim/workload/kv kéo vào đều đỏ, kể cả cái không có trong danh sách cấm.
 #  - Tự kiểm: build một binary cố ý vi phạm (Instant::now, thread::spawn, TcpStream::connect, HashMap) và
 #    khẳng định chính hàm kiểm này làm nó đỏ. Nếu rustc/std đổi cách import, tự kiểm sẽ đỏ trước.
 #  - KHÔNG bắt được: `open64` (std rỗng đã import nên không phân biệt được std::fs với runtime của std; chỉ clippy
