@@ -13,12 +13,13 @@ publish = false
 
 [workspace.dependencies]
 vanta-io = { path = "crates/vanta-io" }
+vanta-kv = { path = "crates/vanta-kv" }
 vanta-rt = { path = "crates/vanta-rt" }
 vanta-rt-real = { path = "crates/vanta-rt-real" }
 vanta-sim = { path = "crates/vanta-sim" }
 vanta-workload = { path = "crates/vanta-workload" }
 
-# Lint cho crate LÕI (vanta-rt, vanta-sim, vanta-workload). Nguồn duy nhất.
+# Lint cho crate LÕI (vanta-rt, vanta-kv, vanta-sim, vanta-workload). Nguồn duy nhất.
 # Crate miễn trừ (vanta-rt-real, vanta-sim-run) KHÔNG kế thừa bảng này và có bảng [lints] riêng.
 # guardrail-fixtures/Cargo.toml chép nguyên bảng này; scripts/ci.sh kiểm hai bản giống nhau.
 [workspace.lints.rust]

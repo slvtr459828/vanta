@@ -36,6 +36,14 @@ name = "vanta-io"
 version = "0.0.0"
 
 [[package]]
+name = "vanta-kv"
+version = "0.0.0"
+dependencies = [
+ "vanta-io",
+ "vanta-rt",
+]
+
+[[package]]
 name = "vanta-rt"
 version = "0.0.0"
 dependencies = [
@@ -73,6 +81,7 @@ dependencies = [
 name = "vanta-workload"
 version = "0.0.0"
 dependencies = [
+ "vanta-kv",
  "vanta-rt",
  "vanta-sim",
 ]

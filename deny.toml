@@ -17,6 +17,7 @@ allow-wildcard-paths = true
 allow = [
   # crate của workspace
   { crate = "vanta-io", reason = "workspace" },
+  { crate = "vanta-kv", reason = "workspace" },
   { crate = "vanta-rt", reason = "workspace" },
   { crate = "vanta-rt-real", reason = "workspace" },
   { crate = "vanta-sim", reason = "workspace" },

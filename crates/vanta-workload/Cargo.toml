@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+vanta-kv.workspace = true
 vanta-rt.workspace = true
 vanta-sim.workspace = true
 

@@ -18,8 +18,8 @@ RUSTFLAGS="--cfg vanta_sim" CARGO_TARGET_DIR="$SIM_DIR" cargo build --workspace 
 
 step "test vanta-rt (--cfg vanta_sim, target dir riêng)"
 RUSTFLAGS="--cfg vanta_sim" CARGO_TARGET_DIR="$SIM_DIR" cargo test -p vanta-rt --lib --tests -q
-step "harness: test vanta-sim, vanta-workload, vanta-sim-run (--cfg vanta_sim, target dir riêng)"
-RUSTFLAGS="--cfg vanta_sim" CARGO_TARGET_DIR="$SIM_DIR" cargo test -p vanta-sim -p vanta-workload -p vanta-sim-run -q
+step "harness: test vanta-kv, vanta-sim, vanta-workload, vanta-sim-run (--cfg vanta_sim, target dir riêng)"
+RUSTFLAGS="--cfg vanta_sim" CARGO_TARGET_DIR="$SIM_DIR" cargo test -p vanta-kv -p vanta-sim -p vanta-workload -p vanta-sim-run -q
 step "harness: build vsim release (--cfg vanta_sim)"
 RUSTFLAGS="--cfg vanta_sim" CARGO_TARGET_DIR="$SIM_DIR" cargo build --release -q -p vanta-sim-run --bin vsim
 VSIM="$SIM_DIR/release/vsim"

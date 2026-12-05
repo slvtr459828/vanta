@@ -1,25 +1,29 @@
 0vanta_io 
 
-0vanta_rt 
+0vanta_kv 
 1vanta-io feature "default" (command-line)
 2vanta_io 
-1vanta-rt-real feature "default" (command-line)
-2vanta_rt_real 
-3io_uring 
-4libc std
-4bitflags feature "default"
-5bitflags 
-4cfg-if feature "default"
-5cfg_if 
+1vanta-rt feature "default" (command-line)
+2vanta_rt 
 3vanta-io feature "default" (command-line) (*)
-3libc feature "std"
-4libc std
+3vanta-rt-real feature "default" (command-line)
+4vanta_rt_real 
+5io_uring 
+6libc std
+6bitflags feature "default"
+7bitflags 
+6cfg-if feature "default"
+7cfg_if 
+5vanta-io feature "default" (command-line) (*)
+5libc feature "std"
+6libc std
+
+0vanta_rt  (*)
 
 0vanta_rt_real  (*)
 
 0vanta_sim 
-1vanta-rt feature "default" (command-line)
-2vanta_rt  (*)
+1vanta-rt feature "default" (command-line) (*)
 
 0 
 1vanta-rt feature "default" (command-line) (*)
@@ -28,6 +32,8 @@
 2vanta_sim  (*)
 1vanta-workload feature "default" (command-line)
 2vanta_workload 
+3vanta-kv feature "default" (command-line)
+4vanta_kv  (*)
 3vanta-rt feature "default" (command-line) (*)
 3vanta-sim feature "default" (command-line) (*)
 

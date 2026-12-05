@@ -5,7 +5,7 @@ Chạy tất cả: `scripts/ci.sh`. Lý do tồn tại: ADR-0001/0002 và red-te
 ## Crate nào chịu luật nào
 | Crate | Vai trò | Luật |
 |---|---|---|
-| `vanta-rt`, `vanta-io`, `vanta-sim`, `vanta-workload` | lõi | `[lints] workspace = true` + `clippy.toml` gốc (ban list) |
+| `vanta-rt`, `vanta-io`, `vanta-kv`, `vanta-sim`, `vanta-workload` | lõi | `[lints] workspace = true` + `clippy.toml` gốc (ban list) |
 | `vanta-rt-real`, `vanta-sim-run` | miễn trừ | `[lints]` riêng (chỉ check-cfg + `allow_attributes_without_reason`), `clippy.toml` rỗng |
 
 Cơ chế miễn trừ: clippy lấy `clippy.toml` gần nhất đi lên từ thư mục crate và không merge, nên file rỗng trong crate miễn trừ tắt ban list mà không cần `allow(clippy::disallowed...)` ở bất kỳ đâu. CI grep `allow(clippy::disallowed` ở crate lõi phải ra 0, ngoại trừ dòng kiểm toán nêu dưới.
