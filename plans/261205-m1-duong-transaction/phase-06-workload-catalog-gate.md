@@ -45,6 +45,14 @@ catalog (red-team mục 8). NoResolver, K1, K3, K4, K5 đã có từ phase 03b/0
 - Đã bỏ (red-team): K11 "ranh giới `recv`" (test RPC sim của phase 02 và rechunk đã phủ), C2 (không có cơ chế cụ thể).
 - Ablation cho từng bug: tắt từng loại fault, đo lại (như M0).
 
+### Từ review phase 04
+- Witness không bắt resolver abort oan (một resolver trả `Conflict` cho mọi txn có read vẫn pass). Thêm kiểm rẻ:
+  mỗi `Aborted("conflict")` phải có một transaction đã commit ghi vào read range của nó với `rv < cv' ≤ v` của batch
+  chứa nó (cần history ghi `v` của batch bị abort, hoặc kiểm cận dưới); hoặc ít nhất gate tỷ lệ abort trong
+  `kv-write-skew`/`kv-bank` dưới một ngưỡng đo được. Chọn khi implement, ghi lý do.
+- `kv-random` không chạm `expire` (16 key, dưới `EXPIRE_MIN`) và `TooOld` (partition < WINDOW): K7 cần loại
+  transaction "ngủ" > WINDOW; một workload phải có keyspace đủ lớn hoặc ngưỡng expire hạ thấp để `expire` chạy trong sim.
+
 ### Cổng ra
 - Bản đúng của 4 workload: 10⁴ seed mỗi PR (CI), 10⁶ seed soak một lần (hoặc số đã chốt ở phase 00), ghi CPU-giờ.
 - `vsim determinism` 10⁴ seed process mới, debug vs release; digest chéo aarch64 (CI GitHub).

@@ -48,6 +48,9 @@
     (client đằng nào cũng ghi `Unknown` sau `RPC_TIMEOUT`).
   - `crash_point` quanh `store.apply` không thêm gì vì `apply` đồng bộ và state chỉ ở RAM; đừng đếm chúng là điểm
     crash có ý nghĩa khi đọc coverage.
+- **Từ review phase 04:** resolver mất trạng thái khi crash (`last = 0`) làm mọi batch sau bị `Rejected` và proxy
+  panic. M1 không crash resolver (như proxy, sequencer, log); nếu phase này đổi điều đó thì phải thiết kế khôi phục
+  resolver (ví dụ khởi tạo `last` từ log, coi mọi read trước đó là `TooOld`) trước.
 - Coverage: ≥ N lần chạm cho mỗi loại fault áp dụng (process crash, latency tail, conn drop, partition sym/asym, heal,
   partition blocked, rechunk), ≥ 10 **điểm crash có nhãn** của vai trò (phase 03a); báo cả `crash_untracked` để gate
   không xanh nhờ vài điểm trong `rpc.rs`.

@@ -4,7 +4,7 @@
 - ADR-0006; brainstorm M1 mục "Khuyến nghị kỹ thuật" (resolver).
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 2w
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 2w
 - Thêm resolver vào đường commit. Sau phase này `kv-random` với transaction đọc-ghi tranh chấp phải pass.
 
 ## Architecture
