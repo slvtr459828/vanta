@@ -4,6 +4,11 @@
 //! hồ chỉ chọn độ lớn của `v`. `get_version(req_id)` nhớ cấp phát gần nhất và trả lại đúng cặp đó cho `req_id` trùng:
 //! đó là retry của một lần hỏi mà reply bị mất. Chỉ cần nhớ MỘT cấp phát vì proxy chỉ có một batch đang bay (V2) và
 //! chỉ hỏi `req_id` mới sau khi batch trước đã được log ack.
+//!
+//! `req_id` của proxy tăng đơn điệu, nên `req_id` NHỎ hơn của `memo` là byte cũ tới trễ (lần gọi đó đã timeout và
+//! proxy đã đi tiếp qua kết nối khác). Không cấp phát cho nó: cấp thêm sẽ đẩy `last` đi mà không ai append, và lần
+//! append kế tiếp thủng chuỗi (`AppendGap`). Trả lại cặp của `memo`; không ai còn chờ reply đó. Giả định này đứng
+//! được vì proxy không crash ở M1; proxy khởi động lại với `req_id` từ đầu thì phải xét lại.
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -28,7 +33,7 @@ impl Sequencer {
     /// `now_us`: giờ cục bộ của sequencer, µs. Hàm thuần theo trạng thái nên test được không cần runtime.
     pub fn get_version(&self, req_id: u64, now_us: u64) -> SeqResp {
         if let Some((id, prev, v)) = self.memo.get()
-            && id == req_id
+            && id >= req_id
         {
             return SeqResp { prev, v };
         }
@@ -74,5 +79,17 @@ mod tests {
         assert_eq!(s.get_version(7, 5_000), a);
         let b = s.get_version(8, 200);
         assert_eq!(b.prev, a.v);
+    }
+
+    #[test]
+    fn stale_req_id_arriving_late_does_not_allocate() {
+        let s = Sequencer::new();
+        let a = s.get_version(1, 100);
+        let b = s.get_version(2, 200);
+        assert_eq!(b.prev, a.v);
+        // Byte cũ của req 1 tới sau khi req 2 đã được cấp: không được đẩy chuỗi đi.
+        let _ = s.get_version(1, 300);
+        let c = s.get_version(3, 400);
+        assert_eq!(c.prev, b.v);
     }
 }
