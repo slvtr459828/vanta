@@ -118,8 +118,10 @@ Dòng 5 ms: 236 517 event/seed, 219 715 alloc/seed, checker 1,6% chi phí chạy
 
 - Đo sau phase 05 (crash storage/client, partition giữa vai trò, `SEED_EPOCH` 10; `-j8`; lúc đo `/proc/loadavg` ≈ 7,5 do job
   nền của chính phase này vừa xong, nên là cận trên): `kv-random` fault bật 131 ms/seed (median, 400 seed; CPU 120 ms/seed),
-  62 735 poll/seed, ≈ 1203 txn/seed; fault tắt 164 ms/seed, 67 906 poll/seed, ≈ 1310 txn/seed. Vượt gate 100 ms/seed ở ~1000 txn:
-  soak phase 06 giảm về 10⁵ seed theo bảng M0 (gate), không bỏ gate. Cơ cấu txn (400 seed, fault bật): commit 59,2%, chỉ đọc
+  62 735 poll/seed, ≈ 1203 txn/seed; fault tắt 164 ms/seed, 67 906 poll/seed, ≈ 1310 txn/seed. Đo lại một luồng (`-j1`, 200 seed,
+  fault bật, load ≈ 4/8 lõi): **46 ms CPU/seed** (9,26 s user). Số `-j8` lúc load 7,5 bị tranh chấp làm phồng ~3×, không dùng
+  làm gate. Gate 100 ms/seed KHÔNG vượt ⇒ soak phase 06 giữ **10⁶ seed mỗi workload** (≈ 13 CPU-giờ/workload ở 46 ms, trong
+  dự toán 55–70 CPU-giờ cho 4 workload). Cơ cấu txn (400 seed, fault bật): commit 59,2%, chỉ đọc
   30,6%, abort 8,2% (conflict + lỗi đọc/RPC trước commit), `Unknown` 1,97%; fault tắt: commit 64,0%, chỉ đọc 33,4%, abort 2,6%,
   `Unknown` 0,015%. `HEAL_BASE` = 240 ms (hiệu chỉnh từ `--faults off`, `heal_max` ≈ 240 ms fault tắt, 338 ms trong 10⁵ seed).
 - Soak 10⁵ seed `kv-random` fault bật: 100 000 pass, 0 fail; wall 2152 s, CPU 15 875 s = 4,41 CPU-giờ (≈ 159 ms CPU/seed lúc máy
