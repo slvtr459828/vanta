@@ -7,6 +7,7 @@ pub mod durablelog;
 pub mod hidden_log;
 pub mod hidden_register;
 pub mod history;
+mod kv_harness;
 pub mod kv_random;
 pub mod linearizability;
 pub mod register;
