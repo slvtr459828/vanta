@@ -2,3 +2,4 @@
 crates/vanta-rt-real/src/lib.rs 6
 crates/vanta-rt-real/src/reactor.rs 2
 crates/vanta-rt/src/exec/raw.rs 13
+crates/vanta-sim-run/src/alloc_count.rs 9

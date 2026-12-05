@@ -46,6 +46,8 @@ step "determinism: debug vs release, 50 seed"
 scripts/determinism-dr.sh smoke 0..50
 step "golden digest (20 seed): đỏ nếu digest đổi mà SEED_EPOCH không tăng"
 "$VSIM" golden
+step "baseline alloc (20 seed/workload golden): đỏ nếu số alloc/byte lệch golden/allocs.txt"
+"$VSIM" allocs
 step "vanta-sim-run không sinh dữ liệu cho sim (grep)"
 scripts/check-sim-run.sh
 step "test vanta-io (IoBuf)"

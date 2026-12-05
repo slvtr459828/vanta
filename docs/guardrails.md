@@ -73,6 +73,11 @@ Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong da
 
 **Ngưỡng kích thước** (`check-structure.sh`, TAG `SIZE`, mọi crate kể cả miễn trừ): một tệp `.rs` trong `src/` > 1500 dòng, hoặc tổng `src/` của crate > 8000 dòng (đếm `wc -l`, gồm dòng trống và comment). Đây là ngưỡng cứng, không phải ratchet: chạm ngưỡng thì phải quyết định tách (có lý do) hoặc nâng ngưỡng bằng một commit có lý do. Tự kiểm: `ci.sh` sinh crate tạm trong `target/size-selftest/` (tên thường, `vanta-sim-run`, và tổng > 8000).
 
+## Baseline alloc (ADR-0013 D1)
+`vsim allocs` đếm số alloc và byte yêu cầu của `run(seed)` cho 20 seed (0..20) mỗi workload golden, so với `golden/allocs.txt`, tolerance 0: tăng hay giảm đều đỏ, thông báo in từng dòng `workload seed: allocs A→B (+d), bytes X→Y` kèm tổng mỗi workload. Sim đơn luồng và `vsim` chạy mỗi seed một thread nên số đếm tất định; lệnh tự kiểm `-j1` so với `-jN` và đỏ nếu khác nhau.
+- Chỉ gate ở release x86_64 (debug bị từ chối: LLVM bỏ alloc ở release mà debug thì không). Đo ở `crates/vanta-sim-run/src/alloc_count.rs` (`#[global_allocator]` bọc `System`, bộ đếm `thread_local!` const, đếm `alloc`/`alloc_zeroed`/`realloc`, không đếm dealloc), reset/read nằm trong closure `catch_unwind` quanh `run(seed)` ở `runner.rs`.
+- Đổi có chủ ý (đường dữ liệu dài hơn hoặc ngắn đi, đổi toolchain làm `std` đổi alloc): `vsim allocs --update` (build release sim), commit diff của `golden/allocs.txt`. Không gắn với `SEED_EPOCH`.
+
 ## Lỗ hổng đã biết
 - **Float literal suy luận**: `let x = 1.5; x > 0.0` không bị bắt (không có tên kiểu, không phải số học, không phải `==`). Chỉ phép toán số học, so sánh bằng, và chỗ viết tên `f32`/`f64` bị bắt.
 - **`UNIX_EPOCH`** là const: clippy không cấm được const. Chặn gián tiếp bằng cách cấm kiểu `SystemTime` và `Instant`.

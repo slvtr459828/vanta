@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use vanta_sim::{Entry, Opts, SeedReport};
 
+use crate::alloc_count;
 use crate::args::Flags;
 use crate::report::{Agg, cpu_seconds, print_run};
 
@@ -31,6 +32,9 @@ pub struct SeedOutcome {
     pub kind: Kind,
     /// Wall-clock của riêng seed (đo trong thread).
     pub wall: Duration,
+    /// Số alloc / byte yêu cầu của riêng `run(seed)` (0 nếu panic/timeout). Xem `alloc_count`.
+    pub allocs: u64,
+    pub bytes: u64,
 }
 
 /// Chạy `seeds`, gọi `on_result` cho từng kết quả theo thứ tự hoàn tất. Trả số seed bị bỏ rơi.
@@ -54,14 +58,21 @@ pub fn run_seeds(
                 .stack_size(STACK)
                 .spawn(move || {
                     let t0 = Instant::now();
-                    let kind = match catch_unwind(AssertUnwindSafe(|| run(seed, &opts))) {
-                        Ok(r) => Kind::Report(Box::new(r)),
-                        Err(p) => Kind::Panic(panic_msg(&*p)),
+                    let caught = catch_unwind(AssertUnwindSafe(|| {
+                        alloc_count::reset();
+                        let r = run(seed, &opts);
+                        (r, alloc_count::read())
+                    }));
+                    let (kind, (allocs, bytes)) = match caught {
+                        Ok((r, n)) => (Kind::Report(Box::new(r)), n),
+                        Err(p) => (Kind::Panic(panic_msg(&*p)), (0, 0)),
                     };
                     let _ = tx.send(SeedOutcome {
                         seed,
                         kind,
                         wall: t0.elapsed(),
+                        allocs,
+                        bytes,
                     });
                 });
             if let Err(e) = spawned {
@@ -69,6 +80,8 @@ pub fn run_seeds(
                     seed,
                     kind: Kind::Panic(format!("không tạo được thread: {e}")),
                     wall: Duration::ZERO,
+                    allocs: 0,
+                    bytes: 0,
                 });
             } else {
                 inflight.insert(seed, Instant::now());
@@ -100,6 +113,8 @@ pub fn run_seeds(
                 seed,
                 kind: Kind::Timeout,
                 wall: watchdog,
+                allocs: 0,
+                bytes: 0,
             });
         }
     }

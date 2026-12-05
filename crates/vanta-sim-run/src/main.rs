@@ -6,6 +6,8 @@
 //! không rand/time/env ngoài chỗ được phép.
 //!
 //! Lệnh: xem `usage()`.
+mod alloc_count;
+mod allocs;
 mod args;
 mod determinism;
 mod golden;
@@ -33,6 +35,9 @@ fn usage() -> &'static str {
       --other-binary: process thứ hai là binary khác (debug vs release).
   vsim golden [--update [--force]] [--file PATH]
       Kiểm (hoặc ghi) golden digest: 20 seed cố định mỗi workload. Đỏ nếu digest đổi mà SEED_EPOCH không tăng.
+  vsim allocs [--update] [--file PATH] [-j N]
+      Kiểm (hoặc ghi) baseline alloc: số alloc/byte của 20 seed cố định mỗi workload golden, tolerance 0 (tăng hay
+      giảm đều đỏ). Tự kiểm -j1 vs -jN. Chỉ chạy ở build release (golden/allocs.txt).
   vsim workloads
       Liệt kê workload.
 
@@ -71,6 +76,7 @@ fn main() -> ExitCode {
         "determinism" => determinism::cmd_determinism(&flags),
         "digests" => determinism::cmd_digests(&flags), // nội bộ: process con của `determinism`
         "golden" => golden::cmd_golden(&flags),
+        "allocs" => allocs::cmd_allocs(&flags),
         _ => Err(format!("lệnh lạ: {cmd}")),
     };
     match r {
