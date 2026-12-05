@@ -160,6 +160,17 @@ Công bố cho M1 (ADR-0015, `docs/roadmap.md`). Mỗi vai trò là một proces
 - crash process storage rồi restart, dựng lại trạng thái bằng cách kéo log từ version 0 (log RAM không cắt);
 - buggify.
 
+**Cách `kv-random` áp dụng (phase 05, `crates/vanta-workload/src/kv_random.rs`):**
+- `swarm::disable(MachineCrash)`; mọi machine trừ 0 là đích partition; chỉ process client và storage là đích crash. `Driver` không đổi.
+- Crash process restart NGAY (storage về rỗng, kéo lại từ log; client thay thế dùng `cid` mới, transaction dở của client chết là `Unknown`).
+- `Driver` chọn cặp partition đều trên mọi machine nên phần lớn vô nghĩa; task `chaos` thêm partition tường minh proxy-log,
+  proxy-resolver, storage-log và, khi `crash_process_every > 0`, một nửa số lần cắt là proxy-log kèm crash storage tại điểm ngẫu
+  nhiên của khoảng cắt (tổ hợp C1). Dùng cùng núm với `Driver` nên `--faults off` và `--disable-fault` tắt chúng theo.
+- Điểm crash có nhãn (`vanta-kv::crash_point`) tốn `STEP` = 20 us giả lập: process chỉ được tính vào một nhãn khi đang treo đúng ở
+  đó, nên điểm treo 1 ns không bao giờ trúng. Không có điểm quanh `store.apply` (đồng bộ, state ở RAM).
+- Heal: mỗi slot client commit một transaction mới, rồi barrier + kéo log, rồi storage đuổi kịp `committed_version`; quá ngân sách
+  là `LivenessViolation` kèm bước kẹt.
+
 **Không:**
 - crash sequencer, commit proxy, resolver, log;
 - crash máy (`crash_machine`, `SilentPeerDeath`) và mất AZ;
