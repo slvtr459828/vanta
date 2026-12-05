@@ -47,18 +47,28 @@ step "codec-fuzz-kv: 10^4 seed (mọi message của đường transaction M1: de
 # kv-random (M1 phase 05): crash storage/client, partition tường minh giữa vai trò, liveness trong heal. Như `register`: workload
 # không dùng đĩa nên `--min-fault-hits` (áp cho cả 16 loại) không dùng được; tự kiểm >= 100 lần chạm ở 10^4 cho đúng các loại
 # nó chạm (không có crash máy/chết im lặng). `process_crash` chỉ đếm crash do lịch fault (kill client lúc heal không đếm).
-# Điểm crash CÓ NHÃN của vai trò (client/storage/...): >= 10 điểm khác nhau bị chạm, KHÔNG tính nhãn trong rpc.rs hay
-# kv_random.rs (`--min-crash-sites` đếm cả chúng nên chỉ là sàn); in cả số kill ở chỗ không nhãn (`crash_untracked`).
+# Điểm crash CÓ NHÃN (`crash_point()` trong vanta-kv): xem cổng bên dưới. `--liveness-k 3`: k=2 qua 1500 seed, k=1 đỏ 1/300
+# (review phase 05) nên 3 là mức đã đo xanh ở 10^4.
 step "kv-random: 10^4 seed, fault on (đường commit M1 + crash storage/client + liveness heal; coverage gate)"
-KV_OUT=$("$VSIM" run --workload kv-random --seeds 0..10000 --min-crash-sites 10) || { echo "$KV_OUT"; exit 1; }
+KV_OUT=$("$VSIM" run --workload kv-random --seeds 0..10000 --liveness-k 3) || { echo "$KV_OUT"; exit 1; }
 echo "$KV_OUT" | sed -n '1,3p'
 for k in process_crash latency_tail conn_drop partition_sym partition_asym heal partition_blocked rechunk; do
   echo "$KV_OUT" | awk -v k="$k" '$1==k && $2>=100 {ok=1} END {exit !ok}' || { echo "FAIL: kv-random chạm $k < 100 lần"; exit 1; }
 done
-KV_ROLE_SITES=$(echo "$KV_OUT" | awk '$1 ~ /^crates\/vanta-kv\/src\/(client|storage|proxy|log|resolver|sequencer)\.rs:/ && $2>0' | wc -l)
 echo "$KV_OUT" | grep '^crash await points'
-[ "$KV_ROLE_SITES" -ge 10 ] || { echo "FAIL: kv-random chỉ chạm $KV_ROLE_SITES điểm crash có nhãn của vai trò (< 10)"; exit 1; }
-echo "ok  $KV_ROLE_SITES điểm crash có nhãn của vai trò"
+# Cổng chỉ đếm các dòng gọi `crash_point()` lấy từ source (thêm/bớt điểm không phải sửa ci tay): `--min-crash-sites` đếm cả
+# await không nhãn (rpc.rs, sleep thường trong storage.rs) nên không dùng được cho việc này. Mỗi điểm phải >= KV_SITE_MIN hit
+# ở 10^4 seed (số đo sau STEP = 200 us: thấp nhất 33; ngưỡng 10 chừa dư để đổi digest không làm điểm rơi về 0 mà không ai biết),
+# và phải có >= KV_SITES_FLOOR điểm (xoá một điểm thì đỏ; tăng khi thêm điểm có ý nghĩa).
+KV_SITE_MIN=10
+KV_SITES_FLOOR=9
+KV_SITES=$(grep -rn --include='*.rs' 'crash_point()\.await' crates/vanta-kv/src | awk -F: '{print $1 ":" $2}')
+KV_N=$(echo "$KV_SITES" | grep -c .)
+[ "$KV_N" -ge "$KV_SITES_FLOOR" ] || { echo "FAIL: source chỉ có $KV_N điểm crash_point() (< $KV_SITES_FLOOR)"; exit 1; }
+KV_LOW=$(awk -v min="$KV_SITE_MIN" 'NR==FNR {want[$1]=0; next} {split($1, a, ":"); k=a[1] ":" a[2]; if (k in want) want[k]+=$2}
+  END {for (k in want) if (want[k] < min) print k, want[k]}' <(echo "$KV_SITES") <(echo "$KV_OUT") | sort)
+[ -z "$KV_LOW" ] || { echo "FAIL: điểm crash_point() có < $KV_SITE_MIN hit ở 10^4 seed:"; echo "$KV_LOW"; exit 1; }
+echo "ok  $KV_N điểm crash có nhãn, mỗi điểm >= $KV_SITE_MIN hit"
 step "determinism: 200 seed, lần chạy thứ hai ở process mới (env sạch, -j khác)"
 "$VSIM" determinism --workload smoke --seeds 0..200
 step "determinism: debug vs release, 50 seed"
