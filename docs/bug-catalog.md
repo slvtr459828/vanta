@@ -221,6 +221,8 @@ Không fault (`--faults off`, N=10^3): `kv-noresolver` 1000/1000; `kv-k1` 1000/1
 (sau khi mix đổi, race tự nhiên không còn xảy ra trong 10^3 seed; trước phase 04 là 1/1000); `kv-k5` 0/1000. K5 cần fault đường proxy↔log (rớt kết nối/partition làm lần `append` đầu lỗi) và swarm mặc định đã đủ, không cần tăng fault cho riêng fixture.
 `vsim repro` cho cùng verdict và digest (test `each_mutant_is_caught_by_the_witness_and_repro_is_identical`, `crates/vanta-workload/tests/kv.rs`).
 
+Biến thể đã chọn cho K3 là biên phải `[begin, last)` thay vì `[begin, last\0)` khi `limit` cắt (bỏ đúng key cuối khỏi read range). Biến thể phantom (range hẹp lại cả khi không bị cắt) chưa có fixture.
+
 K3 không cần chế độ "phantom" riêng: p đo được 37,64% ở mix hiện tại (`get_range` có `limit` 1..5 trên 16 key, ba client ghi chen), cao hơn nhiều so với ngưỡng cổng; chỉ thêm chế độ đó nếu mix đổi làm p tụt dưới ~1%.
 
 Bản đúng `kv-random`: 10^4 seed sạch với `--faults off` và 10^4 seed sạch với fault bật (swarm mặc định; không crash vì chưa có recovery). Thông điệp mẫu (seed đầu của mỗi fixture):
