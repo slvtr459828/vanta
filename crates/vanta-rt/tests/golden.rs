@@ -16,7 +16,7 @@ const GOLDEN: [(u64, u64); 3] = [
 
 #[test]
 fn golden_digests() {
-    assert_eq!(SEED_EPOCH, 7, "đổi SEED_EPOCH => cập nhật GOLDEN");
+    assert_eq!(SEED_EPOCH, 10, "đổi SEED_EPOCH => cập nhật GOLDEN");
     for (seed, want) in GOLDEN {
         let got = run_cfg(seed, Config::default(), workload(seed)).digest;
         assert_eq!(got, want, "seed {seed}: 0x{got:016x}");
