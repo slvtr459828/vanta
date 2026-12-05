@@ -2,8 +2,10 @@
 //! một process sim, giao tiếp qua RPC (`rpc`). Crate domain lớp 2: chỉ phụ thuộc `vanta-io`, `vanta-rt`.
 #![forbid(unsafe_code)]
 
+pub mod client;
 pub mod log;
 pub mod msg;
+pub mod proxy;
 pub mod rpc;
 pub mod sequencer;
 pub mod storage;
