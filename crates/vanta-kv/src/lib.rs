@@ -6,6 +6,7 @@ pub mod client;
 pub mod log;
 pub mod msg;
 pub mod proxy;
+pub mod resolver;
 pub mod rpc;
 pub mod sequencer;
 pub mod storage;
