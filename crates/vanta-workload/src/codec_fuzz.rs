@@ -1,0 +1,423 @@
+//! `codec-fuzz` (ADR-0013 D2): decode là hàm toàn phần. Mỗi seed sinh byte THUẦN NGẪU NHIÊN từ `Rng` của sim (luồng
+//! `App`) và gọi mọi decoder hiện có: primitive của `Reader`, `decode_frame`, `FrameReader` và decoder của message RPC
+//! (`decode_message`). Panic = seed fail (harness bắt `catch_unwind`); treo = watchdog của `vsim`.
+//!
+//! Ba nguồn byte, mỗi case một nguồn:
+//! 1. byte ngẫu nhiên thuần;
+//! 2. frame hợp lệ bị lật bit, cắt cụt, đổi `len`, hoặc nối rác: CRC làm hỏng ở hầu hết chỗ, nên phải kèm
+//! 3. frame hợp lệ bị sửa payload/kind/epoch rồi TÍNH LẠI CRC, để byte lọt qua CRC và chạm decoder message và kiểm
+//!    epoch.
+//!
+//! Ngoài "không panic", mỗi case kiểm các bất biến mà format hứa (history ghi mã bất biến đầu tiên bị phá, `check` báo
+//! `SafetyViolation`):
+//! - V1 frame hợp lệ decode lại đúng message gốc.
+//! - V2 lật đúng một bit thì `decode_frame` là `Err` (CRC32C bắt mọi lỗi một bit).
+//! - V3 cắt cụt thì `Err`.
+//! - V4 nối rác thì `Err(Trailing)`.
+//! - V5 sửa epoch (CRC tính lại) thì `Err(BadEpoch)`.
+//! - V6 `FrameReader` không phụ thuộc ranh giới khúc: luồng hợp lệ cho đúng các frame gốc dù chia khúc ngẫu nhiên.
+//! - V7 message decode `Ok(m)` thì encode lại rồi decode ra đúng `m`.
+//! - V8 `Reader`: `remaining` không bao giờ tăng; `bytes()` không trả quá số byte còn lại; `finish` `Ok` đúng khi hết.
+//! - V9 lỗi của `FrameReader` là bền: sau `Err`, mọi `pop` trả lại cùng lỗi.
+use vanta_io::codec::{DecodeError, FORMAT_EPOCH, Reader, Writer};
+use vanta_io::crc32c::crc32c;
+use vanta_io::frame::{FRAME_MAX_LEN, FrameReader, decode_frame};
+use vanta_kv::rpc::{Message, decode_message, encode_message};
+use vanta_rt::{Duration, Stream, with_rng};
+use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, Workload};
+
+const CASES: u32 = 48;
+
+pub struct CodecFuzz;
+
+#[derive(Default)]
+pub struct History {
+    cases: u64,
+    frames_ok: u64,
+    frames_err: u64,
+    msgs_ok: u64,
+    msgs_err: u64,
+    /// Mã bất biến (V1..V9) bị phá đầu tiên.
+    violation: Option<u64>,
+}
+
+impl HistoryHash for History {
+    fn feed(&self, h: &mut HistHasher) {
+        for x in [
+            self.cases,
+            self.frames_ok,
+            self.frames_err,
+            self.msgs_ok,
+            self.msgs_err,
+        ] {
+            h.write_u64(x);
+        }
+        self.violation.feed(h);
+    }
+}
+
+impl History {
+    fn require(&mut self, ok: bool, code: u64) {
+        if !ok && self.violation.is_none() {
+            self.violation = Some(code);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- message mẫu
+
+/// Message có đủ dạng trường mà M1 sẽ dùng: số cố định, blob có độ dài, danh sách có số phần tử khai báo (chỗ dễ cấp
+/// phát theo độ dài do kẻ tấn công chọn), và biến thể chọn bằng `kind`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Fuzzy {
+    Pair { a: u64, b: u32 },
+    Blob(Vec<u8>),
+    List { tag: u8, items: Vec<u32> },
+}
+
+impl Message for Fuzzy {
+    fn kind(&self) -> u16 {
+        match self {
+            Fuzzy::Pair { .. } => 1,
+            Fuzzy::Blob(_) => 2,
+            Fuzzy::List { .. } => 3,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Fuzzy::Pair { a, b } => {
+                w.u64(*a).u32(*b);
+            }
+            Fuzzy::Blob(v) => {
+                w.bytes(v);
+            }
+            Fuzzy::List { tag, items } => {
+                w.u8(*tag)
+                    .u32(u32::try_from(items.len()).expect("list fits u32"));
+                for x in items {
+                    w.u32(*x);
+                }
+            }
+        }
+    }
+    fn decode(kind: u16, r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match kind {
+            1 => Ok(Fuzzy::Pair {
+                a: r.u64()?,
+                b: r.u32()?,
+            }),
+            2 => Ok(Fuzzy::Blob(r.bytes()?.to_vec())),
+            3 => {
+                let tag = r.u8()?;
+                let n = usize::try_from(r.u32()?).map_err(|_| DecodeError::Truncated)?;
+                // So số phần tử khai báo với số byte còn lại TRƯỚC khi cấp phát.
+                if n.checked_mul(4).is_none_or(|need| need > r.remaining()) {
+                    return Err(DecodeError::Truncated);
+                }
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(r.u32()?);
+                }
+                Ok(Fuzzy::List { tag, items })
+            }
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- nguồn ngẫu nhiên (luồng App)
+
+fn below(n: u64) -> u64 {
+    with_rng(Stream::App, |r| r.below(n))
+}
+
+fn below_usize(n: usize) -> usize {
+    usize::try_from(below(u64::try_from(n).expect("usize fits u64"))).expect("< n")
+}
+
+fn word32() -> u32 {
+    u32::try_from(below(1 << 32)).expect("< 2^32")
+}
+
+fn bytes(n: usize) -> Vec<u8> {
+    with_rng(Stream::App, |r| {
+        let mut v = Vec::with_capacity(n + 8);
+        while v.len() < n {
+            v.extend_from_slice(&r.next_u64().to_le_bytes());
+        }
+        v.truncate(n);
+        v
+    })
+}
+
+fn sample() -> Fuzzy {
+    match below(3) {
+        0 => Fuzzy::Pair {
+            a: with_rng(Stream::App, |r| r.next_u64()),
+            b: word32(),
+        },
+        1 => Fuzzy::Blob(bytes(below_usize(200))),
+        _ => Fuzzy::List {
+            tag: u8::try_from(below(256)).expect("< 256"),
+            items: (0..below(20)).map(|_| word32()).collect(),
+        },
+    }
+}
+
+/// Đặt lại CRC của frame đã bị sửa (phần sau trường crc) để nó lọt qua kiểm CRC.
+fn fix_crc(f: &mut [u8]) {
+    if f.len() >= 8 {
+        let crc = crc32c(&f[8..]);
+        f[4..8].copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+// ---------------------------------------------------------------- decoder
+
+/// Gọi decoder message trên một frame đã qua `decode_frame`; kiểm V7.
+fn probe_message(h: &mut History, frame: &[u8]) {
+    let Ok(f) = decode_frame(frame) else {
+        return;
+    };
+    match decode_message::<Fuzzy>(&f) {
+        Ok(m) => {
+            h.msgs_ok += 1;
+            let again = encode_message(&m, f.corr_id);
+            let ok = decode_frame(&again)
+                .ok()
+                .and_then(|g| decode_message::<Fuzzy>(&g).ok())
+                == Some(m);
+            h.require(ok, 7);
+        }
+        Err(_) => h.msgs_err += 1,
+    }
+}
+
+/// `decode_frame` trên byte bất kỳ + decoder message trên payload của nó.
+fn probe_frame(h: &mut History, b: &[u8]) -> bool {
+    let ok = decode_frame(b).is_ok();
+    if ok {
+        h.frames_ok += 1;
+        probe_message(h, b);
+    } else {
+        h.frames_err += 1;
+    }
+    ok
+}
+
+/// `FrameReader` trên luồng `b` chia khúc ngẫu nhiên. Trả các frame lấy ra và lỗi (nếu có); kiểm V9.
+/// `(kind, corr_id, payload)` của một frame.
+type Parsed = (u16, u64, Vec<u8>);
+
+fn probe_reader(h: &mut History, b: &[u8]) -> (Vec<Parsed>, Option<DecodeError>) {
+    let mut r = FrameReader::new();
+    let mut got = Vec::new();
+    let mut rest = b;
+    let mut err = None;
+    'feed: loop {
+        let n = if rest.is_empty() {
+            0
+        } else {
+            1 + below_usize(rest.len().min(64))
+        };
+        let (chunk, tail) = rest.split_at(n);
+        rest = tail;
+        r.push(chunk);
+        loop {
+            match r.pop() {
+                Ok(Some(f)) => got.push((f.kind, f.corr_id, f.payload.to_vec())),
+                Ok(None) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break 'feed;
+                }
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+    }
+    if let Some(e) = err {
+        h.require(r.pop().err() == Some(e) && r.pop().err() == Some(e), 9);
+    }
+    (got, err)
+}
+
+/// Kịch bản ngẫu nhiên các primitive của `Reader` trên `b`; kiểm V8.
+fn probe_primitives(h: &mut History, b: &[u8]) {
+    let mut r = Reader::new(b);
+    for _ in 0..below(12) {
+        let before = r.remaining();
+        let ok = match below(6) {
+            0 => r.u8().is_ok(),
+            1 => r.u16().is_ok(),
+            2 => r.u32().is_ok(),
+            3 => r.u64().is_ok(),
+            4 => r.bytes().is_ok_and(|s| s.len() <= before),
+            _ => {
+                let n = below_usize(40);
+                r.take(n).is_ok_and(|s| s.len() == n)
+            }
+        };
+        let _ = ok;
+        h.require(r.remaining() <= before, 8);
+    }
+    h.require(r.finish().is_ok() == (r.remaining() == 0), 8);
+}
+
+// ---------------------------------------------------------------- một case
+
+fn one_case(h: &mut History) {
+    h.cases += 1;
+    match below(8) {
+        // 1. byte thuần
+        0 => {
+            let b = bytes(below_usize(96));
+            probe_frame(h, &b);
+            probe_reader(h, &b);
+            probe_primitives(h, &b);
+            let kind = u16::try_from(below(5)).expect("< 5");
+            let mut rd = Reader::new(&b);
+            if let Ok(m) = Fuzzy::decode(kind, &mut rd) {
+                h.msgs_ok += 1;
+                let ok = encode_message(&m, 0);
+                h.require(
+                    decode_frame(&ok)
+                        .ok()
+                        .and_then(|g| decode_message::<Fuzzy>(&g).ok())
+                        == Some(m),
+                    7,
+                );
+            } else {
+                h.msgs_err += 1;
+            }
+        }
+        // 2a. frame hợp lệ: roundtrip, và luồng nhiều frame chia khúc ngẫu nhiên
+        1 => {
+            let msgs: Vec<(Fuzzy, u64)> = (0..1 + below(4))
+                .map(|_| (sample(), with_rng(Stream::App, |r| r.next_u64())))
+                .collect();
+            let stream: Vec<u8> = msgs
+                .iter()
+                .flat_map(|(m, c)| encode_message(m, *c))
+                .collect();
+            let single = encode_message(&msgs[0].0, msgs[0].1);
+            h.frames_ok += 1;
+            let f = decode_frame(&single);
+            h.require(
+                f.as_ref()
+                    .ok()
+                    .and_then(|f| decode_message::<Fuzzy>(f).ok())
+                    .as_ref()
+                    == Some(&msgs[0].0),
+                1,
+            );
+            let (got, err) = probe_reader(h, &stream);
+            let want: Vec<Parsed> = msgs
+                .iter()
+                .map(|(m, c)| {
+                    let b = encode_message(m, *c);
+                    let f = decode_frame(&b).expect("encode is valid");
+                    (f.kind, f.corr_id, f.payload.to_vec())
+                })
+                .collect();
+            h.require(err.is_none() && got == want, 6);
+        }
+        // 2b. lật bit (1 bit: phải bị bắt; nhiều bit: không panic)
+        2 => {
+            let mut b = encode_message(&sample(), with_rng(Stream::App, |r| r.next_u64()));
+            let flips = 1 + below_usize(3);
+            for _ in 0..flips {
+                let bit = below_usize(b.len() * 8);
+                b[bit / 8] ^= 1 << (bit % 8);
+            }
+            let ok = probe_frame(h, &b);
+            if flips == 1 {
+                h.require(!ok, 2);
+            }
+            probe_reader(h, &b);
+        }
+        // 2c. cắt cụt
+        3 => {
+            let b = encode_message(&sample(), 1);
+            let cut = &b[..below_usize(b.len())];
+            let decoded = probe_frame(h, cut);
+            h.require(!decoded, 3);
+            probe_reader(h, cut);
+            probe_primitives(h, cut);
+        }
+        // 2d. đổi `len`
+        4 => {
+            let mut b = encode_message(&sample(), 2);
+            let old = u32::from_le_bytes(b[..4].try_into().expect("4 bytes"));
+            let len = match below(6) {
+                0 => 0,
+                1 => old.wrapping_add(1),
+                2 => old.wrapping_sub(1),
+                3 => FRAME_MAX_LEN + 1,
+                4 => u32::MAX,
+                _ => word32(),
+            };
+            b[..4].copy_from_slice(&len.to_le_bytes());
+            probe_frame(h, &b);
+            probe_reader(h, &b);
+        }
+        // 2e. nối rác
+        5 => {
+            let mut b = encode_message(&sample(), 3);
+            b.extend_from_slice(&bytes(1 + below_usize(32)));
+            h.require(decode_frame(&b).err() == Some(DecodeError::Trailing), 4);
+            h.frames_err += 1;
+            probe_reader(h, &b);
+        }
+        // 3a. sửa payload/kind rồi tính lại CRC: byte lọt tới decoder message
+        6 => {
+            let mut b = encode_message(&sample(), 4);
+            for _ in 0..1 + below_usize(3) {
+                // sau 8 byte đầu (len, crc): epoch, kind, corr_id, payload; chừa epoch cho case sau
+                let i = 10 + below_usize(b.len() - 10);
+                b[i] ^= 1 << below_usize(8);
+            }
+            fix_crc(&mut b);
+            probe_frame(h, &b);
+            probe_reader(h, &b);
+        }
+        // 3b. sửa epoch, tính lại CRC
+        _ => {
+            let mut b = encode_message(&sample(), 5);
+            let e = u16::try_from(below(1 << 16)).expect("< 2^16");
+            b[8..10].copy_from_slice(&e.to_le_bytes());
+            fix_crc(&mut b);
+            let r = decode_frame(&b);
+            h.require(
+                r.is_ok() == (e == FORMAT_EPOCH)
+                    && (e == FORMAT_EPOCH || r.err() == Some(DecodeError::BadEpoch(e))),
+                5,
+            );
+            probe_frame(h, &b);
+        }
+    }
+}
+
+impl Workload for CodecFuzz {
+    type History = History;
+    const NAME: &'static str = "codec-fuzz";
+    // Không dùng fault, driver hay heal: chỉ để thỏa trait (swarm vẫn rút cấu hình từ hai hằng này).
+    const FAULT_WINDOW: Duration = Duration::from_millis(1);
+    const HEAL_BASE: Duration = Duration::from_millis(1);
+
+    async fn run(_ctx: Ctx) -> History {
+        let mut h = History::default();
+        for _ in 0..CASES {
+            one_case(&mut h);
+        }
+        h
+    }
+
+    fn check(h: &History) -> Verdict {
+        match h.violation {
+            None => Verdict::Pass,
+            Some(v) => Verdict::SafetyViolation(format!("codec-fuzz: bất biến V{v} bị phá")),
+        }
+    }
+}

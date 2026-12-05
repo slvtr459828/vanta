@@ -1,5 +1,25 @@
 # Số alloc/byte của run(seed). Dòng: <workload> <seed> <allocs> <bytes>. KHÔNG sửa tay: vsim allocs --update.
 # Chỉ có nghĩa ở build release x86_64. Mọi khác biệt (tăng hay giảm) đều đỏ.
+codec-fuzz 0 652 38317
+codec-fuzz 1 507 33572
+codec-fuzz 2 595 37503
+codec-fuzz 3 474 28446
+codec-fuzz 4 542 30786
+codec-fuzz 5 474 33705
+codec-fuzz 6 562 37468
+codec-fuzz 7 487 34195
+codec-fuzz 8 582 34884
+codec-fuzz 9 584 36379
+codec-fuzz 10 509 31563
+codec-fuzz 11 353 20068
+codec-fuzz 12 692 47214
+codec-fuzz 13 530 36973
+codec-fuzz 14 522 33226
+codec-fuzz 15 731 51434
+codec-fuzz 16 498 39259
+codec-fuzz 17 525 37246
+codec-fuzz 18 560 36279
+codec-fuzz 19 416 25813
 durablelog 0 943 930511
 durablelog 1 695 468829
 durablelog 2 1053 992742

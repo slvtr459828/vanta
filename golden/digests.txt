@@ -1,6 +1,26 @@
 # Golden digest (vsim golden). Dòng: <workload> <seed> <digest>. KHÔNG sửa tay.
 # Digest đổi có chủ ý: tăng SEED_EPOCH (crates/vanta-rt/src/exec/mod.rs) rồi `vsim golden --update`.
 epoch 3
+codec-fuzz 0 0xeaaf6d88477358bc
+codec-fuzz 1 0x9ebf4187412117c6
+codec-fuzz 2 0xa0dbf25bedc5c472
+codec-fuzz 3 0xd22b59d271703e79
+codec-fuzz 4 0x21ec84a555b5724d
+codec-fuzz 5 0x221e12b514f49362
+codec-fuzz 6 0xaa0579ed8cbb6785
+codec-fuzz 7 0x136e1f442107b73d
+codec-fuzz 8 0x9359656510f7c3aa
+codec-fuzz 9 0xa46d18426a2d1209
+codec-fuzz 10 0x8bb3c3dad38924c3
+codec-fuzz 11 0x249a6fe10c482af7
+codec-fuzz 12 0x53fbc1d6ec69f4a3
+codec-fuzz 13 0xfd36b56df9e785af
+codec-fuzz 14 0x23ddf884646df14b
+codec-fuzz 15 0xe548c9ce8ecd45fe
+codec-fuzz 16 0x6cafd8c96ced9c82
+codec-fuzz 17 0x086459c5b75363b0
+codec-fuzz 18 0x4531609bf24d6f7c
+codec-fuzz 19 0xa041c87445346d68
 durablelog 0 0xb5dc60c18a482d28
 durablelog 1 0x0535667270a6b8eb
 durablelog 2 0x25df86016586f953

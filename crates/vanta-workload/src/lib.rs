@@ -2,6 +2,7 @@
 //! thật (DurableLog, PrimaryBackupRegister: phase 07 thêm vào `WORKLOADS`).
 #![forbid(unsafe_code)]
 
+pub mod codec_fuzz;
 pub mod durablelog;
 pub mod hidden_log;
 pub mod hidden_register;
@@ -13,7 +14,7 @@ mod wire;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 19] = [
+pub static WORKLOADS: [Entry; 20] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -34,6 +35,8 @@ pub static WORKLOADS: [Entry; 19] = [
     Entry::of::<durablelog::DurableLog<10>>(false),
     Entry::of::<durablelog::DurableLog<11>>(false),
     Entry::of::<durablelog::DurableLog<12>>(false),
+    // Fuzz decode (ADR-0013 D2): ngẫu nhiên thuần, gọi mọi decoder; không fault, không đĩa/mạng.
+    Entry::of::<codec_fuzz::CodecFuzz>(true),
     // Bug giữ kín (phase 07): chỉ đo độ nhạy, không vào CI.
     Entry::of::<hidden_log::HiddenLog<0>>(false),
     Entry::of::<hidden_register::HiddenRegister<{ hidden_register::H2 }>>(false),
