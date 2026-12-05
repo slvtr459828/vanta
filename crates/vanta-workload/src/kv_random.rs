@@ -119,9 +119,12 @@ async fn one_txn(rec: &Recorder, cl: &Client, cid: u8) {
     if mode == 1 {
         return rec.finish(idx, Outcome::ReadOnly);
     }
+    // Marker cũng là một ghi của transaction: vào history để write set của history khớp từng mutation của slice trong log.
     let mut mk = MARKER.to_vec();
     mk.push(b'0' + cid);
-    t.set(&mk, &id.to_be_bytes());
+    let value = id.to_be_bytes().to_vec();
+    t.set(&mk, &value);
+    rec.op(idx, Op::Set { key: mk, value });
     let outcome = match t.commit().await {
         Ok((cv, i)) => Outcome::Committed(cv, i),
         Err(Error::Unknown) => Outcome::Unknown,
