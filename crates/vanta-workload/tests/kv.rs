@@ -19,6 +19,40 @@ fn correct_kv_random_is_clean() {
     }
 }
 
+/// Bản đúng của workload gate sạch ở các seed đầu (10^4 seed nằm ở `scripts/ci.sh`).
+#[test]
+fn correct_gate_workloads_are_clean() {
+    if !SIM_BACKEND {
+        return;
+    }
+    for name in ["kv-bank"] {
+        for seed in 0..30 {
+            assert_eq!(run(name, seed).verdict, Verdict::Pass, "{name} seed {seed}");
+        }
+    }
+}
+
+/// Tổng một số đếm `Workload::stats` của `name` qua các seed `0..n`.
+fn total(name: &str, n: u64, stat: &str) -> u64 {
+    (0..n)
+        .flat_map(|s| run(name, s).stats)
+        .filter(|(k, _)| *k == stat)
+        .map(|(_, v)| v)
+        .sum()
+}
+
+/// Review phase 04: `kv-random` không chạm `expire` và `TooOld`. `kv-bank` phải chạm cả hai (K7 của phase 06b cần): churn làm
+/// step map vượt `EXPIRE_MIN`, transaction "ngủ" lâu hơn `WINDOW` nhận `TooOld`.
+#[test]
+fn kv_bank_reaches_resolver_expire_and_too_old() {
+    if !SIM_BACKEND {
+        return;
+    }
+    for stat in ["resolver_expires", "aborted_too_old"] {
+        assert!(total("kv-bank", 20, stat) > 0, "kv-bank không chạm {stat}");
+    }
+}
+
 /// (workload, seed fail thấp nhất đo ở 10^4 seed). Nếu fixture thôi bị bắt ở seed đó thì test đỏ: một thay đổi sim, fault,
 /// workload hay checker đã đổi tần suất bắt và cần đo lại.
 const BUGS: [(&str, u64); 5] = [

@@ -7,6 +7,7 @@ pub mod durablelog;
 pub mod hidden_log;
 pub mod hidden_register;
 pub mod history;
+pub mod kv_bank;
 mod kv_harness;
 pub mod kv_random;
 pub mod linearizability;
@@ -18,7 +19,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 27] = [
+pub static WORKLOADS: [Entry; 28] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -52,6 +53,8 @@ pub static WORKLOADS: [Entry; 27] = [
     Entry::of::<kv_random::KvRandom<{ kv_random::K5 }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::K1 }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::K3 }>>(false),
+    // Đường transaction M1, phase 06: ngân hàng (chuyển tiền, kiểm toán, churn để `expire` chạy, transaction ngủ để có `TooOld`).
+    Entry::of::<kv_bank::KvBank>(true),
     // Bug giữ kín (phase 07): chỉ đo độ nhạy, không vào CI.
     Entry::of::<hidden_log::HiddenLog<0>>(false),
     Entry::of::<hidden_register::HiddenRegister<{ hidden_register::H2 }>>(false),
