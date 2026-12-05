@@ -44,8 +44,21 @@ step "codec-fuzz: 10^4 seed (ADR-0013 D2: decode là hàm toàn phần, panic ho
 "$VSIM" run --workload codec-fuzz --seeds 0..10000
 step "codec-fuzz-kv: 10^4 seed (mọi message của đường transaction M1: decode toàn phần, roundtrip, cắt cụt, byte thừa)"
 "$VSIM" run --workload codec-fuzz-kv --seeds 0..10000
-step "kv-random: 10^4 seed, fault on (đường commit M1 + resolver + barrier; ghi mù, chỉ đọc, đọc-ghi tranh chấp; checker witness)"
-"$VSIM" run --workload kv-random --seeds 0..10000
+# kv-random (M1 phase 05): crash storage/client, partition tường minh giữa vai trò, liveness trong heal. Như `register`: workload
+# không dùng đĩa nên `--min-fault-hits` (áp cho cả 16 loại) không dùng được; tự kiểm >= 100 lần chạm ở 10^4 cho đúng các loại
+# nó chạm (không có crash máy/chết im lặng). `process_crash` chỉ đếm crash do lịch fault (kill client lúc heal không đếm).
+# Điểm crash CÓ NHÃN của vai trò (client/storage/...): >= 10 điểm khác nhau bị chạm, KHÔNG tính nhãn trong rpc.rs hay
+# kv_random.rs (`--min-crash-sites` đếm cả chúng nên chỉ là sàn); in cả số kill ở chỗ không nhãn (`crash_untracked`).
+step "kv-random: 10^4 seed, fault on (đường commit M1 + crash storage/client + liveness heal; coverage gate)"
+KV_OUT=$("$VSIM" run --workload kv-random --seeds 0..10000 --min-crash-sites 10) || { echo "$KV_OUT"; exit 1; }
+echo "$KV_OUT" | sed -n '1,3p'
+for k in process_crash latency_tail conn_drop partition_sym partition_asym heal partition_blocked rechunk; do
+  echo "$KV_OUT" | awk -v k="$k" '$1==k && $2>=100 {ok=1} END {exit !ok}' || { echo "FAIL: kv-random chạm $k < 100 lần"; exit 1; }
+done
+KV_ROLE_SITES=$(echo "$KV_OUT" | awk '$1 ~ /^crates\/vanta-kv\/src\/(client|storage|proxy|log|resolver|sequencer)\.rs:/ && $2>0' | wc -l)
+echo "$KV_OUT" | grep '^crash await points'
+[ "$KV_ROLE_SITES" -ge 10 ] || { echo "FAIL: kv-random chỉ chạm $KV_ROLE_SITES điểm crash có nhãn của vai trò (< 10)"; exit 1; }
+echo "ok  $KV_ROLE_SITES điểm crash có nhãn của vai trò"
 step "determinism: 200 seed, lần chạy thứ hai ở process mới (env sạch, -j khác)"
 "$VSIM" determinism --workload smoke --seeds 0..200
 step "determinism: debug vs release, 50 seed"
