@@ -22,11 +22,11 @@ fn correct_kv_random_is_clean() {
 /// (workload, seed fail thấp nhất đo ở 10^4 seed). Nếu fixture thôi bị bắt ở seed đó thì test đỏ: một thay đổi sim, fault,
 /// workload hay checker đã đổi tần suất bắt và cần đo lại.
 const BUGS: [(&str, u64); 5] = [
-    ("kv-noresolver", 1),
+    ("kv-noresolver", 0),
     ("kv-k1", 0),
     ("kv-k3", 1),
-    ("kv-k4", 1),
-    ("kv-k5", 4),
+    ("kv-k4", 0),
+    ("kv-k5", 1),
 ];
 
 #[test]
