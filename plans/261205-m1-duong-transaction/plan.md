@@ -116,6 +116,19 @@ Dòng 5 ms: 236 517 event/seed, 219 715 alloc/seed, checker 1,6% chi phí chạy
 - Coverage "crash storage" đếm crash thật của workload (workload restart ngay trong `on_event`), không dựa vào
   `Driver` (0,63 crash/seed).
 
+- Đo sau phase 05 (crash storage/client, partition giữa vai trò, `SEED_EPOCH` 10; `-j8`; lúc đo `/proc/loadavg` ≈ 7,5 do job
+  nền của chính phase này vừa xong, nên là cận trên): `kv-random` fault bật 131 ms/seed (median, 400 seed; CPU 120 ms/seed),
+  62 735 poll/seed, ≈ 1203 txn/seed; fault tắt 164 ms/seed, 67 906 poll/seed, ≈ 1310 txn/seed. Vượt gate 100 ms/seed ở ~1000 txn:
+  soak phase 06 giảm về 10⁵ seed theo bảng M0 (gate), không bỏ gate. Cơ cấu txn (400 seed, fault bật): commit 59,2%, chỉ đọc
+  30,6%, abort 8,2% (conflict + lỗi đọc/RPC trước commit), `Unknown` 1,97%; fault tắt: commit 64,0%, chỉ đọc 33,4%, abort 2,6%,
+  `Unknown` 0,015%. `HEAL_BASE` = 240 ms (hiệu chỉnh từ `--faults off`, `heal_max` ≈ 240 ms fault tắt, 338 ms trong 10⁵ seed).
+- Soak 10⁵ seed `kv-random` fault bật: 100 000 pass, 0 fail; wall 2152 s, CPU 15 875 s = 4,41 CPU-giờ (≈ 159 ms CPU/seed lúc máy
+  tải). Determinism 10⁴ seed process mới: khớp 10000/10000. Coverage 10⁵ seed: `process_crash` 75 918 hit/32 594 seed,
+  `partition_sym` 63 510, `partition_asym` 51 917, `heal` 115 427, `partition_blocked` 350 159, `conn_drop` 12,6 triệu, `rechunk`
+  266 triệu; 19 điểm crash có nhãn (`crash_untracked` là các `kill` ở chỗ không nhãn).
+- C1 (crash storage trong lúc partition proxy↔log): lịch tường minh của `chaos` cho 8,25% seed (so với ≈ 0,18% của `Driver`
+  thuần ở phase 00), đủ cho C1 bắt được trong ≤ 10⁵ seed.
+
 ## Red Team Review
 Ngày 2026-12-05. 4 reviewer song song (Protocol Correctness, Assumption Destroyer, Failure Mode, Scope & Estimate);
 36 phát hiện thô, gộp còn 15, người dùng chọn áp toàn bộ.
