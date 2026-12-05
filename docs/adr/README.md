@@ -20,3 +20,4 @@ Template: [`0000-template.md`](0000-template.md)
 | [0011](0011-rpc-tu-viet-khong-grpc.md) | RPC framed tự viết, không gRPC | Accepted |
 | [0012](0012-gia-dinh-phan-cung-luu-tru.md) | Giả định phần cứng lưu trữ: FLUSH/FUA, nguyên tử 512B, ext4/xfs, x86_64 | Accepted |
 | [0013](0013-kien-truc-trung-lap-va-duong-du-lieu.md) | Kiến trúc trung lập nền tảng và đường dữ liệu ngắn (A1–A6, D1–D3, K1) | Accepted |
+| [0014](0014-tenant-lien-mach-log-nhieu-ben-doc.md) | Tenant là một khoảng key liền, log cho nhiều bên đọc (T1, L1) | Accepted |

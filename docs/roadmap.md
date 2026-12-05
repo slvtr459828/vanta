@@ -35,6 +35,7 @@ Plan chi tiết: `plans/261205-m0-runtime-simulator/plan.md`.
 - **Checker:** kiểm tra strict serializability trên history, kiểu Elle. Workload: bank transfer (bảo toàn tổng), write-skew probe, register.
 - **Cổng ra:** 10⁶ seed sạch. Khi resolver bị cố tình tiêm bug (bỏ kiểm tra read range), checker phải bắt được. Checker phát triển từ checker brute-force của M0.
 - **Cổng ra (ADR-0013 D2):** mọi format có golden byte fixture và `FORMAT_EPOCH`; decode toàn phần được kiểm trong sim; `golden/allocs.txt` có workload M1.
+- **Format log (ADR-0014 L1):** bản ghi `(version, mutation theo key)`, bên đọc kéo từ version bất kỳ; cắt log theo bên đọc chậm nhất.
 - **KHÔNG làm:** replicate, persist, SQL.
 
 ## M2 — Phân tán + recovery theo epoch
@@ -56,7 +57,7 @@ Plan chi tiết: `plans/261205-m0-runtime-simulator/plan.md`.
 - **KHÔNG làm:** nén dữ liệu, tiering.
 
 ## M4 — Tầng relational + SQL hẹp
-- Tuple encoding giữ thứ tự. Key gồm `tenant_id` → table → pk. Index được cập nhật trong cùng transaction.
+- Tuple encoding giữ thứ tự. Key gồm `tenant_id` → table → pk. Index được cập nhật trong cùng transaction. Mọi key của tenant, kể cả index, catalog, metadata, nằm dưới tiền tố tenant (ADR-0014 T1).
 - Catalog có version. Schema change online theo protocol F1.
 - SQL: dùng `sqlparser-rs` để parse, planner dựa trên luật kèm chọn index, executor theo hàng. Có danh sách cấm (deny-list) các truy vấn đi xuyên tenant nếu không khai báo tường minh.
 - Gateway nói PostgreSQL wire protocol (tự viết, ADR-0010). Client retry khi gặp lỗi `40001`.
