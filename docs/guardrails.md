@@ -79,6 +79,7 @@ Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong da
 `vsim allocs` đếm số alloc và byte yêu cầu của `run(seed)` cho 20 seed (0..20) mỗi workload golden, so với `golden/allocs.txt`, tolerance 0: tăng hay giảm đều đỏ, thông báo in từng dòng `workload seed: allocs A→B (+d), bytes X→Y` kèm tổng mỗi workload. Sim đơn luồng và `vsim` chạy mỗi seed một thread nên số đếm tất định; lệnh tự kiểm `-j1` so với `-jN` và đỏ nếu khác nhau.
 - Chỉ gate ở release x86_64 (debug bị từ chối: LLVM bỏ alloc ở release mà debug thì không). Đo ở `crates/vanta-sim-run/src/alloc_count.rs` (`#[global_allocator]` bọc `System`, bộ đếm `thread_local!` const, đếm `alloc`/`alloc_zeroed`/`realloc`, không đếm dealloc), reset/read nằm trong closure `catch_unwind` quanh `run(seed)` ở `runner.rs`.
 - Đổi có chủ ý (đường dữ liệu dài hơn hoặc ngắn đi, đổi toolchain làm `std` đổi alloc): `vsim allocs --update` (build release sim), commit diff của `golden/allocs.txt`. Không gắn với `SEED_EPOCH`.
+- Digest (`vsim golden`): đổi lịch hay cách rút RNG ⇒ tăng `SEED_EPOCH` rồi `--update`. Chỉ byte do workload gửi/ghi đổi (lịch và RNG giữ nguyên, ví dụ thêm framing) thì được `vsim golden --update --force` không tăng epoch, nhưng commit message phải nêu lý do và nói rõ lịch không đổi. Không dùng `--force` cho thay đổi nào khác.
 ## Tất định chéo kiến trúc (ADR-0013 A6)
 - **Phạm vi**: chỉ sim. Digest của 1000 seed cho mỗi workload golden (>= 3) phải giống hệt giữa x86_64 và aarch64. Không
   chạy `cargo test` hay backend thật (io_uring) trên ARM, không gate alloc trên aarch64.

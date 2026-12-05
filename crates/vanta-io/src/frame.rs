@@ -107,6 +107,10 @@ impl FrameReader {
     }
 
     pub fn push(&mut self, chunk: &[u8]) {
+        // Luồng đã hỏng: không đệm thêm, peer xấu không làm bộ nhớ tăng vô hạn khi caller chưa kịp đóng kết nối.
+        if self.failed.is_some() {
+            return;
+        }
         if self.pos > 0 {
             self.buf.drain(..self.pos);
             self.pos = 0;

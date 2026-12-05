@@ -1,8 +1,9 @@
 //! Kết nối có framing cho workload M0: bọc `Conn` bằng frame của `vanta_io::frame` và `FrameReader`, để KHÔNG workload
 //! nào coi một `recv()` là một tin (docs/net-contract.md mục 5: TCP chia/gộp tuỳ ý; sim chia/gộp theo seed).
 //!
-//! Frame tối thiểu: `kind = 0`, `corr_id = 0`, payload là nguyên message cũ của workload. Điểm await vẫn được ghi theo
-//! nơi gọi `send`/`recv` của workload (`#[track_caller]`), nên coverage điểm crash không gộp về một dòng ở đây.
+//! Frame tối thiểu: `kind = 0`, `corr_id = 0`, payload là nguyên message cũ của workload. Điểm await của `send` và của
+//! lần `recv` đầu được ghi theo nơi gọi trong workload (`#[track_caller]`). Khi một frame trải qua nhiều khúc (`Rechunk`),
+//! các lần chờ sau ghi về dòng `recv` trong file này: coverage điểm crash có thêm một site chung, không mất site nào.
 use std::future::Future;
 
 use vanta_io::frame::{FrameReader, encode_frame};
