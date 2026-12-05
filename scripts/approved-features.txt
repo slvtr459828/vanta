@@ -32,6 +32,7 @@
 2vanta_sim  (*)
 1vanta-workload feature "default" (command-line)
 2vanta_workload 
+3vanta-io feature "default" (command-line) (*)
 3vanta-kv feature "default" (command-line)
 4vanta_kv  (*)
 3vanta-rt feature "default" (command-line) (*)

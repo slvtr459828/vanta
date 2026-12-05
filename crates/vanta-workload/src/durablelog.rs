@@ -63,6 +63,8 @@ use vanta_rt::{
 };
 use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, Workload};
 
+use crate::wire::FrameConn;
+
 const PORT: Port = 7100;
 const SECTOR: usize = 512;
 const REC_HDR: usize = 40;
@@ -586,6 +588,7 @@ async fn append_loop(sh: Rc<Shared>, mut w: Writer, bug: Bug, mut rx: mpsc::Rece
 }
 
 async fn handle(c: Conn, tx: mpsc::Sender<Req>) {
+    let mut c = FrameConn::new(c);
     while let Ok(m) = c.recv().await {
         if m.len() < 8 {
             return;
@@ -601,11 +604,7 @@ async fn handle(c: Conn, tx: mpsc::Sender<Req>) {
             return;
         }
         let Ok(id) = rrx.await else { return };
-        if c.send(IoBuf::from_slice(&id.to_le_bytes()))
-            .await
-            .0
-            .is_err()
-        {
+        if c.send(&id.to_le_bytes()).await.is_err() {
             return;
         }
     }
@@ -643,12 +642,13 @@ async fn client(sh: Rc<Shared>, server: MachineId) {
             sleep(Duration::from_millis(1)).await;
             continue;
         };
+        let mut c = FrameConn::new(c);
         while !sh.stop.get() {
             let id = sh.next_id.get();
             sh.next_id.set(id + 1);
             let mut m = id.to_le_bytes().to_vec();
             m.extend_from_slice(&payload_of(id));
-            if c.send(IoBuf::from_slice(&m)).await.0.is_err() {
+            if c.send(&m).await.is_err() {
                 break;
             }
             let rx = select2(Box::pin(c.recv()), Box::pin(sleep(ACK_TIMEOUT))).await;

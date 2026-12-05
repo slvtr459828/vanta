@@ -8,6 +8,7 @@ pub mod hidden_register;
 pub mod linearizability;
 pub mod register;
 pub mod smoke;
+mod wire;
 
 use vanta_sim::Entry;
 

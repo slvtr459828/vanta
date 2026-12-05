@@ -15,6 +15,8 @@ use vanta_rt::{
 };
 use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, Workload};
 
+use crate::wire::FrameConn;
+
 const PORT: Port = 7000;
 const MARK_BUG: u64 = 9000;
 const MARK_ECHO_BAD: u64 = 9100;
@@ -39,8 +41,8 @@ impl HistoryHash for History {
     }
 }
 
-fn pat(len: usize, b: u8) -> IoBuf {
-    IoBuf::from_slice(&vec![b; len])
+fn pat(len: usize, b: u8) -> Vec<u8> {
+    vec![b; len]
 }
 
 async fn writer(role: u8, log: Log, end: Instant) {
@@ -51,7 +53,11 @@ async fn writer(role: u8, log: Log, end: Instant) {
     while vanta_rt::now() < end {
         let off = vanta_rt::with_rng(Stream::App, |r| r.below(8)) * 512;
         let b = u8::try_from(i % 250).expect("<250") + 1;
-        if f.write_at(pat(2048, b), off).await.0.is_err() {
+        if f.write_at(IoBuf::from_slice(&pat(2048, b)), off)
+            .await
+            .0
+            .is_err()
+        {
             return;
         }
         // sync mỗi 4 write: giữ nhiều extent pending cho chính sách crash
@@ -75,11 +81,12 @@ async fn server(log: Log) {
     while let Ok(c) = lis.accept().await {
         let log = Rc::clone(&log);
         let _ = vanta_rt::spawn(async move {
+            let mut c = FrameConn::new(c);
             while let Ok(m) = c.recv().await {
                 if !uniform(&m) {
                     log.borrow_mut().push(MARK_ECHO_BAD);
                 }
-                if c.send(m).await.0.is_err() {
+                if c.send(&m).await.is_err() {
                     break;
                 }
             }
@@ -101,8 +108,9 @@ async fn client(server: MachineId, log: Log, end: Instant) {
             round += 1;
             continue;
         };
+        let mut c = FrameConn::new(c);
         for k in 0..6u8 {
-            if c.send(pat(64, k)).await.0.is_err() {
+            if c.send(&pat(64, k)).await.is_err() {
                 break;
             }
             let rx = select2(
@@ -124,7 +132,7 @@ async fn client(server: MachineId, log: Log, end: Instant) {
 }
 
 /// Echo nguyên vẹn: mọi byte bằng nhau (mỗi tin là 64 byte cùng giá trị; độ dài không được dựa vào).
-fn uniform(m: &IoBuf) -> bool {
+fn uniform(m: &[u8]) -> bool {
     m.first().is_none_or(|f| m.iter().all(|b| b == f))
 }
 
@@ -142,20 +150,23 @@ fn start(p: ProcessId, role: u8, server_m: MachineId, log: &Log, end: Instant) {
 /// Giai đoạn heal: một vòng echo từ ROOT tới server và một vòng ghi + sync + đọc lại trên đĩa của machine `a`.
 async fn heal_check(a: MachineId) -> (bool, bool) {
     let echo = async {
-        let c = loop {
+        let mut c = loop {
             match net::connect((a, PORT)).await {
-                Ok(c) => break c,
+                Ok(c) => break FrameConn::new(c),
                 Err(_) => sleep(Duration::from_millis(1)).await,
             }
         };
-        c.send(pat(64, 7)).await.0.is_ok() && c.recv().await.is_ok_and(|m| uniform(&m))
+        c.send(&pat(64, 7)).await.is_ok() && c.recv().await.is_ok_and(|m| uniform(&m))
     };
     let (tx, rx) = oneshot::channel();
     let p = spawn_process_on(a).expect("machine a is up after heal");
     vanta_rt::spawn_in(p, async move {
         let ok = async {
             let f = disk::open("heal", true).ok()?;
-            f.write_at(pat(512, 0xAB), 0).await.0.ok()?;
+            f.write_at(IoBuf::from_slice(&pat(512, 0xAB)), 0)
+                .await
+                .0
+                .ok()?;
             f.sync().await.ok()?;
             let (r, b) = f.read_at(IoBuf::zeroed(512), 0).await;
             Some(r.ok()? == 512 && b.iter().all(|&x| x == 0xAB))

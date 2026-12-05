@@ -63,9 +63,11 @@ use vanta_rt::sim::{
 };
 use vanta_rt::sync::{Either, mpsc, oneshot, select2};
 use vanta_rt::{
-    Conn, Duration, Instant, IoBuf, IoError, MachineId, Port, ProcessId, Stream, net, now, sleep,
+    Conn, Duration, Instant, IoError, MachineId, Port, ProcessId, Stream, net, now, sleep,
 };
 use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, Workload};
+
+use crate::wire::FrameConn;
 
 use crate::linearizability::{Call, Op, Outcome, check_register};
 
@@ -103,15 +105,11 @@ const NACK: u64 = 7;
 const PULL: u64 = 8;
 const STATE: u64 = 9;
 
-fn enc(w: &[u64]) -> IoBuf {
-    let mut b = IoBuf::zeroed(w.len() * 8);
-    for (i, x) in w.iter().enumerate() {
-        b[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
-    }
-    b
+fn enc(w: &[u64]) -> Vec<u8> {
+    w.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn dec(b: &IoBuf) -> Vec<u64> {
+fn dec(b: &[u8]) -> Vec<u64> {
     b.chunks_exact(8)
         .map(|c| u64::from_le_bytes(c.try_into().expect("chunk of 8")))
         .collect()
@@ -155,6 +153,7 @@ enum Job {
 
 /// Một kết nối client: mỗi kết nối một task (một task cho cả cổng kẹt khi một client chết im lặng).
 async fn client_conn<const BUG: u8>(c: Conn, node: Shared, jobs: mpsc::Sender<Job>) {
+    let mut c = FrameConn::new(c);
     while let Ok(m) = c.recv().await {
         let w = dec(&m);
         let &[REQ, client, k, write, value] = w.as_slice() else {
@@ -187,7 +186,7 @@ async fn client_conn<const BUG: u8>(c: Conn, node: Shared, jobs: mpsc::Sender<Jo
             let Ok(r) = rx.await else { return };
             r
         };
-        if c.send(enc(&reply)).await.0.is_err() {
+        if c.send(&enc(&reply)).await.is_err() {
             return;
         }
     }
@@ -195,6 +194,7 @@ async fn client_conn<const BUG: u8>(c: Conn, node: Shared, jobs: mpsc::Sender<Jo
 
 /// Một kết nối từ primary: cài push, trả ACK/NACK.
 async fn peer_conn<const BUG: u8>(c: Conn, node: Shared) {
+    let mut c = FrameConn::new(c);
     loop {
         let m = match c.recv().await {
             Ok(m) => m,
@@ -220,7 +220,7 @@ async fn peer_conn<const BUG: u8>(c: Conn, node: Shared) {
                     vec![STATE]
                 }
             };
-            if c.send(enc(&r)).await.0.is_err() {
+            if c.send(&enc(&r)).await.is_err() {
                 return;
             }
             continue;
@@ -246,7 +246,7 @@ async fn peer_conn<const BUG: u8>(c: Conn, node: Shared) {
             // Chi phí cài trạng thái: crash rơi vào đây thì backup đã cài mà chưa ACK (primary không biết).
             sleep(APPLY).await;
         }
-        if c.send(enc(&reply)).await.0.is_err() {
+        if c.send(&enc(&reply)).await.is_err() {
             return;
         }
     }
@@ -255,7 +255,7 @@ async fn peer_conn<const BUG: u8>(c: Conn, node: Shared) {
 struct Core<const BUG: u8> {
     node: Shared,
     peer: MachineId,
-    conn: Option<Conn>,
+    conn: Option<FrameConn>,
     /// C2: số lần `connect` sang backup thất bại liên tiếp, và cờ "đã nghi backup" (bật khi đủ `SUSPECT` lần, không bao giờ
     /// tắt cho tới khi incarnation này chết).
     conn_fails: u8,
@@ -264,7 +264,7 @@ struct Core<const BUG: u8> {
 
 impl<const BUG: u8> Core<BUG> {
     /// Kết nối sang peer: dùng lại kết nối đang có, không thì `connect` có timeout.
-    async fn take_conn(&mut self) -> Option<Conn> {
+    async fn take_conn(&mut self) -> Option<FrameConn> {
         if let Some(c) = self.conn.take() {
             return Some(c);
         }
@@ -276,7 +276,7 @@ impl<const BUG: u8> Core<BUG> {
         match r {
             Either::Left(Ok(c)) => {
                 self.conn_fails = 0;
-                Some(c)
+                Some(FrameConn::new(c))
             }
             _ => {
                 self.conn_fails += 1;
@@ -292,10 +292,10 @@ impl<const BUG: u8> Core<BUG> {
     /// nhiều op của client hơn (tổng bảng lớn hơn): ghi đã ack nằm ở cả hai node nên trạng thái nào cũng đủ, còn ghi chưa
     /// ack của peer được phép có hiệu lực.
     async fn pull(&mut self) {
-        let Some(c) = self.take_conn().await else {
+        let Some(mut c) = self.take_conn().await else {
             return;
         };
-        if c.send(enc(&[PULL])).await.0.is_err() {
+        if c.send(&enc(&[PULL])).await.is_err() {
             return;
         }
         let r = select2(Box::pin(c.recv()), Box::pin(sleep(T_ACK))).await;
@@ -336,12 +336,12 @@ impl<const BUG: u8> Core<BUG> {
             };
             (n.epoch, n.seq, n.value, last)
         };
-        let Some(c) = self.take_conn().await else {
+        let Some(mut c) = self.take_conn().await else {
             return Err(());
         };
         let mut push = vec![PUSH, e, seq, value];
         push.extend(last);
-        if c.send(enc(&push)).await.0.is_err() {
+        if c.send(&enc(&push)).await.is_err() {
             return Err(());
         }
         let r = select2(Box::pin(c.recv()), Box::pin(sleep(T_ACK))).await;
@@ -514,9 +514,9 @@ struct Rec {
 
 type Recs = Rc<RefCell<Vec<Rec>>>;
 
-async fn attempt(node: MachineId, req: IoBuf) -> Option<Vec<u64>> {
-    let c = net::connect((node, CLIENT_PORT)).await.ok()?;
-    c.send(req).await.0.ok()?;
+async fn attempt(node: MachineId, req: Vec<u8>) -> Option<Vec<u64>> {
+    let mut c = FrameConn::new(net::connect((node, CLIENT_PORT)).await.ok()?);
+    c.send(&req).await.ok()?;
     Some(dec(&c.recv().await.ok()?))
 }
 

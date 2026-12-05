@@ -81,6 +81,7 @@ dependencies = [
 name = "vanta-workload"
 version = "0.0.0"
 dependencies = [
+ "vanta-io",
  "vanta-kv",
  "vanta-rt",
  "vanta-sim",
