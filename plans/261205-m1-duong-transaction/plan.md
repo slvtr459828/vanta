@@ -130,6 +130,16 @@ Dòng 5 ms: 236 517 event/seed, 219 715 alloc/seed, checker 1,6% chi phí chạy
   266 triệu; 19 điểm crash có nhãn (`crash_untracked` là các `kill` ở chỗ không nhãn).
 - C1 (crash storage trong lúc partition proxy↔log): lịch tường minh của `chaos` cho 8,25% seed (so với ≈ 0,18% của `Driver`
   thuần ở phase 00), đủ cho C1 bắt được trong ≤ 10⁵ seed.
+- Đo phase 06a (ba workload gate, `SEED_EPOCH` 11; 10⁴ seed mỗi chế độ, `-j8`, máy dùng chung; một luồng `-j1` 100 seed, fault bật,
+  `uptime` 06:57 load average 4,59 / 7,74 / 7,22 trước và 3,57 / 7,30 / 7,09 sau, nên là cận trên): ms/seed CPU `-j1` median
+  `kv-bank` 66,9, `kv-write-skew` 37,4, `kv-register` 29,5 (`kv-random` cùng lượt 51,1). Cả ba 10⁴ seed fault bật (`--liveness-k 3`) và
+  10⁴ seed `--faults off` đều pass; `vsim determinism` 1000 seed mỗi workload khớp 1000/1000. Cơ cấu txn (10⁴ seed, fault bật):
+  `kv-bank` 7,31 triệu txn: commit 64,2%, chỉ đọc 23,8%, `Unknown` 2,03%, abort conflict 4,50%, `too_old` 0,26% (18 695),
+  abort lỗi đọc/RPC 5,2%; `resolver_expires` 17 569 (≈ 1,8 lần/seed). `kv-write-skew` 11,23 triệu txn: commit 41,4%, chỉ đọc 44,4%,
+  `Unknown` 1,40%, conflict 6,65%, `too_old` 0, lỗi đọc/RPC 6,2%, `expire` 0. `kv-register` 12,25 triệu txn: commit 47,5%, chỉ đọc 47,8%,
+  `Unknown` 1,43%, conflict 0 (ghi mù, không có read set), lỗi đọc/RPC 3,3%. `HEAL_BASE`: bank 260 ms, write-skew 400 ms, register 450 ms
+  (`heal_max` fault tắt 298 / 603 / 415 ms; write-skew vượt `HEAL_BASE` nhưng qua ở `--liveness-k 3`). Chi phí `kv-bank` cao hơn vì
+  audit `get_range` và churn 48 key làm step map lớn tới ngưỡng `expire`. Với 10⁶ seed ở `-j1`: bank ≈ 18 CPU-giờ, write-skew ≈ 10, register ≈ 8.
 
 ## Red Team Review
 Ngày 2026-12-05. 4 reviewer song song (Protocol Correctness, Assumption Destroyer, Failure Mode, Scope & Estimate);
