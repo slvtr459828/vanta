@@ -12,6 +12,7 @@ pub mod linearizability;
 pub mod register;
 pub mod smoke;
 mod wire;
+pub mod witness;
 
 use vanta_sim::Entry;
 
