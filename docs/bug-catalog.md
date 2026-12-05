@@ -13,11 +13,11 @@ pass; op ghi không biết kết quả được phép có hoặc không hiệu l
 
 | Workload | Bug | Cơ chế | Loại | p | median | p95 | Seed fail đầu |
 |---|---|---|---|---|---|---|---|
-| `register-b6` | B6 | primary không khử trùng lặp: retry hoặc request cũ bị trễ đuôi áp ghi lần hai sau khi ghi khác đã xong | safety | 2.96% | ~23 | ~101 | 27 |
-| `register-b7` | B7 | primary trả OK cho ghi trước khi backup ACK: mất write đã ack khi primary chết hoặc bị cô lập | safety | 5.64% | ~12 | ~53 | 32 |
-| `register-b8` | B8 | backup chỉ promote khi nhận `Reset`, không timeout; chết im lặng nên không ai promote | liveness | 30.49% | ~2 | ~10 | 0 |
-| `register-b9` | B9 | node đã synced trả đọc từ trạng thái cục bộ, không qua fence: đọc giá trị chưa nhân bản rồi đọc lại giá trị cũ sau failover | safety | 0.15% | ~462 | ~2000 | 794 |
-| `register-c2` | C2 | partition + crash + retry: sau `SUSPECT`=3 lần `connect` liên tiếp thất bại, primary chuyển sang chế độ "slim" vĩnh viễn: push mang bảng khử trùng lặp rỗng; sau failover backup có bảng rỗng nên retry áp lại ghi | safety | 0.010% (10^5) | ~6900 | ~30000 | 7186 |
+| `register-b6` | B6 | primary không khử trùng lặp: retry hoặc request cũ bị trễ đuôi áp ghi lần hai sau khi ghi khác đã xong | safety | 2.91% | ~24 | ~103 | 27 |
+| `register-b7` | B7 | primary trả OK cho ghi trước khi backup ACK: mất write đã ack khi primary chết hoặc bị cô lập | safety | 5.70% | ~12 | ~53 | 72 |
+| `register-b8` | B8 | backup chỉ promote khi nhận `Reset`, không timeout; chết im lặng nên không ai promote | liveness | 30.77% | ~2 | ~10 | 0 |
+| `register-b9` | B9 | node đã synced trả đọc từ trạng thái cục bộ, không qua fence: đọc giá trị chưa nhân bản rồi đọc lại giá trị cũ sau failover | safety | 0.18% | ~385 | ~1700 | 454 |
+| `register-c2` | C2 | partition + crash + retry: sau `SUSPECT`=3 lần `connect` liên tiếp thất bại, primary chuyển sang chế độ "slim" vĩnh viễn: push mang bảng khử trùng lặp rỗng; sau failover backup có bảng rỗng nên retry áp lại ghi | safety | 0.012% (10^5) | ~5800 | ~25000 | 5300 |
 
 C2 (cơ chế): bảng `last[]` (client -> op cuối đã áp) được sao chép theo mỗi push. Bug: khi primary thấy `SUSPECT` lần `connect` tới peer liên tiếp lỗi
 (đặc trưng của partition; một lần rớt kết nối hay trễ đuôi chỉ làm lỗi 1 lần) thì đặt `slim`, từ đó push mang `last = [0; NC]`. Backup áp ghi nhưng
@@ -25,7 +25,7 @@ mất bảng khử trùng lặp. Primary crash, backup promote (pha `tick` kéo 
 client retry ghi chưa biết kết quả tới primary mới: bảng rỗng nên áp lần hai, xen sau ghi khác = không tuyến tính hoá được. Cần cả ba: không partition
 thì không có chuỗi connect lỗi (slim không bật); không crash thì không failover (bảng rỗng không bao giờ được dùng); không retry thì không có ghi lặp.
 
-`vsim repro --workload <tên> --seed <seed đầu>` cho cùng verdict và digest (đã kiểm cả năm). Bản đúng `register`: 10^4 sạch (CI), 10^5 sạch (gate, 1 lần, `pass=100000`, 12 điểm crash await).
+`vsim repro --workload <tên> --seed <seed đầu>` cho cùng verdict và digest (test `each_bug_is_caught_and_repro_is_identical` ở `crates/vanta-workload/tests`, cả năm). Bản đúng `register`: 10^4 sạch (CI), 10^5 sạch (gate, 1 lần, sau phase 02 của M1: `pass=100000`, 12 điểm crash await, `rechunk` 9769629 lần chạm).
 
 Ablation (xem bảng chung ở mục "Ablation" cuối file): B6 chủ yếu do `latency_tail`/`conn_drop` (request cũ bị kẹt rồi áp lại), partition/crash chỉ phụ;
 B7 do partition (bỏ partition 564 -> 28); B8 do mọi cái chết im lặng (machine crash, hoặc process crash khi không còn kết nối peer mở); B9 do mọi nguyên nhân failover.
@@ -69,26 +69,27 @@ Thiết kế:
 | Workload | Bug | Cơ chế | Loại | p | median | p95 | Seed fail đầu |
 |---|---|---|---|---|---|---|---|
 | `durablelog-b1` | B1 | ack ngay sau `write`, trước `sync`: machine crash hoặc sync lỗi trong cửa sổ đó mất append đã ack | safety | 38.01% | ~2 | ~8 | 3 |
-| `durablelog-b2` | B2 | recovery bỏ `sync_dir` sau khi tạo segment: machine crash làm mất tên file, kéo theo cả record đã ack ở đó | safety | 14.70% | ~5 | ~20 | 22 |
-| `durablelog-b3` | B3 | đọc record không kiểm CRC (chỉ kiểm magic/len): record xé hoặc lật bit bị đọc ra | safety | 2.07% | ~33 | ~145 | 54 |
-| `durablelog-b4` | B4 | recovery bỏ bước làm bền vững dữ liệu đã đọc: process crash, đọc thấy đuôi pending, rồi machine crash hoặc sync lỗi cũ mất đuôi mà ta đã dựa vào | safety | 0.36% | ~193 | ~833 | 426 |
-| `durablelog-b5` | B5 | `sync` lỗi thì thử lại: lần thử lại trả Ok mà không chốt gì (fsyncgate), append coi như bền rồi ack | safety | 26.45% | ~3 | ~11 | 5 |
-| `durablelog-b10` | B10 | recovery bỏ record cuối nếu không có marker "tắt sạch"; marker do `Drop` ghi, mà kill không chạy hiệu ứng của `Drop` (quy tắc kill phase 02) nên sau mọi crash marker không có: mất record đã ack | safety | 45.41% | ~2 | ~7 | 3 |
-| `durablelog-b11` | B11 | dùng lại segment cuối, ghi tiếp từ cuối phần hợp lệ: write mồ côi của incarnation cũ đáp lên đúng vùng đó và ghi đè record mới | safety | 0.69% | ~100 | ~435 | 316 |
-| `durablelog-c1` | C1 | header xé của segment chưa phục vụ (crash giữa recovery, torn write) làm scan dừng mọi segment sau nó, kể cả segment đã ack | safety | 0.025% (10^5) | ~2800 | ~12000 | 4187 |
+| `durablelog-b2` | B2 | recovery bỏ `sync_dir` sau khi tạo segment: machine crash làm mất tên file, kéo theo cả record đã ack ở đó | safety | 14.81% | ~5 | ~20 | 5 |
+| `durablelog-b3` | B3 | đọc record không kiểm CRC (chỉ kiểm magic/len): record xé hoặc lật bit bị đọc ra | safety | 2.23% | ~31 | ~135 | 28 |
+| `durablelog-b4` | B4 | recovery bỏ bước làm bền vững dữ liệu đã đọc: process crash, đọc thấy đuôi pending, rồi machine crash hoặc sync lỗi cũ mất đuôi mà ta đã dựa vào | safety | 0.31% | ~224 | ~968 | 519 |
+| `durablelog-b5` | B5 | `sync` lỗi thì thử lại: lần thử lại trả Ok mà không chốt gì (fsyncgate), append coi như bền rồi ack | safety | 26.53% | ~3 | ~11 | 3 |
+| `durablelog-b10` | B10 | recovery bỏ record cuối nếu không có marker "tắt sạch"; marker do `Drop` ghi, mà kill không chạy hiệu ứng của `Drop` (quy tắc kill phase 02) nên sau mọi crash marker không có: mất record đã ack | safety | 45.49% | ~2 | ~7 | 3 |
+| `durablelog-b11` | B11 | dùng lại segment cuối, ghi tiếp từ cuối phần hợp lệ: write mồ côi của incarnation cũ đáp lên đúng vùng đó và ghi đè record mới | safety | 0.71% | ~98 | ~423 | 316 |
+| `durablelog-c1` | C1 | header xé của segment chưa phục vụ (crash giữa recovery, torn write) làm scan dừng mọi segment sau nó, kể cả segment đã ack | safety | 0.030% (10^5) | ~2300 | ~10000 | 728 |
 
-B1..B5, B10, B11 đo ở `--seeds 0..10000`, C1 ở `0..100000` (25 fail/10^5). Số đo lại sau khi sửa bản đúng và checker (bảng cũ: B1 3668, B2 1302, B3 206, B4 37, B5 2622, B10 4328, B11 69, C1 23): không bug nào đổi quá 2x, +0..+16%; B1/B2/B10 tăng nhờ checker không còn tắt kiểm ở seed có bit flip, B4/B11 không đổi trong sai số. `vsim repro --workload <tên> --seed <seed đầu>` cho cùng
-verdict `safety` và digest (đã kiểm cả tám). C1 nằm trong cổng 10^5 nhưng median ~3000, ngoài mục tiêu median <= 10^3 của bug B: cần crash
+B1..B5, B10, B11 đo ở `--seeds 0..10000`, C1 ở `0..100000` (30 fail/10^5). Số đo ở bảng là SAU phase 02 của M1 (framing sửa, `Rechunk` bật, `SEED_EPOCH` 3):
+so bảng M0 (B1 3801, B2 1470, B3 207, B4 36, B5 2645, B10 4541, B11 69, C1 25) không bug nào đổi quá 2x, xem "Chạy lại sau Rechunk" bên dưới. `vsim repro --workload <tên> --seed <seed đầu>` cho cùng
+verdict `safety` và digest (test `each_bug_is_caught_and_repro_is_identical`, cả tám). C1 nằm trong cổng 10^5 nhưng median ~2300, ngoài mục tiêu median <= 10^3 của bug B: cần crash
 đúng lúc recovery của lần restart + torn write trên header, hai điều kiện độc lập. Không đổi workload (không chèn crash cưỡng bức trong
 recovery) để giữ nguyên bản đúng và các bug khác; nếu muốn C1 bắt nhanh hơn cần vòng tinh chỉnh swarm (crash dày hơn ngay sau restart).
 
 Bản đúng `durablelog`:
-- 10^4 seed sạch trong CI (`scripts/ci.sh`, ~0.9 ms/seed, `--min-fault-hits 100 --min-crash-sites 10`, đạt cả 15 loại fault, 10 điểm await có crash).
-- 10^5 seed sạch (gate, 1 lần, sau sửa): pass=100000, `--min-fault-hits 1000` đạt: machine_crash 76012, subset_loss 6083, torn_write 1776, meta_lost 24642,
-  sync_error 89647, bit_flip 4651, zombie_write 2828, process_crash 62824, latency_tail 558896, conn_drop 56529, partition_sym 30137,
-  partition_asym 25300, heal 55437, partition_blocked 53597, silent_peer_death 58951; 10 điểm crash await.
-- 10^6 seed soak (1 lần, sau sửa): pass=1000000, fail=0; wall 184 s ở `-j 8`, cpu 1087 s (~0.30 CPU-giờ), 5441 seed/s, median 0.93 ms/seed. Mọi
-  loại fault chạm >= 17821 lần (torn_write thấp nhất), 10 điểm crash await. Trước khi sửa, cùng soak fail 7/10^6 (xem dưới).
+- 10^4 seed sạch trong CI (`scripts/ci.sh`, ~0.9 ms/seed, `--min-fault-hits 100 --min-crash-sites 10`, đạt cả 16 loại fault, 10 điểm await có crash).
+- 10^5 seed sạch (gate, 1 lần, sau phase 02 của M1: framing sửa, `Rechunk` bật): pass=100000, `--min-fault-hits 1000` đạt: machine_crash 76012, subset_loss 6111, torn_write 1802, meta_lost 24621,
+  sync_error 89618, bit_flip 4638, zombie_write 2848, process_crash 62825, latency_tail 558877, conn_drop 56354, partition_sym 30137,
+  partition_asym 25300, heal 55437, partition_blocked 53674, silent_peer_death 58961, rechunk 1101209; 10 điểm crash await.
+- 10^6 seed soak (1 lần, sau phase 02 của M1): pass=1000000, fail=0; wall 524 s ở `-j 8`, cpu 1510 s (~0.42 CPU-giờ), 1909 seed/s, median 1.42 ms/seed. Mọi
+  loại fault chạm >= 17941 lần (torn_write thấp nhất; `rechunk` 11062892), 10 điểm crash await. Trước khi sửa bản đúng, soak M0 fail 7/10^6 (xem dưới).
 
 ### Sửa lỗi bản đúng (soak 10^6 bắt 7 seed)
 
@@ -105,6 +106,39 @@ Sửa: điểm cắt nằm ở header (bảng `(epoch_j, n_j)`) đã `sync` trư
 
 Ghi chú:
 - Workload bản đúng chạm `torn_write` mới đủ N=100 ở 10^4 nhờ kích thước record tới 7 sector; với 1..3 sector chỉ ~70 hit.
+
+## Chạy lại sau khi sửa framing và bật `Rechunk` (M1 phase 02)
+
+Hai thay đổi, hai lần đo (`vsim run --workload <tên> --seeds 0..N -j 8`, release, `--cfg vanta_sim`; N = 10^4 cho B, 10^5 cho C1, C2, hidden):
+1. **Sửa framing** (commit `fix(workload)`): workload M0 đọc qua `FrameReader`. Chưa có `Rechunk`. Chỉ đổi byte của tin (frame 16 byte) nên digest
+   đổi nhưng không rút RNG nào thêm: số seed fail của MỌI workload giữ nguyên như bảng M0 (đo lại cả 15, khớp từng số).
+2. **`Rechunk` bật** (swarm nhóm 12, `SEED_EPOCH` 2 -> 3). Cùng seed nay ra lịch Net khác nên số seed fail xáo lại (lấy mẫu lại, không phải đổi cơ chế).
+   `--disable-fault rechunk` trả đúng số của lần đo 1 (kiểm cả 11 bug B: giống từng số).
+
+Seed fail (trên N) trước và sau. "Trước" = M0 (đo lại ở commit trước phase này, khớp bảng cũ). Không bug nào vượt ngân sách cũ (B <= 10^4 seed, median mục tiêu <= 10^3; C1, C2 <= 10^5): cả 15 vẫn bị bắt.
+
+| Bug | N | Trước (M0, = sau sửa framing) | Sau `Rechunk` | Đổi |
+|---|---|---|---|---|
+| `register-b6` | 10^4 | 296 | 291 | -2% |
+| `register-b7` | 10^4 | 564 | 570 | +1% |
+| `register-b8` | 10^4 | 3049 | 3077 | +1% |
+| `register-b9` | 10^4 | 15 | 18 | +20% |
+| `register-c2` | 10^5 | 10 | 12 | +20% |
+| `durablelog-b1` | 10^4 | 3801 | 3801 | 0 |
+| `durablelog-b2` | 10^4 | 1470 | 1481 | +1% |
+| `durablelog-b3` | 10^4 | 207 | 223 | +8% |
+| `durablelog-b4` | 10^4 | 36 | 31 | -14% |
+| `durablelog-b5` | 10^4 | 2645 | 2653 | 0% |
+| `durablelog-b10` | 10^4 | 4541 | 4549 | 0% |
+| `durablelog-b11` | 10^4 | 69 | 71 | +3% |
+| `durablelog-c1` | 10^5 | 25 | 30 | +20% |
+| `hidden-1` | 10^5 | 8 | 10 | +25% |
+| `hidden-2` | 10^5 | 20305 | 20306 | 0% |
+
+Mọi chênh lệch nằm trong nhiễu lấy mẫu (các số nhỏ: 10 -> 12 là ~ +-1 sigma). Rechunk không bắt thêm bug nào của catalog và cũng không che bug nào: các bug này
+không liên quan tới ranh giới `recv`. Vai trò của nó là bắt code coi `recv` là một tin: workload M0 TRƯỚC khi sửa framing, chạy trên sim có `Rechunk`:
+smoke 470/1000 seed fail ("echo payload corrupted"), durablelog 484/1000 ("corrupt record read out"). register cũ (1000/1000 sạch) không lộ vì `dec` của nó bỏ
+tin cụt và đóng kết nối, rồi retry: bug có thật nhưng bị che thành mất kết nối.
 
 ## Ablation
 
@@ -151,19 +185,19 @@ một lệch, đăng ký `golden = false`, không vào `scripts/ci.sh`. Mục ti
 | `hidden-1` | đĩa | `rec_crc` không băm trường `id` của record (chỉ `len`, `epoch`, `gi`, payload): kiểu lỗi người thêm trường sau và quên đưa vào checksum. Trường `id` nằm ngoài sự bảo vệ của crc; payload thì vẫn được bảo vệ. | `BitFlip` trúng 8 byte `id` của một record đã bền vững; recovery nhận record với `id` sai (crc vẫn khớp), checker thấy payload không khớp payload chuẩn của `id` đó (kiểm toàn vẹn, luôn bật kể cả khi có bitflip). Xé write không đủ (id nằm cùng sector đầu với magic/len/crc). Dự đoán: hiếm, vì cần lật bit đúng 8 trong ~1.7 KiB trung bình mỗi record. |
 | `hidden-2` | mạng | Primary giữ lại kết nối peer khi chờ ACK quá `T_ACK` (đỡ tốn một lần connect) và khớp ACK chỉ theo epoch, không theo `seq`. ACK trễ của push cũ nằm trên kết nối, bị đọc như ACK của push kế tiếp. | `LatencyTail` trên đường B->A làm ACK về sau `T_ACK` (2 ms) + một ghi kế tiếp trên cùng kết nối được "ack" bằng ACK cũ trong khi push mới chưa tới B (partition A->B hoặc rớt kết nối hoặc crash A ngay sau) + failover sang B: ghi đã ack bị mất, không tuyến tính hoá được. Cần 2-3 fault đúng thứ tự, dự đoán hiếm. |
 
-Kết quả đo (một lần, `vsim run --workload <tên> --seeds 0..100000 -j 8`, release, `--cfg vanta_sim`, không sửa bug sau đó):
+Kết quả đo (`vsim run --workload <tên> --seeds 0..100000 -j 8`, release, `--cfg vanta_sim`, không sửa bug sau đó). Đo lần đầu ở M0: 8 và 20305 seed (sửa framing giữ nguyên hai số này). Số trong bảng là đo lại SAU phase 02 của M1 (framing sửa, `Rechunk` bật). Bản M0 của bảng này ghi median/p95 của `hidden-1` là ~87000/~375000, sai 10 lần (8/10^5 cho median ~8700, p95 ~37500); số dưới đã tính lại đúng.
 
 | Workload | Bắt | Tỉ lệ | Seed fail đầu | Loại | `repro` |
 |---|---|---|---|---|---|
-| `hidden-1` | 8 / 10^5 | 0.008% (median ~87000 seed, p95 ~375000) | 20295 | safety (8/8): "corrupt record (id ...) read out" | cùng verdict + digest (seed 20295) |
-| `hidden-2` | 20305 / 10^5 | 20.3%: safety 2383 (2.38%), liveness 17922 (17.9%) | 6 (safety) | safety "not linearizable" + liveness "op(s) unfinished within T after heal" | cùng verdict + digest (seed 6) |
+| `hidden-1` | 10 / 10^5 | 0.010% (median ~6900 seed, p95 ~30000) | 20295 | safety (10/10): "corrupt record (id ...) read out" | cùng verdict (`vsim repro`, seed 20295) |
+| `hidden-2` | 20306 / 10^5 | 20.3%: safety 2339 (2.34%), liveness 17967 (17.97%) | 0 (liveness); safety đầu: 6 | safety "not linearizable" + liveness "op(s) unfinished within T after heal" | cùng verdict (`vsim repro`, seed 6) |
 
 Kết luận: 2/2 bug bị bắt trong 10^5 seed (mục tiêu tham chiếu >= 50%: đạt), nhưng độ nhạy lệch xa dự đoán ở cả hai chiều.
-- `hidden-1`: bắt đúng cơ chế dự kiến (8 byte `id` trong ~1.7 KiB, cần `BitFlip` trúng đúng chỗ; mọi seed fail đều có bit_flip), nhưng chỉ 8 seed/10^5.
-  Bắt được nhờ kiểm toàn vẹn luôn bật dù seed có bitflip. Đây là mức p95 ~375000 seed: ngoài ngân sách 10^5 của gate, vào được chỉ nhờ may.
+- `hidden-1`: bắt đúng cơ chế dự kiến (8 byte `id` trong ~1.7 KiB, cần `BitFlip` trúng đúng chỗ; mọi seed fail đều có bit_flip), nhưng chỉ 10 seed/10^5 (8 ở M0).
+  Bắt được nhờ kiểm toàn vẹn luôn bật dù seed có bitflip. Median ~6900 seed, p95 ~30000: trong ngân sách 10^5 của gate nhưng xa mục tiêu median <= 10^3.
   Độ nhạy với bug "bit flip trúng một trường cụ thể" thấp theo bản chất (xác suất tích của hai sự kiện hiếm), không phải do sim thiếu fault.
 - `hidden-2`: dự đoán "hiếm, cần 2-3 fault đúng thứ tự" sai. Seed 6 chỉ có `latency_tail` + `process_crash`, không partition: tail latency đẩy ACK qua
   `T_ACK` là đủ để mở lỗ ack trễ, crash primary làm lộ ra ghi đã ack mà backup chưa có. Mô hình tail latency dày (63 hit/seed ở seed 6) bắt
-  bug kiểu "ack nhầm theo kết nối" rất dễ. 17.9% liveness là hệ quả thứ hai của cùng bug (suy luận, chưa trace): kết nối giữ lại tới peer chết im lặng không
+  bug kiểu "ack nhầm theo kết nối" rất dễ. 18% liveness là hệ quả thứ hai của cùng bug (suy luận, chưa trace): kết nối giữ lại tới peer chết im lặng không
   bao giờ lỗi (không RST) nên primary không connect lại sau khi peer restart, và mọi push sau đó timeout.
 - Cả hai ghi nhận trên bản sao tại thời điểm viết; điểm crash của register nếu đổi ở `register.rs` không áp cho `hidden_register.rs`.
