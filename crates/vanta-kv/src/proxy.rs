@@ -25,7 +25,13 @@ use crate::{BugFlags, RPC_TIMEOUT};
 
 /// Cửa sổ gom batch sau job đầu tiên: đủ ngắn để không thêm độ trễ đáng kể, đủ dài để các client đến cùng lúc chung batch.
 pub const BATCH_WINDOW: Duration = Duration::from_micros(500);
+/// Message `Resolve` mang write range suy ra từ `Set(k)` là `[k, k\0)`, cỡ ~2x mutation, nên
+/// `MAX_BATCH x MAX_TXN_BYTES x 2` phải dưới trần frame 4 MiB; nâng một trong hai phải tính lại (assert bên dưới).
 pub const MAX_BATCH: usize = 64;
+const _: () = assert!(
+    MAX_BATCH * crate::client::MAX_TXN_BYTES * 2 < vanta_io::frame::FRAME_MAX_LEN as usize,
+    "Resolve vượt trần frame"
+);
 pub const MAX_BATCH_BYTES: usize = 512 * 1024;
 /// Rảnh quá chu kỳ này thì phát batch rỗng. Phải ≪ cửa sổ `too_old` của resolver (`resolver::WINDOW`, 5 s).
 pub const HEARTBEAT: Duration = Duration::from_millis(100);
