@@ -30,6 +30,9 @@ Bề mặt `vanta_rt::{File, Conn, Listener, disk, net}` là facade: `cfg(vanta_
 | `cfg(vanta_sim)` gõ sai | `unexpected_cfgs = deny` + `check-cfg` | (CI build đỏ) |
 | `cfg(vanta_sim)` ngoài `vanta-rt`/`vanta-rt-real` | `scripts/check-structure.sh` (grep) | `structure/cfg_outside_rt` |
 | `build.rs`, proc-macro, crate ngoài dưới sim | `scripts/check-structure.sh` | `structure/build_rs`, `proc_macro_dep` |
+| `to_ne_bytes`/`from_ne_bytes` (mọi `uN`/`iN` từ 16 bit), `usize`/`isize` `{to,from}_{le,be,ne}_bytes` (ADR-0013 A1) | `clippy::disallowed_methods` | `coverage` (phủ cả 28 mục) |
+| `repr(C/packed/transparent/align)` ở crate lõi (ADR-0013 A1) | `scripts/check-structure.sh` (tag `REPR`) | `structure/repr_c`, `repr_align`, `repr_c_late` |
+| `cfg(target_arch/endian/pointer_width/feature)`, `core::arch`, `*_feature_detected` ở mọi crate, kể cả miễn trừ (ADR-0013 A3/A4) | `scripts/check-structure.sh` (tag `ARCH`) | `structure/arch_intrinsic`, `arch_cfg_macro`, `arch_in_exempt` |
 | Allowlist crate + feature | `deny.toml` + `scripts/check-features.sh` (snapshot `approved-features.txt`) | |
 | Symbol libc trong binary sim | `scripts/check-symbols.sh` | tự kiểm trong script |
 

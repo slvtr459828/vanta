@@ -59,6 +59,34 @@ pub fn methods() {
     let _: fn(&'static str) -> _ = std::os::unix::net::UnixStream::connect;
     let _: fn(&'static str) -> _ = std::os::unix::net::UnixListener::bind;
     let _: fn(&'static str) -> _ = std::os::unix::net::UnixDatagram::bind;
+    let _ = u16::to_ne_bytes;
+    let _ = u16::from_ne_bytes;
+    let _ = u32::to_ne_bytes;
+    let _ = u32::from_ne_bytes;
+    let _ = u64::to_ne_bytes;
+    let _ = u64::from_ne_bytes;
+    let _ = u128::to_ne_bytes;
+    let _ = u128::from_ne_bytes;
+    let _ = i16::to_ne_bytes;
+    let _ = i16::from_ne_bytes;
+    let _ = i32::to_ne_bytes;
+    let _ = i32::from_ne_bytes;
+    let _ = i64::to_ne_bytes;
+    let _ = i64::from_ne_bytes;
+    let _ = i128::to_ne_bytes;
+    let _ = i128::from_ne_bytes;
+    let _ = usize::to_le_bytes;
+    let _ = usize::from_le_bytes;
+    let _ = usize::to_be_bytes;
+    let _ = usize::from_be_bytes;
+    let _ = usize::to_ne_bytes;
+    let _ = usize::from_ne_bytes;
+    let _ = isize::to_le_bytes;
+    let _ = isize::from_le_bytes;
+    let _ = isize::to_be_bytes;
+    let _ = isize::from_be_bytes;
+    let _ = isize::to_ne_bytes;
+    let _ = isize::from_ne_bytes;
 }
 
 pub struct Types(

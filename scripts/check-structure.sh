@@ -18,9 +18,16 @@ for d in "$@"; do
     hits=$(code_grep 'cfg(_attr|!)?\([^)]*vanta_sim' "$d" | grep -v 'check-cfg' || true)
     [ -n "$hits" ] && fail CFG "cfg(vanta_sim) ngoài vanta-rt/vanta-rt-real: $hits"
   ;; esac
+  # ARCH áp cho MỌI crate, kể cả miễn trừ (ADR-0013 A3/A4): phải đứng trước `continue` bên dưới.
+  hits=$(code_grep 'cfg(_attr|!)?\([^)]*\b(target_arch|target_endian|target_pointer_width|target_feature)\b|#\[target_feature|\b(core|std)::arch\b|is_[a-z0-9_]+_feature_detected' "$d")
+  [ -n "$hits" ] && fail ARCH "rẽ nhánh theo kiến trúc/intrinsic (ADR-0013 A3/A4): $hits"
   case $name in vanta-rt-real | vanta-sim-run) continue ;; esac
 
   # --- crate lõi ---
+  # ADR-0013 A1: layout bộ nhớ không phải format. repr(uN) của enum vẫn được phép.
+  hits=$(code_grep 'repr\([^)]*\b(C|packed|transparent|align)\b' "$d")
+  [ -n "$hits" ] && fail REPR "repr(C/packed/transparent/align) ở crate lõi (ADR-0013 A1): $hits"
+
   if [ -e "$d/build.rs" ] || grep -qE '^\s*build\s*=' "$d/Cargo.toml"; then fail BUILDRS "$name có build.rs"; fi
 
   # Hai ngoại lệ kiểm toán được, mỗi loại ĐÚNG MỘT dòng, đúng một tệp, chỉ trong vanta-rt (docs/guardrails.md):
