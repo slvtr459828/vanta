@@ -5,6 +5,9 @@
 //! hai cùng thấy được. Hợp đồng: `docs/disk-contract.md`, `docs/net-contract.md`.
 #![forbid(unsafe_code)]
 
+pub mod codec;
+pub mod crc32c;
+
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 
