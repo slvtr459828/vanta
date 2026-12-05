@@ -22,8 +22,10 @@ Conn::send(buf: IoBuf) -> (IoResult<()>, IoBuf);   Conn::recv() -> IoResult<IoBu
 4. **Buffer gửi có giới hạn ⇒ backpressure.** `send` chờ (await) khi số byte đã gửi mà peer chưa `recv` vượt
    `SEND_BUF_BYTES` (64 KiB, mỗi chiều). Một tin lớn hơn giới hạn vẫn được nhận khi buffer rỗng. Tín dụng chỉ được trả
    khi peer `recv`, hoặc khi peer đã đóng.
-5. **Chia khúc không được bảo đảm.** `recv` trả một khúc dữ liệu; real (TCP) có thể gộp/chia tuỳ ý. Sim hiện giữ
-   nguyên ranh giới tin gửi. Code KHÔNG được dựa vào ranh giới (framing là việc của RPC, M1).
+5. **Chia khúc không được bảo đảm.** `recv` trả một khúc dữ liệu; real (TCP) có thể gộp/chia tuỳ ý. Sim cũng vậy, theo
+   seed: fault `Rechunk` (`rechunk_ppm`, bật trong swarm cho mọi workload) chia một gói tới nơi thành 2..=4 khúc hoặc gộp
+   nó với mọi khúc đang chờ trong `recv_q`, luôn giữ thứ tự và nội dung byte, không mất/lặp/đảo. Code KHÔNG được dựa vào
+   ranh giới: framing là việc của tầng trên (`vanta_io::frame::FrameReader`; workload M0 dùng `vanta-workload/src/wire.rs`).
 
 ## Ba cách một kết nối kết thúc
 | Sự kiện | Peer thấy |
@@ -49,8 +51,10 @@ backend làm khi kill, để quy tắc "Drop không có hiệu ứng ra ngoài" 
   vĩnh viễn. Cắt một chiều (`Cut::AtoB`/`BtoA`) cho partition bất đối xứng. `connect` cần cả hai chiều thông: đang cắt thì
   chờ, heal thì xong. Quy tắc đầy đủ và lý do: `docs/fault-model.md`. Điều khiển: `sim::partition`, `sim::heal`; xếp lịch
   theo thời gian ảo: `sim::Driver`. Mặc định: không partition.
-- Fault theo kết nối (khi `FaultConfig::enabled`): trễ đuôi dài (`tail_ppm`, giữ nguyên thứ tự) và rớt kết nối
-  (`conn_drop_ppm`: hai đầu thấy `Reset`).
+- Fault theo kết nối (khi `FaultConfig::enabled`): trễ đuôi dài (`tail_ppm`, giữ nguyên thứ tự), rớt kết nối
+  (`conn_drop_ppm`: hai đầu thấy `Reset`) và chia/gộp khúc (`rechunk_ppm`, mục 5; quyết định lúc gói tới nơi, kể cả gói
+  được giao lúc heal). Mọi khúc của một gói chia ra được giao cùng một thời điểm (không có khoảng trễ giữa các khúc),
+  nên code nhận không bị ép phải xử lý timeout giữa chừng một frame; TCP thật thì có thể.
 
 ## Sim KHÔNG mô hình
 Băng thông giới hạn; gói mất/lặp/đảo trong kết nối sống (TCP che giấu); TCP bỏ cuộc sau partition rất dài (kết nối không
@@ -58,14 +62,9 @@ tự reset, tầng trên phải timeout); SYN mất; half-open
 sau khi peer đóng rồi nhận tiếp dữ liệu (gói tới endpoint đã đóng bị bỏ im lặng thay vì RST); keepalive, nagle, MTU;
 UDP; DNS; TLS.
 
-## Nợ đã biết
-Sim giữ nguyên ranh giới tin gửi, còn TCP thì không. Code dựa vào ranh giới (ví dụ coi mỗi `recv` là một yêu cầu
-nguyên vẹn) vẫn xanh trên sim và hỏng trên real. Điều kiện xoá: khi M1 thêm RPC framing, thêm chế độ chia/gộp khúc
-theo seed vào `deliver` (`sim/net.rs`) để mọi code không-framing bị bắt trên sim.
-
 ## Backend real (phase 04): khác sim ở đâu
 - Mọi `MachineId` ánh xạ về `127.0.0.1` (một host); `listen(port)` bind `127.0.0.1:port`. Topology/địa chỉ thật là việc của M1.
-- `recv` trả tối đa 64 KiB mỗi lần, chia/gộp theo TCP (nợ ranh giới ở mục trên áp dụng nguyên vẹn). `send` hoàn tất khi kernel đã nhận
+- `recv` trả tối đa 64 KiB mỗi lần, chia/gộp theo TCP (mục 5 của hợp đồng áp dụng nguyên vẹn). `send` hoàn tất khi kernel đã nhận
   TOÀN BỘ buffer (lặp qua send một phần). FIN ⇒ `Closed`; RST/EPIPE/ECONNRESET ⇒ `Reset`; ECONNREFUSED ⇒ `Refused`.
 - Drop future `accept` sau khi kernel đã nhận kết nối (CQE về, chưa ai poll lại): real ĐÃ tiêu thụ kết nối nên đóng socket
   đó (peer thấy EOF, `Reactor::discard`); sim chưa lấy kết nối khỏi hàng đợi (chỉ lấy lúc poll) nên kết nối còn đó cho

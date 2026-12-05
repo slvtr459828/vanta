@@ -33,6 +33,7 @@ Bề mặt `vanta_rt::{File, Conn, Listener, disk, net}` là facade: `cfg(vanta_
 | `to_ne_bytes`/`from_ne_bytes` (mọi `uN`/`iN` từ 16 bit), `usize`/`isize` `{to,from}_{le,be,ne}_bytes` (ADR-0013 A1) | `clippy::disallowed_methods` | `coverage` (phủ cả 28 mục) |
 | `repr(C/packed/transparent/align)` ở crate lõi (ADR-0013 A1) | `scripts/check-structure.sh` (tag `REPR`) | `structure/repr_c`, `repr_align`, `repr_c_late` |
 | `cfg(target_arch/endian/pointer_width/feature)`, `core::arch`, `*_feature_detected` ở mọi crate, kể cả miễn trừ (ADR-0013 A3/A4) | `scripts/check-structure.sh` (tag `ARCH`) | `structure/arch_intrinsic`, `arch_cfg_macro`, `arch_in_exempt` |
+| Format dây/đĩa khoá từng byte, đổi format phải tăng `FORMAT_EPOCH` (ADR-0013 D2) | golden byte fixture: bảng hex `GOLDEN` + `golden_fixture_pins_every_byte` trong `crates/vanta-io/src/frame.rs` (test đỏ in hex mới, không có công cụ `--update`); mỗi format sau thêm bảng của nó | thử tay: đổi một byte trong `encode_frame` mà không sửa bảng thì test đỏ |
 | Allowlist crate + feature | `deny.toml` + `scripts/check-features.sh` (snapshot `approved-features.txt`) | |
 | Symbol libc trong binary sim | `scripts/check-symbols.sh` | tự kiểm trong script |
 
@@ -92,7 +93,7 @@ Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong da
   bước aarch64 của `ci.sh` đỏ ở `cmp`.
 
 ## Lỗ hổng đã biết
-- **`REPR`/`ARCH` theo dòng**: grep từng dòng, nên attribute bị ngắt dòng (`#[cfg(\n target_arch = ..)]`, `#[repr(\n C)]`), code do macro sinh, và nhiều site `unsafe` trên cùng một dòng đều lọt. Lưới cuối: digest chéo kiến trúc (A6) và golden byte fixture (M1).
+- **`REPR`/`ARCH` theo dòng**: grep từng dòng, nên attribute bị ngắt dòng (`#[cfg(\n target_arch = ..)]`, `#[repr(\n C)]`), code do macro sinh, và nhiều site `unsafe` trên cùng một dòng đều lọt. Lưới cuối: digest chéo kiến trúc (A6) và golden byte fixture (`vanta-io/src/frame.rs`; mỗi format M1 sau thêm bảng của nó).
 - **Float literal suy luận**: `let x = 1.5; x > 0.0` không bị bắt (không có tên kiểu, không phải số học, không phải `==`). Chỉ phép toán số học, so sánh bằng, và chỗ viết tên `f32`/`f64` bị bắt.
 - **`UNIX_EPOCH`** là const: clippy không cấm được const. Chặn gián tiếp bằng cách cấm kiểu `SystemTime` và `Instant`.
 - **`rand::thread_rng`** nằm trong ban list nhưng chưa được kiểm (crate `rand` chưa là dependency, path không phân giải được, clippy im lặng). Xoá ngoại lệ trong `ci.sh` khi/nếu `rand` vào đồ thị (hiện `deny.toml` đã chặn nó).

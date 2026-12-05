@@ -20,6 +20,7 @@ viết ở phase 07, chưa có ở thời điểm phase 05 xong).
 | Rớt kết nối | `net::reset_connection` | `conn_drop_ppm` | `ConnDrop` | B6 |
 | Partition đối xứng / bất đối xứng, có heal | `sim::partition`/`heal`, `net::deliver` | `partition_every`, `partition_len_*`, `partition_asym_ppm` (driver) | `PartitionSym`, `PartitionAsym`, `Heal`, `PartitionBlocked` | B7, B9 |
 | Peer chết im lặng | `crash_machine` bỏ socket không báo | `crash_machine_every` (driver) | `SilentPeerDeath`, `MachineCrash` | B8 |
+| Chia/gộp khúc `recv` | `net::apply` -> `net::rechunk` (lúc gói tới nơi) | `rechunk_ppm` | `Rechunk` | workload M0 cũ (coi một `recv` là một tin): smoke 470/1000, durablelog 484/1000 seed fail |
 
 Nguồn của cột Bug: ablation trong `bug-catalog.md` (nguyên nhân THẬT, đo bằng `--disable-fault`), không phải dự đoán lúc thiết kế: B4 cần process crash (để recovery đọc đuôi pending) cộng machine crash hoặc `sync` lỗi của incarnation cũ, không cần `SubsetLoss`/`TornWrite`; B7 do partition (crash không cần); B8 do mọi cái chết im lặng; C1 cần `TornWrite` + `SubsetLoss` + crash.
 
@@ -30,7 +31,7 @@ băng thông giới hạn (-> M2); pause process (-> M2, spec bên dưới).
 
 - **Ngẫu nhiên theo op** chỉ chạy khi `FaultConfig::enabled` (cài bằng `sim::set_faults`, thường đầu `main`). Mỗi quyết định
   rút từ stream của chính subsystem (`Disk`, `Net`, `Buggify`), nên **tắt = không rút gì = digest giữ nguyên từng byte**
-  (test `faults_off_leaves_the_digest_untouched`; `golden.rs` không đổi, `SEED_EPOCH` lúc đó vẫn 1; nay 2, xem bug-catalog "Sửa lỗi bản đúng"). `Stream::Buggify` thêm ở
+  (test `faults_off_leaves_the_digest_untouched`; `golden.rs` không đổi, `SEED_EPOCH` lúc đó vẫn 1; nay 3: 2 từ "Sửa lỗi bản đúng" của bug-catalog, 3 từ `Rechunk`). `Stream::Buggify` thêm ở
   CUỐI enum nên không đổi luồng nào đã có.
 - **Điều khiển tường minh** (`crash_machine`, `crash_process`, `lose_az`, `partition`, `heal`, `set_link`) luôn dùng được.
   `Driver` chỉ là thứ xếp lịch chúng.
@@ -85,6 +86,17 @@ nhìn thấy qua `read_at`, và thẻ cũ nằm trên extent pending (`sim::disk
   Pareto alpha=1, 2.03x .. 128x, fixed-point Q8, `i` rút đều). Gói tin vẫn giữ thứ tự theo kết nối (`last_deliver`).
 - Với xác suất `conn_drop_ppm` mỗi `send`: kết nối bị reset ngay. Đầu gửi thấy `Err(Reset)` (và về sau mọi thao tác), đầu
   kia nhận `Rst` sau trễ link, xếp sau dữ liệu đã gửi; tin đang gửi và byte chưa đọc ở đầu gửi mất.
+
+### Chia/gộp khúc (`Rechunk`, trả nợ Net của M0)
+Với xác suất `rechunk_ppm` mỗi gói dữ liệu **tới nơi** (`net::apply`, nên cả gói được giao lúc heal), một lần rút từ `Stream::Net`
+chọn chế độ:
+- **gộp**: nối mọi khúc đang chờ trong `recv_q` với gói mới thành MỘT khúc (chỉ khi `recv_q` không rỗng; không thì rơi sang chia);
+- **chia**: cắt gói thành 2..=4 khúc, mỗi khúc >= 1 byte, điểm cắt ngẫu nhiên (gói 1 byte không chia được: đẩy nguyên, không đếm).
+Thứ tự và nội dung byte luôn giữ. Tín dụng gửi tính theo byte nên tổng không đổi. Các khúc của một gói chia ra nằm sẵn trong
+`recv_q` cùng lúc: sim không tạo khoảng trễ giữa các khúc (trade-off: tầng trên không bị ép xử lý timeout giữa chừng một frame
+chỉ nhờ fault này; trễ đuôi và partition vẫn tạo timeout giữa các frame). `enabled = false` hoặc `rechunk_ppm = 0` không rút gì.
+Đếm `FaultKind::Rechunk` mỗi lần thật sự đổi ranh giới. Swarm: nhóm 12 (cuối, không đổi tham số nhóm cũ), bật 50% seed,
+`rechunk_ppm` 50 000..=800 000. Ablation: `--disable-fault rechunk`.
 
 ### Partition: quy tắc heal (sửa nợ phase 03)
 - `sim::partition(a, b, Cut::{Both, AtoB, BtoA})` bật cờ `partitioned` của `Link` một hoặc hai chiều (giữ `base`/`jitter`);
