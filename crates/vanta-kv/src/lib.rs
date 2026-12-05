@@ -26,6 +26,8 @@ pub struct BugFlags {
     pub k5: bool,
     /// Resolver bỏ kiểm read range (K1, phase 04): chỉ còn `TooOld`, mọi transaction khác được chấp nhận.
     pub k1: bool,
+    /// Proxy bỏ qua resolver, chấp nhận mọi transaction (phase 04): không có serializability cho transaction đọc-ghi.
+    pub no_resolver: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition

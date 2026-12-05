@@ -6,12 +6,13 @@
 //! `KvRandom<OK>` (`kv-random`) chỉ chạy transaction ghi mù và chỉ đọc: hệ chưa có resolver (phase 04) nên transaction
 //! đọc-ghi tranh chấp chưa được serializable. Ba fixture CỐ Ý fail (`golden = false`, không vào CI), mỗi cái chứng minh
 //! witness có răng:
-//! - `NORESOLVER` (`kv-noresolver`): hệ hiện tại, thêm transaction đọc-ghi trộn ⇒ lost update/write skew;
+//! - `NORESOLVER` (`kv-noresolver`): proxy bỏ qua resolver (`BugFlags::no_resolver`), thêm transaction đọc-ghi trộn ⇒ lost
+//!   update/write skew;
 //! - `K4` (`kv-k4`): storage trả đọc khi `applied < rv` (`BugFlags::k4`);
 //! - `K5` (`kv-k5`): proxy ack trước khi log nhận, append lỗi thì bỏ batch (`BugFlags::k5`).
 //!
 //! # Topology
-//! Sequencer, proxy, log, storage mỗi vai trò một machine, rải trên 3 AZ; mỗi client một machine. Mọi machine và
+//! Sequencer, proxy, log, storage, resolver mỗi vai trò một machine, rải trên 3 AZ; mỗi client một machine. Mọi machine và
 //! process là mục tiêu của driver, NHƯNG crash bị tắt (phase 03a chưa có recovery). Partition/rớt kết nối/trễ vẫn có.
 //!
 //! # Kết thúc (ADR-0015 V6)
@@ -24,7 +25,7 @@ use vanta_kv::client::{Client, Error, Transaction};
 use vanta_kv::msg::{LogReq, LogResp};
 use vanta_kv::rpc::RpcClient;
 use vanta_kv::types::{Batch, KeyRange, Version};
-use vanta_kv::{BugFlags, RPC_TIMEOUT, log, proxy, sequencer, storage};
+use vanta_kv::{BugFlags, RPC_TIMEOUT, log, proxy, resolver, sequencer, storage};
 use vanta_rt::sim::{self, AzId, Targets, create_az, create_machine, spawn_process_on};
 use vanta_rt::{
     Addr, Duration, MachineId, Port, ProcessId, Stream, net, sleep, spawn_in, with_rng,
@@ -38,6 +39,7 @@ const P_SEQ: Port = 9001;
 const P_PX: Port = 9002;
 const P_LOG: Port = 9003;
 const P_ST: Port = 9004;
+const P_RS: Port = 9005;
 const CLIENTS: u8 = 3;
 const KEYS: u64 = 16;
 
@@ -222,13 +224,20 @@ impl HistoryHash for History {
 
 fn spawn_roles(machines: &[MachineId], bugs: BugFlags) -> (Addr, Addr, Addr, Vec<ProcessId>) {
     let p = |m| spawn_process_on(m).expect("up");
-    let (ps, pp, pl, pt) = (
+    let (ps, pp, pl, pt, pr) = (
         p(machines[0]),
         p(machines[1]),
         p(machines[2]),
         p(machines[3]),
+        p(machines[4]),
     );
-    let (seq, px, lg, st) = (machines[0], machines[1], machines[2], machines[3]);
+    let (seq, px, lg, st, rs) = (
+        machines[0],
+        machines[1],
+        machines[2],
+        machines[3],
+        machines[4],
+    );
     spawn_in(ps, async {
         sequencer::run(net::listen(P_SEQ).expect("listen")).await
     })
@@ -237,10 +246,15 @@ fn spawn_roles(machines: &[MachineId], bugs: BugFlags) -> (Addr, Addr, Addr, Vec
         log::run(net::listen(P_LOG).expect("listen")).await
     })
     .expect("alive");
+    spawn_in(pr, async move {
+        resolver::run(net::listen(P_RS).expect("listen"), bugs).await
+    })
+    .expect("alive");
     spawn_in(pp, async move {
         proxy::run(
             net::listen(P_PX).expect("listen"),
             (seq, P_SEQ),
+            (rs, P_RS),
             (lg, P_LOG),
             bugs,
         )
@@ -251,7 +265,12 @@ fn spawn_roles(machines: &[MachineId], bugs: BugFlags) -> (Addr, Addr, Addr, Vec
         storage::run(net::listen(P_ST).expect("listen"), (lg, P_LOG), bugs).await
     })
     .expect("alive");
-    ((px, P_PX), (st, P_ST), (lg, P_LOG), vec![ps, pp, pl, pt])
+    (
+        (px, P_PX),
+        (st, P_ST),
+        (lg, P_LOG),
+        vec![ps, pp, pl, pt, pr],
+    )
 }
 
 impl<const BUG: u8> Workload for KvRandom<BUG> {
@@ -274,19 +293,20 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             create_az().expect("root"),
         ];
         let mut machines: Vec<MachineId> = Vec::new();
-        for i in 0..4 + usize::from(CLIENTS) {
+        for i in 0..5 + usize::from(CLIENTS) {
             machines.push(create_machine(azs[i % 3]).expect("root alive"));
         }
         let bugs = BugFlags {
             k4: BUG == K4,
             k5: BUG == K5,
+            no_resolver: BUG == NORESOLVER,
             ..BugFlags::default()
         };
         let (px, st, lg, mut procs) = spawn_roles(&machines, bugs);
         let rec = Rc::new(Recorder::default());
         let mut clients = Vec::new();
         for cid in 0..CLIENTS {
-            let pc = spawn_process_on(machines[4 + usize::from(cid)]).expect("up");
+            let pc = spawn_process_on(machines[5 + usize::from(cid)]).expect("up");
             spawn_in(pc, client_loop(Rc::clone(&rec), cid, px, st, modes(BUG))).expect("alive");
             clients.push(pc);
         }

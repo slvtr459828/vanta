@@ -1,12 +1,14 @@
-//! Commit proxy kiêm GRV (ADR-0015 V1-V3). Một process, một bản, không crash ở M1. Phase 03a chưa có resolver: mọi
-//! transaction được coi là không xung đột (phase 04 chèn resolver giữa `get_version` và `append`).
+//! Commit proxy kiêm GRV (ADR-0015 V1-V3). Một process, một bản, không crash ở M1.
 //!
 //! Một task `core` làm mọi thứ theo chuỗi:
 //! 1. gom batch: job đầu tiên mở một cửa sổ `BATCH_WINDOW`; thêm job tới hết cửa sổ hoặc `MAX_BATCH`/`MAX_BATCH_BYTES`.
 //!    Rảnh `HEARTBEAT` mà không có job nào thì phát batch RỖNG (V3: giữ `committed_version` sát đồng hồ);
 //! 2. `get_version(req_id)` tới sequencer, retry mãi CÙNG `req_id` (sequencer trả lại đúng `(prev, v)`);
-//! 3. `append(prev, v, slices)` tới log, retry mãi CÙNG batch tới khi log ack (V1: version đã cấp không bao giờ bỏ);
-//! 4. đặt `committed_version = v`, rồi mới trả `(cv, idx)` cho từng client (`idx` = vị trí trong batch, V4).
+//! 3. `resolve(prev, v, txns)` tới resolver, retry mãi CÙNG batch (resolver trả lại đúng kết quả cũ cho retry); chỉ
+//!    transaction được chấp nhận vào `slices`, batch abort hết vẫn đi tiếp như batch rỗng để chuỗi không thủng;
+//! 4. `append(prev, v, slices)` tới log, retry mãi CÙNG batch tới khi log ack (V1: version đã cấp không bao giờ bỏ);
+//! 5. đặt `committed_version = v`, rồi mới trả cho từng client: `(cv, idx)` với `idx` = vị trí trong `slices` (V4),
+//!    hoặc `Conflict`/`TooOld` của resolver.
 //!
 //! Tối đa một batch đang bay (V2): `core` không bắt đầu batch kế khi batch này chưa được log ack. Job đến trong lúc
 //! đó xếp trong mpsc có giới hạn. GRV trả `committed_version` ngay, không qua `core`.
@@ -16,22 +18,38 @@ use std::rc::Rc;
 use vanta_rt::sync::{Either, mpsc, oneshot, select2};
 use vanta_rt::{Addr, Duration, Listener, sleep, spawn};
 
-use crate::msg::{LogReq, LogResp, PxReq, PxResp, SeqReq, SeqResp};
+use crate::msg::{LogReq, LogResp, PxReq, PxResp, RsReq, RsResp, SeqReq, SeqResp};
 use crate::rpc::{RpcClient, serve};
-use crate::types::{Mutation, TxnSlice, Version};
+use crate::types::{ConflictTxn, Decision, KeyRange, Mutation, TxnSlice, Version, key_after};
 use crate::{BugFlags, RPC_TIMEOUT};
 
 /// Cửa sổ gom batch sau job đầu tiên: đủ ngắn để không thêm độ trễ đáng kể, đủ dài để các client đến cùng lúc chung batch.
 pub const BATCH_WINDOW: Duration = Duration::from_micros(500);
 pub const MAX_BATCH: usize = 64;
 pub const MAX_BATCH_BYTES: usize = 512 * 1024;
-/// Rảnh quá chu kỳ này thì phát batch rỗng. Phải ≪ cửa sổ `too_old` của resolver (phase 04, 5 s).
+/// Rảnh quá chu kỳ này thì phát batch rỗng. Phải ≪ cửa sổ `too_old` của resolver (`resolver::WINDOW`, 5 s).
 pub const HEARTBEAT: Duration = Duration::from_millis(100);
 const QUEUE: usize = 256;
 
 struct Job {
+    rv: Version,
+    reads: Vec<KeyRange>,
     writes: TxnSlice,
+    wranges: Vec<KeyRange>,
     reply: oneshot::Sender<PxResp>,
+}
+
+/// Write conflict range của một transaction: `Set(k)` = `[k, k\0)`, `ClearRange(r)` = `r`, cộng range tường minh.
+fn write_ranges(writes: &TxnSlice, wranges: Vec<KeyRange>) -> Vec<KeyRange> {
+    let mut out: Vec<KeyRange> = writes
+        .iter()
+        .map(|m| match m {
+            Mutation::Set(k, _) => KeyRange::new(k.clone(), key_after(k)),
+            Mutation::ClearRange(r) => r.clone(),
+        })
+        .collect();
+    out.extend(wranges);
+    out
 }
 
 fn backoff(attempt: u32) -> Duration {
@@ -48,6 +66,22 @@ async fn get_version(seq: &RpcClient<SeqReq, SeqResp>, req_id: u64) -> (Version,
     loop {
         match seq.call(&req, RPC_TIMEOUT).await {
             Ok(r) => return (r.prev, r.v),
+            Err(_) => {
+                sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Retry mãi cùng `req` tới khi resolver trả quyết định cho từng transaction. Resolver từ chối batch (không nối đúng
+/// chuỗi, trái nội dung đã nhận) là bug giao thức: panic cho seed fail.
+async fn resolve(resolver: &RpcClient<RsReq, RsResp>, req: &RsReq) -> Vec<Decision> {
+    let mut attempt = 0;
+    loop {
+        match resolver.call(req, RPC_TIMEOUT).await {
+            Ok(RsResp::Resolved(ds)) => return ds,
+            Ok(RsResp::Rejected) => panic!("proxy: resolver từ chối batch {req:?}"),
             Err(_) => {
                 sleep(backoff(attempt)).await;
                 attempt += 1;
@@ -108,11 +142,13 @@ async fn append_lossy(
 async fn core(
     mut rx: mpsc::Receiver<Job>,
     seq: Addr,
+    resolver: Addr,
     log: Addr,
     committed: Rc<Cell<Version>>,
     bugs: BugFlags,
 ) {
     let seq = RpcClient::<SeqReq, SeqResp>::new(seq);
+    let resolver = RpcClient::<RsReq, RsResp>::new(resolver);
     let log = RpcClient::<LogReq, LogResp>::new(log);
     let mut req_id = 0u64;
     loop {
@@ -137,14 +173,46 @@ async fn core(
         }
         req_id += 1;
         let (prev, v) = get_version(&seq, req_id).await;
-        let (slices, replies): (Vec<TxnSlice>, Vec<_>) =
-            jobs.into_iter().map(|j| (j.writes, j.reply)).unzip();
-        let ack = |replies: Vec<oneshot::Sender<PxResp>>| {
+        let mut txns = Vec::with_capacity(jobs.len());
+        let mut pending = Vec::with_capacity(jobs.len());
+        for j in jobs {
+            txns.push(ConflictTxn {
+                rv: j.rv,
+                reads: j.reads,
+                writes: write_ranges(&j.writes, j.wranges),
+            });
+            pending.push((j.writes, j.reply));
+        }
+        // `no_resolver` (đột biến): bỏ qua resolver, mọi transaction được chấp nhận.
+        let decisions = if bugs.no_resolver {
+            vec![Decision::Accepted; txns.len()]
+        } else {
+            resolve(&resolver, &RsReq::Resolve { prev, v, txns }).await
+        };
+        assert_eq!(
+            decisions.len(),
+            pending.len(),
+            "resolver trả sai số quyết định"
+        );
+        let mut slices: Vec<TxnSlice> = Vec::new();
+        let mut replies = Vec::with_capacity(pending.len());
+        for ((writes, reply), d) in pending.into_iter().zip(decisions) {
+            let resp = match d {
+                Decision::Accepted => {
+                    let idx = u32::try_from(slices.len()).expect("batch <= MAX_BATCH");
+                    slices.push(writes);
+                    PxResp::Committed { cv: v, idx }
+                }
+                Decision::Conflict => PxResp::Conflict,
+                Decision::TooOld => PxResp::TooOld,
+            };
+            replies.push((reply, resp));
+        }
+        let ack = |replies: Vec<(oneshot::Sender<PxResp>, PxResp)>| {
             committed.set(v);
-            for (idx, reply) in replies.into_iter().enumerate() {
-                let idx = u32::try_from(idx).expect("batch <= MAX_BATCH");
+            for (reply, resp) in replies {
                 // `Err`: handler đã chết (kết nối đứt); transaction vẫn đã commit, client thấy `Unknown`.
-                let _ = reply.send(PxResp::Committed { cv: v, idx });
+                let _ = reply.send(resp);
             }
         };
         if bugs.k5 {
@@ -157,19 +225,30 @@ async fn core(
     }
 }
 
-/// Phục vụ GRV và commit trên `listener`; `seq` và `log` là địa chỉ của sequencer và log.
-pub async fn run(listener: Listener, seq: Addr, log: Addr, bugs: BugFlags) {
+/// Phục vụ GRV và commit trên `listener`; `seq`, `resolver` và `log` là địa chỉ của sequencer, resolver và log.
+pub async fn run(listener: Listener, seq: Addr, resolver: Addr, log: Addr, bugs: BugFlags) {
     let committed = Rc::new(Cell::new(0));
     let (tx, rx) = mpsc::channel::<Job>(QUEUE);
-    let _ = spawn(core(rx, seq, log, Rc::clone(&committed), bugs));
+    let _ = spawn(core(rx, seq, resolver, log, Rc::clone(&committed), bugs));
     serve(listener, move |q: PxReq| {
         let (tx, committed) = (tx.clone(), Rc::clone(&committed));
         async move {
             match q {
                 PxReq::Grv => PxResp::Grv(committed.get()),
-                PxReq::Commit { writes, .. } => {
+                PxReq::Commit {
+                    rv,
+                    reads,
+                    writes,
+                    wranges,
+                } => {
                     let (otx, orx) = oneshot::channel();
-                    let job = Job { writes, reply: otx };
+                    let job = Job {
+                        rv,
+                        reads,
+                        writes,
+                        wranges,
+                        reply: otx,
+                    };
                     // `core` sống cùng process với handler này: kênh chỉ đóng khi process chết, lúc đó không ai đọc reply.
                     if tx.send(job).await.is_err() {
                         std::future::pending::<()>().await;
