@@ -90,8 +90,9 @@ fn local_get(writes: &[Mutation], key: &[u8]) -> Option<Option<Value>> {
 }
 
 /// Trộn hàng của storage với write set rồi cắt `limit`. `fetch(range, n)` trả tối đa `n` hàng của storage trong `range`
-/// theo thứ tự key tăng. Trả các hàng đã trộn và read range đúng biên (xem đầu file).
-async fn scan_merged<F>(
+/// theo thứ tự key tăng. Trả các hàng đã trộn và read range đúng biên (xem đầu file). `pub` để `vanta-workload` kiểm chéo
+/// với `witness::expected_range` (hai bản viết độc lập của cùng ngữ nghĩa).
+pub async fn scan_merged<F>(
     writes: &[Mutation],
     r: &KeyRange,
     limit: usize,

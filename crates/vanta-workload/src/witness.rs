@@ -1090,4 +1090,100 @@ mod tests {
         }
         assert_eq!(lins, 4, "phải có cả ca tuyến tính hoá được lẫn không được");
     }
+
+    // ---- Kiểm chéo `vanta_kv::client::scan_merged` (client) với `expected_range` (checker): hai bản viết độc lập của
+    // cùng ngữ nghĩa "trộn write set cục bộ vào snapshot rồi mới cắt limit".
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % n
+        }
+        fn key(&mut self) -> Vec<u8> {
+            vec![b'a' + u8::try_from(self.next(10)).expect("small")]
+        }
+        fn range(&mut self) -> KeyRange {
+            KeyRange::new(self.key(), self.key())
+        }
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn client_scan_merged_agrees_with_the_checkers_expected_range() {
+        let mut ranges_cut = 0;
+        for seed in 0..20_000u64 {
+            let mut g = Lcg(seed);
+            let snap: State = (0..g.next(10))
+                .map(|_| {
+                    (
+                        g.key(),
+                        vec![b's', u8::try_from(g.next(200)).expect("small")],
+                    )
+                })
+                .collect();
+            let writes: Vec<Mutation> = (0..g.next(7))
+                .map(|_| {
+                    if g.next(3) == 0 {
+                        Mutation::ClearRange(g.range())
+                    } else {
+                        Mutation::Set(
+                            g.key(),
+                            vec![b'w', u8::try_from(g.next(200)).expect("small")],
+                        )
+                    }
+                })
+                .collect();
+            let done: Vec<Op> = writes
+                .iter()
+                .map(|m| match m {
+                    Mutation::Set(key, value) => Op::Set {
+                        key: key.clone(),
+                        value: value.clone(),
+                    },
+                    Mutation::ClearRange(r) => Op::Clear(r.clone()),
+                })
+                .collect();
+            let r = g.range();
+            let limit = usize::try_from(g.next(6)).expect("small");
+
+            let (rows, _) = block_on(vanta_kv::client::scan_merged(
+                &writes,
+                &r,
+                limit,
+                async |sub: &KeyRange, n: usize| {
+                    Ok(snap
+                        .iter()
+                        .filter(|(k, _)| sub.contains(k))
+                        .take(n)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect())
+                },
+            ))
+            .expect("fetch ok");
+            let want = expected_range(&done, &snap, &r, limit);
+            let got = rows.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
+            assert!(
+                got.clone().eq(want.iter().copied()),
+                "seed {seed} r {r:?} limit {limit} writes {writes:?} snap {snap:?}: client {rows:?}, checker {want:?}"
+            );
+            ranges_cut += usize::from(limit > 0 && rows.len() == limit);
+        }
+        assert!(
+            ranges_cut > 2_000,
+            "phải có đủ ca limit cắt giữa: {ranges_cut}"
+        );
+    }
 }
