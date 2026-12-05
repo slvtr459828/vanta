@@ -25,7 +25,7 @@ fn correct_gate_workloads_are_clean() {
     if !SIM_BACKEND {
         return;
     }
-    for name in ["kv-bank"] {
+    for name in ["kv-bank", "kv-write-skew"] {
         for seed in 0..30 {
             assert_eq!(run(name, seed).verdict, Verdict::Pass, "{name} seed {seed}");
         }
