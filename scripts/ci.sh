@@ -69,6 +69,16 @@ KV_LOW=$(awk -v min="$KV_SITE_MIN" 'NR==FNR {want[$1]=0; next} {split($1, a, ":"
   END {for (k in want) if (want[k] < min) print k, want[k]}' <(echo "$KV_SITES") <(echo "$KV_OUT") | sort)
 [ -z "$KV_LOW" ] || { echo "FAIL: điểm crash_point() có < $KV_SITE_MIN hit ở 10^4 seed:"; echo "$KV_LOW"; exit 1; }
 echo "ok  $KV_N điểm crash có nhãn, mỗi điểm >= $KV_SITE_MIN hit"
+# Ba workload gate của M1 phase 06 (bank, write-skew, register): cùng topology/fault với kv-random nên không cần cổng crash riêng
+# (điểm crash lấy từ source đã được kv-random phủ). Mỗi cái 10^4 seed fault bật + cùng cờ coverage và `--liveness-k 3`.
+for W in kv-bank kv-write-skew kv-register; do
+  step "$W: 10^4 seed, fault on (witness + bất biến riêng; coverage gate)"
+  W_OUT=$("$VSIM" run --workload "$W" --seeds 0..10000 --liveness-k 3) || { echo "$W_OUT"; exit 1; }
+  echo "$W_OUT" | sed -n '1,3p'
+  for k in process_crash latency_tail conn_drop partition_sym partition_asym heal partition_blocked rechunk; do
+    echo "$W_OUT" | awk -v k="$k" '$1==k && $2>=100 {ok=1} END {exit !ok}' || { echo "FAIL: $W chạm $k < 100 lần"; exit 1; }
+  done
+done
 step "determinism: 200 seed, lần chạy thứ hai ở process mới (env sạch, -j khác)"
 "$VSIM" determinism --workload smoke --seeds 0..200
 step "determinism: debug vs release, 50 seed"
