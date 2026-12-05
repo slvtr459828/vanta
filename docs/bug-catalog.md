@@ -213,7 +213,7 @@ kiểm theo thứ tự tuần tự `(cv, idx)`: xem đầu tệp). Từ phase 04
 |---|---|---|---|---|---|---|---|
 | `kv-noresolver` | không resolver | proxy bỏ qua resolver (`BugFlags::no_resolver`), mọi transaction được chấp nhận: hai transaction đọc cùng snapshot rồi cùng ghi, lost update/write skew; witness thấy đọc khác trạng thái ngay trước `(cv, idx)` | safety | 100% | ~1 | ~1 | 0 |
 | `kv-k1` | K1 | resolver bỏ kiểm read range (`BugFlags::k1`): chỉ còn `TooOld`, mọi transaction khác được chấp nhận, kể cả khi write ở version `> rv` giao read range; cùng triệu chứng với không resolver nhưng sai ở resolver, không ở proxy | safety | 100% | ~1 | ~1 | 0 |
-| `kv-k3` | K3 | client mở sai biên read range của `get_range` bị `limit` cắt: `[begin, key_cuối)` thay vì `[begin, key_cuối\0)` (`BugFlags::k3`); transaction khác ghi đè đúng key cuối thì resolver không thấy xung đột | safety | 38.21% | ~2 | ~8 | 1 |
+| `kv-k3` | K3 | client mở sai biên read range của `get_range` bị `limit` cắt: `[begin, key_cuối)` thay vì `[begin, key_cuối\0)` (`BugFlags::k3`); transaction khác ghi đè đúng key cuối thì resolver không thấy xung đột | safety | 38.21% | ~2 | ~8 | 0 |
 | `kv-k4` | K4 | storage trả đọc khi `applied < rv` thay vì chờ: đọc tại `rv` thiếu commit `<= rv` khi storage tụt sau log (trễ/partition log↔storage) | safety | 68.11% | ~1 | ~5 | 0 |
 | `kv-k5` | K5 | proxy ack client và đặt `committed_version` ngay khi gửi `append`; append lỗi/timeout thì bỏ nội dung batch (thay bằng batch rỗng cùng `(prev, v)` để chuỗi version liền): client thấy `Committed` mà log không có | safety | 44.61% | ~2 | ~7 | 1 |
 

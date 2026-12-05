@@ -24,7 +24,7 @@ fn correct_kv_random_is_clean() {
 const BUGS: [(&str, u64); 5] = [
     ("kv-noresolver", 0),
     ("kv-k1", 0),
-    ("kv-k3", 1),
+    ("kv-k3", 0),
     ("kv-k4", 0),
     ("kv-k5", 1),
 ];
@@ -44,5 +44,13 @@ fn each_mutant_is_caught_by_the_witness_and_repro_is_identical() {
         );
         assert_eq!(a.verdict, b.verdict, "{name}");
         assert_eq!(a.digest, b.digest, "{name}");
+        // `first` là seed fail THẤP NHẤT: mọi seed nhỏ hơn phải Pass, không thì bảng đã cũ (seed fail sớm hơn chưa được ghi).
+        for seed in 0..first {
+            assert_eq!(
+                run(name, seed).verdict,
+                Verdict::Pass,
+                "{name} seed {seed} < {first}"
+            );
+        }
     }
 }

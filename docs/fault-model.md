@@ -166,7 +166,7 @@ Công bố cho M1 (ADR-0015, `docs/roadmap.md`). Mỗi vai trò là một proces
 - `Driver` chọn cặp partition đều trên mọi machine nên phần lớn vô nghĩa; task `chaos` thêm partition tường minh proxy-log,
   proxy-resolver, storage-log và, khi `crash_process_every > 0`, một nửa số lần cắt là proxy-log kèm crash storage tại điểm ngẫu
   nhiên của khoảng cắt (tổ hợp C1). Dùng cùng núm với `Driver` nên `--faults off` và `--disable-fault` tắt chúng theo.
-- Điểm crash có nhãn (`vanta-kv::crash_point`) tốn `STEP` = 20 us giả lập: process chỉ được tính vào một nhãn khi đang treo đúng ở
+- Điểm crash có nhãn (`vanta-kv::crash_point`) tốn `STEP` = 200 us giả lập (20 us chỉ cho 2-5 hit/10^4 seed ở các điểm storage): process chỉ được tính vào một nhãn khi đang treo đúng ở
   đó, nên điểm treo 1 ns không bao giờ trúng. Không có điểm quanh `store.apply` (đồng bộ, state ở RAM).
 - Heal: mỗi slot client commit một transaction mới, rồi barrier + kéo log, rồi storage đuổi kịp `committed_version`; quá ngân sách
   là `LivenessViolation` kèm bước kẹt.

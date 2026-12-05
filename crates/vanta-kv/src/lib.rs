@@ -41,7 +41,7 @@ pub const RPC_TIMEOUT: Duration = Duration::from_millis(120);
 /// Thời gian xử lý của một bước ở điểm crash có nhãn. Process bị kill chỉ được tính vào một nhãn khi nó đang treo đúng ở
 /// điểm đó, nên điểm treo 1 ns gần như không bao giờ trúng; một bước xử lý cỡ chục micro giây (mô hình thời gian CPU
 /// giữa hai bước chuyển trạng thái) thì trúng được ở tỷ lệ nhỏ nhưng đo được.
-const STEP: Duration = Duration::from_micros(20);
+const STEP: Duration = Duration::from_micros(200);
 
 /// Điểm crash có nhãn (red-team mục 13): `track_caller` không đi qua `.await`, nên mỗi vai trò đặt tường minh một
 /// điểm treo `STEP` trước và sau mỗi bước chuyển trạng thái; crash rơi vào đó được đếm theo dòng gọi.
