@@ -6,10 +6,15 @@
 //! Mỗi `TxnSlice` mang đúng một marker `\xff/w/<client>` = id transaction (ghi cuối write set, và có trong history
 //! như một `Op::Set`). Slice của barrier (`[Set(\xff/barrier, _)]`) là ngoại lệ duy nhất không có marker.
 //! - slice không marker, marker hỏng, hai slice cùng marker, hoặc write set của history khác slice: vi phạm;
-//! - marker không khớp transaction nào trong history (client chết sau khi gửi commit nhưng history đã mất dấu): coi
-//!   là `Unknown` của client đã chết, không phải vi phạm; slice của nó vẫn được áp khi replay;
+//! - marker không khớp transaction nào trong history: vi phạm. `kv-random` ghi `invoke` trước RPC đầu tiên và ghi
+//!   marker `Op` trước `commit`, nên history không bao giờ mất dấu transaction (client chết giữa chừng thành `Unknown`);
+//!   slice không chủ là ghi do hệ bịa ra;
 //! - `Committed(cv, idx)` phải nằm đúng `(cv, idx)`; `Aborted` và `ReadOnly` không được có trong log; `Unknown` lấy
 //!   `(cv, idx)` từ log nếu có, không có thì chưa commit.
+//!
+//! Mọi transaction có đọc phải có `rv` (không có thì history hỏng: vi phạm). Transaction đã vào log (ghi) phải có
+//! `rv < cv` NGHIÊM NGẶT: ADR-0015 V3, GRV = `committed_version` và version mới cấp luôn lớn hơn mọi version đã cấp,
+//! nên `rv == cv` cũng là bịa.
 //!
 //! Log tự nhất quán: version tăng nghiêm ngặt (chuỗi `prev` của `Batch` chính là version đứng trước nên không còn gì
 //! để kiểm thêm).
@@ -19,6 +24,9 @@
 //! `rv`). `ack(T1) < invoke(T2)` với T1 đã `Committed`/`ReadOnly` thì điểm của T1 < điểm của T2 (hai chỉ đọc: <=,
 //! cùng `rv` được phép) và `rv(T2) >= cv(T1)` nếu T1 ghi. Sắp T1 theo `response`, T2 theo `invoke`, quét một lượt
 //! giữ max điểm của T1 đã ack: O(n log n).
+//!
+//! Chống đọc từ tương lai, cùng lượt quét: T bất kể outcome đã có `response` (nên `rv(T)` đã được cấp) và W vào log
+//! có `invoke(W) > response(T)` thì `cv(W) > rv(T)`; version của W chỉ được cấp sau khi W invoke.
 //!
 //! # (b) Replay theo `(cv, idx)`
 //! Áp từng slice lên `BTreeMap` theo thứ tự tuần tự. Transaction ĐÃ vào log (kể cả `Unknown`): mọi lần đọc khớp trạng
@@ -64,6 +72,12 @@ fn verify(txns: &[Txn], log: &[Batch]) -> Result<(), String> {
     }
     if log.first().is_some_and(|b| b.0 == 0) {
         return Err("log has a batch at version 0".into());
+    }
+    if let Some(t) = txns
+        .iter()
+        .find(|t| t.rv.is_none() && t.ops.iter().any(is_read))
+    {
+        return Err(format!("{} reads but has no read version", label(t)));
     }
     let m = match_log(txns, log)?;
     real_time(txns, &m.at)?;
@@ -164,7 +178,10 @@ fn match_log(txns: &[Txn], log: &[Batch]) -> Result<Matched, String> {
                 ));
             }
             let Some(&ti) = by_marker.get(&mk) else {
-                continue; // mồ côi: Unknown của client đã chết
+                return Err(format!(
+                    "slice at {p:?} has marker (client {}, txn {}) that matches no transaction in the history",
+                    mk.0, mk.1
+                ));
             };
             if !writes_match(&txns[ti], s) {
                 return Err(format!(
@@ -197,6 +214,17 @@ fn match_log(txns: &[Txn], log: &[Batch]) -> Result<Matched, String> {
             _ => {}
         }
     }
+    for (t, at) in txns.iter().zip(&at) {
+        if let (Some(p), Some(rv)) = (at, t.rv)
+            && rv >= p.0
+        {
+            return Err(format!(
+                "{} read version {rv} >= its commit version {}",
+                label(t),
+                p.0
+            ));
+        }
+    }
     Ok(Matched { at, owners })
 }
 
@@ -219,6 +247,11 @@ fn real_time(txns: &[Txn], at: &[Option<Pos>]) -> Result<(), String> {
     firsts.sort_by_key(|&i| txns[i].response);
     let mut seconds: Vec<usize> = (0..txns.len()).collect();
     seconds.sort_by_key(|&i| txns[i].invoke);
+    // Mọi transaction đã có `response` và `rv`, bất kể outcome: để chặn writer cấp version <= rv của chúng.
+    let mut rvs = Vec::with_capacity(txns.len());
+    rvs.extend((0..txns.len()).filter(|&i| txns[i].response.is_some() && txns[i].rv.is_some()));
+    rvs.sort_by_key(|&i| txns[i].response);
+    let (mut max_rv, mut next_rv): (Option<(Version, usize)>, usize) = (None, 0);
 
     // Max điểm của T1 đã ack trước `invoke` hiện tại: tách ghi / chỉ đọc vì hai chỉ đọc được phép bằng nhau.
     let (mut max_w, mut max_r): (Option<Top>, Option<Top>) = (None, None);
@@ -235,6 +268,15 @@ fn real_time(txns: &[Txn], at: &[Option<Pos>]) -> Result<(), String> {
             }
             next += 1;
         }
+        while let Some(&i) = rvs.get(next_rv)
+            && txns[i].response.is_some_and(|r| r < t2.invoke)
+        {
+            let rv = txns[i].rv.expect("đã lọc");
+            if max_rv.is_none_or(|(q, _)| rv > q) {
+                max_rv = Some((rv, i));
+            }
+            next_rv += 1;
+        }
         let why = |a: usize, what: String| {
             format!(
                 "real-time: {} acked at {} before {} invoked at {}, but {what}",
@@ -244,6 +286,14 @@ fn real_time(txns: &[Txn], at: &[Option<Pos>]) -> Result<(), String> {
                 t2.invoke
             )
         };
+        if let (Some((rv1, a)), Some((cv2, _))) = (max_rv, at[j])
+            && cv2 <= rv1
+        {
+            return Err(why(
+                a,
+                format!("it read at version {rv1} >= commit version {cv2} of the later one"),
+            ));
+        }
         if let (Some((p1, a)), Some(rv2)) = (max_w, t2.rv)
             && rv2 < p1.0
         {
@@ -546,7 +596,7 @@ mod tests {
     fn real_time_violation_writer_order_against_ack_order() {
         let w1 = when(wr(1, 0, vec![set("a", "1")], 10, 0), 0, 100);
         // T2 invoke sau ack của T1 nhưng đứng TRƯỚC T1 trong log.
-        let w2 = when(wr(2, 10, vec![set("b", "2")], 7, 0), 200, 300);
+        let w2 = when(wr(2, 5, vec![set("b", "2")], 7, 0), 200, 300);
         fail(
             &[w1.clone(), w2.clone()],
             &[batch(7, &[&w2]), batch(10, &[&w1])],
@@ -562,9 +612,9 @@ mod tests {
     #[test]
     fn real_time_read_only_orders_against_writers_and_readers() {
         let r1 = when(ro(1, 10, vec![]), 0, 100);
-        let w = when(wr(2, 10, vec![set("a", "1")], 10, 0), 0, 500); // cv 10 = rv của r1; chồng thời gian với mọi txn
+        let w = when(wr(2, 9, vec![set("a", "1")], 10, 0), 0, 500); // cv 10 = rv của r1; chồng thời gian với mọi txn
         // chỉ đọc T1 (rv 10) ack trước khi T2 ghi invoke: cv(T2) phải > rv(T1) = 10.
-        let w_late = when(wr(3, 10, vec![set("b", "2")], 10, 1), 200, 300);
+        let w_late = when(wr(3, 9, vec![set("b", "2")], 10, 1), 200, 300);
         fail(
             &[r1.clone(), w.clone(), w_late.clone()],
             &[batch(10, &[&w, &w_late])],
@@ -648,8 +698,9 @@ mod tests {
     }
 
     #[test]
-    fn orphan_marker_is_an_unknown_whose_writes_still_apply() {
-        // client 7 txn 99 không có trong history, nhưng slice của nó nằm trong log.
+    fn orphan_marker_is_a_violation() {
+        // client 7 txn 99 không có trong history: history không bao giờ mất dấu transaction (client chết thành
+        // `Unknown`), nên slice này là ghi do hệ bịa ra.
         let orphan: Batch = (
             10,
             vec![vec![
@@ -658,9 +709,82 @@ mod tests {
             ]],
         );
         let sees = ro(1, 10, vec![get("a", Some("9"))]);
-        pass(&[sees], std::slice::from_ref(&orphan));
+        fail(
+            &[sees],
+            std::slice::from_ref(&orphan),
+            "matches no transaction",
+        );
+        // đối xứng: cùng slice, nhưng history có `Unknown` của client 7 thì hợp lệ và ghi của nó được áp.
+        let mut dead = unknown(99, 0, vec![set("a", "9")]);
+        dead.client = 7;
+        dead.ops[1] = marker_op(7, 99);
+        let sees = ro(1, 10, vec![get("a", Some("9"))]);
+        pass(&[dead.clone(), sees], std::slice::from_ref(&orphan));
         let misses = ro(1, 10, vec![get("a", None)]);
-        fail(&[misses], &[orphan], "get(a) returned none, expected 9");
+        fail(
+            &[dead, misses],
+            &[orphan],
+            "get(a) returned none, expected 9",
+        );
+    }
+
+    #[test]
+    fn future_read_by_any_outcome_is_a_violation() {
+        let w = when(wr(1, 0, vec![set("a", "1")], 10, 0), 500, 600);
+        let log = [batch(10, &[&w])];
+        let aborted = |rv, v| {
+            let t = base(
+                2,
+                Some(rv),
+                vec![get("a", v)],
+                Outcome::Aborted("future_version"),
+            );
+            when(t, 0, 100)
+        };
+        // T trả lời lúc 100, W invoke lúc 500 mà T đã đọc ghi của W (rv 10 >= cv 10): đọc từ tương lai.
+        fail(&[w.clone(), aborted(10, Some("1"))], &log, "real-time");
+        // Unknown đã trả lời cũng vậy.
+        let mut u = when(unknown(3, 10, vec![get("a", Some("1"))]), 0, 100);
+        u.client = 1;
+        u.ops[1] = marker_op(1, 3);
+        fail(&[w.clone(), u], &[batch(10, &[&w])], "real-time");
+        // đối xứng: rv 9 đọc none (trước W) đúng; rv 10 mà đồng thời với W (trả lời 600, không < invoke 500) cũng đúng.
+        pass(&[w.clone(), aborted(9, None)], &log);
+        let overlap = when(aborted(10, Some("1")), 0, 600);
+        pass(&[w, overlap], &log);
+    }
+
+    #[test]
+    fn writer_read_version_must_precede_its_commit_version() {
+        let log_of = |t: &Txn| [batch(10, &[t])];
+        for rv in [10, 20] {
+            let t = wr(1, rv, vec![set("a", "1")], 10, 0);
+            fail(std::slice::from_ref(&t), &log_of(&t), "read version");
+        }
+        // Unknown đã vào log cũng vậy.
+        let u = unknown(1, 10, vec![set("a", "1")]);
+        fail(std::slice::from_ref(&u), &log_of(&u), "read version");
+        // đối xứng: rv < cv thì đúng (GRV = committed_version, version mới luôn lớn hơn).
+        let t = wr(1, 9, vec![set("a", "1")], 10, 0);
+        pass(std::slice::from_ref(&t), &log_of(&t));
+    }
+
+    #[test]
+    fn a_read_without_read_version_is_a_violation() {
+        let w = wr(1, 0, vec![set("a", "1")], 10, 0);
+        let log = [batch(10, &[&w])];
+        let rd = || vec![get("a", Some("1"))];
+        let no_rv = |t: Txn| Txn { rv: None, ..t };
+        for t in [
+            no_rv(ro(2, 10, rd())),
+            no_rv(base(2, None, rd(), Outcome::Aborted("x"))),
+            no_rv(unknown(2, 10, rd())),
+        ] {
+            fail(&[w.clone(), t], &log, "no read version");
+        }
+        // đối xứng: không có lần đọc nào thì không cần `rv`; có `rv` thì đúng.
+        pass(&[w.clone(), no_rv(ro(2, 10, vec![]))], &log);
+        pass(&[w, ro(2, 10, rd())], &log);
     }
 
     #[test]

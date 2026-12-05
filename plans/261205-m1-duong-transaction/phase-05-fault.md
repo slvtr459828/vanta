@@ -28,8 +28,9 @@
   (`Aborted`, chỉ khi chưa gọi `commit`; các lần đọc đã nhận kết quả giữ nguyên). Lỗi sau khi đã bắt đầu gửi `commit`
   luôn là `Unknown` (ADR-0015 V5). Kết nối lại có backoff (phase 02).
 - **Client crash:** transaction đang commit ⇒ `Unknown` trong history (invoke đã ghi trước khi gửi, response `None`).
-  Client mới thay thế dùng id/marker mới, không tái dùng giá trị. Marker mồ côi trong log được checker coi là Unknown
-  của client đã chết (phase 03b).
+  Client mới thay thế dùng id/marker mới, không tái dùng giá trị. Client chết vẫn có transaction `Unknown`
+  trong history (invoke ghi trước RPC đầu, marker `Op` ghi trước `commit`); marker trong log không khớp transaction nào
+  của history là vi phạm (phase 03b).
 - **Kết quả chưa biết khi timeout/reset ở proxy:** client ghi `Unknown`, không retry. Phía proxy: retry `append` tới
   log sau reset phải idempotent (log ack trùng); retry tới resolver trả cùng kết quả (phase 04).
 - **Partition:** mọi RPC có timeout; proxy giữ chuỗi version và gửi lại batch sau heal (V1); không batch nào được ack
