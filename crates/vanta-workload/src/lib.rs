@@ -6,6 +6,8 @@ pub mod codec_fuzz;
 pub mod durablelog;
 pub mod hidden_log;
 pub mod hidden_register;
+pub mod history;
+pub mod kv_random;
 pub mod linearizability;
 pub mod register;
 pub mod smoke;
@@ -14,7 +16,7 @@ mod wire;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 21] = [
+pub static WORKLOADS: [Entry; 22] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -39,6 +41,8 @@ pub static WORKLOADS: [Entry; 21] = [
     Entry::of::<codec_fuzz::CodecFuzz>(true),
     // Fuzz decode của message đường transaction M1 (phase 03a); `codec-fuzz` giữ nguyên digest.
     Entry::of::<codec_fuzz::CodecFuzzKv>(true),
+    // Đường transaction M1 (phase 03a): chưa crash, checker tạm; witness checker ở phase sau.
+    Entry::of::<kv_random::KvRandom>(true),
     // Bug giữ kín (phase 07): chỉ đo độ nhạy, không vào CI.
     Entry::of::<hidden_log::HiddenLog<0>>(false),
     Entry::of::<hidden_register::HiddenRegister<{ hidden_register::H2 }>>(false),
