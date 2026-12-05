@@ -5,7 +5,7 @@ Chạy tất cả: `scripts/ci.sh`. Lý do tồn tại: ADR-0001/0002 và red-te
 ## Crate nào chịu luật nào
 | Crate | Vai trò | Luật |
 |---|---|---|
-| `vanta-rt`, `vanta-io`, `vanta-sim`, `vanta-toy` | lõi | `[lints] workspace = true` + `clippy.toml` gốc (ban list) |
+| `vanta-rt`, `vanta-io`, `vanta-sim`, `vanta-workload` | lõi | `[lints] workspace = true` + `clippy.toml` gốc (ban list) |
 | `vanta-rt-real`, `vanta-sim-run` | miễn trừ | `[lints]` riêng (chỉ check-cfg + `allow_attributes_without_reason`), `clippy.toml` rỗng |
 
 Cơ chế miễn trừ: clippy lấy `clippy.toml` gần nhất đi lên từ thư mục crate và không merge, nên file rỗng trong crate miễn trừ tắt ban list mà không cần `allow(clippy::disallowed...)` ở bất kỳ đâu. CI grep `allow(clippy::disallowed` ở crate lõi phải ra 0, ngoại trừ dòng kiểm toán nêu dưới.
@@ -25,7 +25,7 @@ Bề mặt `vanta_rt::{File, Conn, Listener, disk, net}` là facade: `cfg(vanta_
 | `HashMap`/`HashSet`/`RandomState`/`Instant`/`SystemTime` | `clippy::disallowed_types` | `hashmap`, `hashset`, ... |
 | `thread_local!` | `clippy::disallowed_macros` (mọi crate lõi trừ `vanta-rt`); ở `vanta-rt` xem "Hai ngoại lệ kiểm toán" | `thread_local`, `structure/tl_outside_raw` |
 | `f32`/`f64` | `disallowed_types` (chấp nhận kiểu nguyên thủy) + `float_arithmetic` + `float_cmp` | `float_type`, `float_arith`, `float_cmp` |
-| `unsafe` | `unsafe_code = deny` (workspace), `#![forbid(unsafe_code)]` ở `vanta-sim`/`vanta-toy`; `vanta-rt` chỉ `allow` ở `exec/mod.rs` (`mod raw`) | `unsafe_outside_raw`, `allow_unsafe_elsewhere`, `structure/dup_allow_unsafe` |
+| `unsafe` | `unsafe_code = deny` (workspace), `#![forbid(unsafe_code)]` ở `vanta-sim`/`vanta-workload`; `vanta-rt` chỉ `allow` ở `exec/mod.rs` (`mod raw`) | `unsafe_outside_raw`, `allow_unsafe_elsewhere`, `structure/dup_allow_unsafe` |
 | `allow` không lý do | `clippy::allow_attributes_without_reason = deny` | `allow_without_reason` |
 | `cfg(vanta_sim)` gõ sai | `unexpected_cfgs = deny` + `check-cfg` | (CI build đỏ) |
 | `cfg(vanta_sim)` ngoài `vanta-rt`/`vanta-rt-real` | `scripts/check-structure.sh` (grep) | `structure/cfg_outside_rt` |
@@ -48,7 +48,7 @@ Clippy bỏ qua `allow(clippy::disallowed_macros)` đặt trên module, item, ha
 - `clippy.toml` chỉ được cấm đúng một macro, `std::thread_local` (thêm macro vào danh sách cấm mà không xem lại ngoại lệ thì CI đỏ, tag `THREAD-LOCAL`);
 - `thread_local!` chỉ được xuất hiện đúng một lần trong `vanta-rt`, trong `exec/raw.rs` (tag `THREAD-LOCAL`);
 - mỗi dòng allow ở trên không được nhân đôi (tag `ALLOW-DUP`) và không được xuất hiện ở tệp khác (tag `ALLOW-UNSAFE` / `ALLOW-DISALLOWED`).
-Bất kỳ `allow(clippy::disallowed...)` nào khác trong crate lõi vẫn là `ALLOW-DISALLOWED`. Crate lõi khác (`vanta-sim`, `vanta-toy`) không có ngoại lệ nào, clippy vẫn tự chặn `thread_local!` ở đó (fixture `thread_local`).
+Bất kỳ `allow(clippy::disallowed...)` nào khác trong crate lõi vẫn là `ALLOW-DISALLOWED`. Crate lõi khác (`vanta-sim`, `vanta-workload`) không có ngoại lệ nào, clippy vẫn tự chặn `thread_local!` ở đó (fixture `thread_local`).
 
 Mỗi mục trong `clippy.toml` có mặt trong `guardrail-fixtures/coverage`; CI khẳng định tập lint nổ == tập mục trong file. Mỗi fixture bị khẳng định đỏ **đúng lint mong đợi** (đọc `code` từ JSON của clippy).
 
@@ -69,7 +69,7 @@ Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong da
 | `LAYER-UP` | phụ thuộc lên lớp cao hơn (hoặc cùng lớp nhưng khai báo phía dưới) |
 | `LAYER-ONLY` | phụ thuộc vào crate có `only:` mà mình không nằm trong danh sách |
 
-**Tạo crate mới (K1):** thêm một dòng vào `docs/layers.txt` trong cùng commit, chọn lớp thấp nhất đủ dùng (lớp 2 là chỗ của crate domain M1+; `vanta-sim`/`vanta-toy` ở lớp 3 nên domain không thể phụ thuộc harness/checker). Cần lớp mới hoặc nới `only:` thì nêu lý do trong message commit. Fixture tự kiểm: `guardrail-fixtures/layers/{up,undeclared,only}`.
+**Tạo crate mới (K1):** thêm một dòng vào `docs/layers.txt` trong cùng commit, chọn lớp thấp nhất đủ dùng (lớp 2 là chỗ của crate domain M1+; `vanta-sim`/`vanta-workload` ở lớp 3 nên domain không thể phụ thuộc harness/checker). Cần lớp mới hoặc nới `only:` thì nêu lý do trong message commit. Fixture tự kiểm: `guardrail-fixtures/layers/{up,undeclared,only}`.
 
 **Ngưỡng kích thước** (`check-structure.sh`, TAG `SIZE`, mọi crate kể cả miễn trừ): một tệp `.rs` trong `src/` > 1500 dòng, hoặc tổng `src/` của crate > 8000 dòng (đếm `wc -l`, gồm dòng trống và comment). Đây là ngưỡng cứng, không phải ratchet: chạm ngưỡng thì phải quyết định tách (có lý do) hoặc nâng ngưỡng bằng một commit có lý do. Tự kiểm: `ci.sh` sinh crate tạm trong `target/size-selftest/` (tên thường, `vanta-sim-run`, và tổng > 8000).
 
@@ -99,7 +99,7 @@ Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong da
 - **Gọi qua con trỏ/đường vòng**: clippy chỉ thấy path tường minh. Lọt: wrapper do crate ngoài cung cấp (đã chặn bằng allowlist), `libc::syscall` (chỉ ở crate miễn trừ).
 - **Symbol**: `open64` và `syscall` có sẵn trong binary rỗng của Rust nên không phân biệt được. `std::fs` chỉ bị clippy chặn. Kiểm symbol là lưới thô (xem comment đầu `check-symbols.sh`).
 - **Miễn trừ không bị grep** (trừ `vanta-sim-run`, phase 06): `allow(...)` trong `vanta-rt-real` không bị kiểm. Quy ước "không sinh dữ liệu cho sim" ở `vanta-sim-run` có lưới thô `scripts/check-sim-run.sh` (ci.sh, có tự kiểm): trong `src/` và `tests/` không `rand`/`getrandom`/`RandomState`/`thread_rng`/`SystemTime`, không `env::var`, `Instant` chỉ ở `runner.rs`/`determinism.rs` (đo thời gian hiển thị, watchdog). Chỉ là grep, không phải chứng minh.
-- **Stub không-sim** (phase 06): `vanta-sim`/`vanta-toy` là crate lõi, cấm `cfg(vanta_sim)`, nhưng workload gọi `vanta_rt::sim::*`. `crates/vanta-rt/src/sim_stub.rs` là bản không-sim của `vanta_rt::sim` (cùng chữ ký, mọi hàm điều khiển `panic`; harness đọc `vanta_rt::SIM_BACKEND` trước khi chạy). Thêm hàm vào `sim/mod.rs` mà workload dùng thì thêm stub cùng chữ ký, nếu không build thường đỏ.
+- **Stub không-sim** (phase 06): `vanta-sim`/`vanta-workload` là crate lõi, cấm `cfg(vanta_sim)`, nhưng workload gọi `vanta_rt::sim::*`. `crates/vanta-rt/src/sim_stub.rs` là bản không-sim của `vanta_rt::sim` (cùng chữ ký, mọi hàm điều khiển `panic`; harness đọc `vanta_rt::SIM_BACKEND` trước khi chạy). Thêm hàm vào `sim/mod.rs` mà workload dùng thì thêm stub cùng chữ ký, nếu không build thường đỏ.
 - **`memcmp`/`bcmp` trong kiểm symbol** (phase 06): binary `vsim` có hai symbol này vì so byte (khoá `&str` của `BTreeMap`, `==` trên chuỗi) chứ không do executor; `check-symbols.sh` loại chúng khỏi "ngoài baseline" vì là hàm thuần, không phải nguồn bất tất định/I/O.
 - **Id executor toàn cục**: `exec/raw.rs` có thêm một `static NEXT_ID: AtomicU64` (id executor để so danh tính waker, không vào digest). Phải toàn cục vì `vsim` chạy một thread mỗi seed: bộ đếm theo thread cho hai executor cùng id, và waker gửi sang thread khác trong một `run()` sẽ đánh thức nhầm executor thay vì dính `assert!` cứng. Clippy không cấm atomic nên không cần ngoại lệ mới, và `check-structure.sh` không đổi (`thread_local!` vẫn đúng một lần). Test: `crates/vanta-sim-run/tests/exec_id.rs` (crate miễn trừ, vì `vanta-rt` cấm thread).
 - **Feature của io-uring/libc** (chốt ở phase 04): `io-uring = { version = "0.7", default-features = false }`,

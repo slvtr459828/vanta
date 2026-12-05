@@ -8,7 +8,7 @@ use vanta_sim::Opts;
 fn main() -> std::process::ExitCode {
     let mut m: DetMap<u32, u32> = DetMap::new();
     m.insert(1, 2);
-    let entry = &vanta_toy::WORKLOADS[0]; // phần tử 0 = `smoke`
+    let entry = &vanta_workload::WORKLOADS[0]; // phần tử 0 = `smoke`
     let r = (entry.run)(u64::from(m.len() == 1), &Opts::default());
     std::process::ExitCode::from(u8::from(!r.verdict.is_pass()))
 }

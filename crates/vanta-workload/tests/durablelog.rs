@@ -2,7 +2,7 @@
 //! `--cfg vanta_sim` (CI chạy ở target dir sim); ở build thường mỗi test tự bỏ qua. Số đo đầy đủ: docs/bug-catalog.md.
 use vanta_rt::SIM_BACKEND;
 use vanta_sim::{Opts, SeedReport, Verdict};
-use vanta_toy::find;
+use vanta_workload::find;
 
 fn run(name: &str, seed: u64) -> SeedReport {
     (find(name).expect("registered").run)(seed, &Opts::default())

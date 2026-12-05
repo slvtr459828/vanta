@@ -64,9 +64,9 @@ if check "$WORK/bad" "$WORK/baseline.txt" >"$WORK/bad.out"; then
 fi
 echo "tự kiểm ok (binary vi phạm bị bắt: $(grep -c '' "$WORK/bad.out") dòng)"
 
-# Binary sim thật: example của vanta-toy kéo vanta-rt + vanta-sim, build với --cfg vanta_sim, target dir riêng.
+# Binary sim thật: example của vanta-workload kéo vanta-rt + vanta-sim, build với --cfg vanta_sim, target dir riêng.
 export CARGO_TARGET_DIR="$ROOT/target/sim"
-(cd "$ROOT" && RUSTFLAGS="--cfg vanta_sim" cargo build --release -q -p vanta-toy --example sim_probe)
+(cd "$ROOT" && RUSTFLAGS="--cfg vanta_sim" cargo build --release -q -p vanta-workload --example sim_probe)
 BIN="$CARGO_TARGET_DIR/release/examples/sim_probe"
 echo "sim_probe imports: $(imports "$BIN" | wc -l) symbol (baseline $(wc -l <"$WORK/baseline.txt"))"
 if ! check "$BIN" "$WORK/baseline.txt"; then

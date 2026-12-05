@@ -136,7 +136,7 @@ pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
 }
 
 /// Dòng registry: tên + hàm chạy một seed. Workload đăng ký bằng `Entry::of::<W>()`; registry là mảng `static` các
-/// `Entry` (con trỏ hàm, không trạng thái) ở crate chứa workload (`vanta-toy`).
+/// `Entry` (con trỏ hàm, không trạng thái) ở crate chứa workload (`vanta-workload`).
 #[derive(Clone, Copy)]
 pub struct Entry {
     pub name: &'static str,

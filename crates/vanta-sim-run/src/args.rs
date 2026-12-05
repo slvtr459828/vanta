@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use vanta_rt::sim::FaultKind;
 use vanta_sim::Opts;
-use vanta_toy::find;
+use vanta_workload::find;
 
 const VALUED: &[&str] = &[
     "--workload",

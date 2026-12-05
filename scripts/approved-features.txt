@@ -26,9 +26,9 @@
 1vanta-rt-real feature "default" (command-line) (*)
 1vanta-sim feature "default" (command-line)
 2vanta_sim  (*)
-1vanta-toy feature "default" (command-line)
-2vanta_toy 
+1vanta-workload feature "default" (command-line)
+2vanta_workload 
 3vanta-rt feature "default" (command-line) (*)
 3vanta-sim feature "default" (command-line) (*)
 
-0vanta_toy  (*)
+0vanta_workload  (*)

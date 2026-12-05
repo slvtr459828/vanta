@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use vanta_sim::Opts;
-use vanta_toy::WORKLOADS;
+use vanta_workload::WORKLOADS;
 
 use crate::args::Flags;
 use crate::runner::{Kind, run_seeds};

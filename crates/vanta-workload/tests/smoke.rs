@@ -3,7 +3,7 @@
 use vanta_rt::SIM_BACKEND;
 use vanta_rt::sim::FaultKind;
 use vanta_sim::{Opts, SeedReport, Verdict};
-use vanta_toy::find;
+use vanta_workload::find;
 
 fn run(name: &str, seed: u64, opts: &Opts) -> SeedReport {
     (find(name).expect("registered").run)(seed, opts)
@@ -65,7 +65,7 @@ fn heal_base_is_calibrated_from_no_fault_runs() {
         .map(|s| run("smoke", s, &opts).heal_ns.expect("heal phase ran"))
         .max()
         .expect("seeds");
-    let base = <vanta_toy::smoke::Smoke<false> as vanta_sim::Workload>::HEAL_BASE.as_nanos();
+    let base = <vanta_workload::smoke::Smoke<false> as vanta_sim::Workload>::HEAL_BASE.as_nanos();
     assert!(
         max <= base,
         "heal lớn nhất {max}ns > HEAL_BASE {base}ns: hiệu chỉnh lại"

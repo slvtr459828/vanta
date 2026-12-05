@@ -1,5 +1,5 @@
 [package]
-name = "vanta-toy"
+name = "vanta-workload"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

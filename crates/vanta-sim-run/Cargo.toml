@@ -19,7 +19,7 @@ path = "src/bin/kill9_log.rs"
 vanta-rt.workspace = true
 vanta-rt-real.workspace = true
 vanta-sim.workspace = true
-vanta-toy.workspace = true
+vanta-workload.workspace = true
 
 # Miễn trừ: không kế thừa [workspace.lints] (cần unsafe, std::fs/net/thread). Vẫn giữ check-cfg.
 [lints.rust]

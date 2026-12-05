@@ -1,4 +1,4 @@
-//! Bản không-sim của `vanta_rt::sim`: chỉ để crate lõi (`vanta-sim`, `vanta-toy`, không được chứa `cfg(vanta_sim)`)
+//! Bản không-sim của `vanta_rt::sim`: chỉ để crate lõi (`vanta-sim`, `vanta-workload`, không được chứa `cfg(vanta_sim)`)
 //! vẫn biên dịch ở bản thường. Mọi hàm điều khiển đều panic: harness đọc `vanta_rt::SIM_BACKEND` trước khi chạy.
 //! Hàm mới trong `sim/mod.rs` mà workload dùng thì thêm một stub cùng chữ ký ở đây (CI build thường sẽ đỏ nếu quên).
 use vanta_io::MachineId;

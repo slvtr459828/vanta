@@ -62,7 +62,7 @@ fn main() -> ExitCode {
         Err(e) => return die(&e),
     };
     if cmd == "workloads" {
-        for e in &vanta_toy::WORKLOADS {
+        for e in &vanta_workload::WORKLOADS {
             println!("{}{}", e.name, if e.golden { "" } else { "  (fixture)" });
         }
         return ExitCode::SUCCESS;

@@ -7,7 +7,7 @@ Cổng: bug B bắt trong <= 10^4 seed (median mục tiêu <= 10^3), C1 và C2 t
 ## PrimaryBackupRegister
 
 Một register, hai node sao chép đồng bộ, failover bằng epoch (primary của epoch `e` là node `e % 2`), đẩy nguyên trạng thái làm
-sao chép + fence + heartbeat + hồi phục. Checker: linearizability brute-force có cắt tỉa (`crates/vanta-toy/src/linearizability.rs`,
+sao chép + fence + heartbeat + hồi phục. Checker: linearizability brute-force có cắt tỉa (`crates/vanta-workload/src/linearizability.rs`,
 Wing-Gong + nhớ trạng thái `(mask, giá trị)`, khoảng `n * 2^c` trạng thái, `n <= 64`, quá ngân sách thì `GaveUp` = fail chứ không im lặng
 pass; op ghi không biết kết quả được phép có hoặc không hiệu lực). Liveness: sau heal mọi op của client phải xong. Bản đúng: `register`.
 
@@ -143,7 +143,7 @@ Trace (`vsim repro --trace`), mỗi bug một seed fail, xác nhận cơ chế:
 
 Phép đo độ nhạy thật của sim, tránh tinh chỉnh vòng tròn. Mô hình lỗi đã đóng băng; hai bug dưới đây được viết và mô tả TRƯỚC khi chạy
 bất kỳ seed nào, và không được sửa sau lần đo đầu. Không chỉnh sim, fault, swarm, checker, tham số workload để bắt chúng. Mỗi bug là
-bản sao của workload gốc (`crates/vanta-toy/src/hidden_log.rs`, `hidden_register.rs`; không sửa `durablelog.rs`, `register.rs`) với đúng
+bản sao của workload gốc (`crates/vanta-workload/src/hidden_log.rs`, `hidden_register.rs`; không sửa `durablelog.rs`, `register.rs`) với đúng
 một lệch, đăng ký `golden = false`, không vào `scripts/ci.sh`. Mục tiêu tham chiếu của plan: bắt >= 50% bug giữ kín (không phải cổng cứng).
 
 | Workload | Miền fault | Bug (viết trước khi đo) | Tương tác fault dự kiến |

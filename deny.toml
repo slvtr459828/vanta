@@ -21,7 +21,7 @@ allow = [
   { crate = "vanta-rt-real", reason = "workspace" },
   { crate = "vanta-sim", reason = "workspace" },
   { crate = "vanta-sim-run", reason = "workspace" },
-  { crate = "vanta-toy", reason = "workspace" },
+  { crate = "vanta-workload", reason = "workspace" },
   # ngoài
   { crate = "io-uring", reason = "backend thật, chỉ vanta-rt-real; phase 04" },
   { crate = "libc", reason = "backend thật, chỉ vanta-rt-real (io-uring kéo theo)" },

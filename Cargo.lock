@@ -66,11 +66,11 @@ dependencies = [
  "vanta-rt",
  "vanta-rt-real",
  "vanta-sim",
- "vanta-toy",
+ "vanta-workload",
 ]
 
 [[package]]
-name = "vanta-toy"
+name = "vanta-workload"
 version = "0.0.0"
 dependencies = [
  "vanta-rt",

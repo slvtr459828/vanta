@@ -1,4 +1,4 @@
-//! Kiểu dữ liệu thuần của sim, biên dịch ở MỌI cấu hình (kể cả không-sim) để crate lõi `vanta-sim`/`vanta-toy`
+//! Kiểu dữ liệu thuần của sim, biên dịch ở MỌI cấu hình (kể cả không-sim) để crate lõi `vanta-sim`/`vanta-workload`
 //! (không được chứa `cfg(vanta_sim)`) vẫn build được ở bản thường. Hành vi nằm ở `sim/` (chỉ `--cfg vanta_sim`); ở bản
 //! không-sim, `vanta_rt::sim` là stub panic (`sim_stub.rs`).
 use vanta_io::MachineId;
