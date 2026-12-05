@@ -44,7 +44,7 @@ step "codec-fuzz: 10^4 seed (ADR-0013 D2: decode là hàm toàn phần, panic ho
 "$VSIM" run --workload codec-fuzz --seeds 0..10000
 step "codec-fuzz-kv: 10^4 seed (mọi message của đường transaction M1: decode toàn phần, roundtrip, cắt cụt, byte thừa)"
 "$VSIM" run --workload codec-fuzz-kv --seeds 0..10000
-step "kv-random: 10^4 seed, fault on (đường commit M1 + barrier; ghi mù/chỉ đọc; checker witness của phase 03b)"
+step "kv-random: 10^4 seed, fault on (đường commit M1 + resolver + barrier; ghi mù, chỉ đọc, đọc-ghi tranh chấp; checker witness)"
 "$VSIM" run --workload kv-random --seeds 0..10000
 step "determinism: 200 seed, lần chạy thứ hai ở process mới (env sạch, -j khác)"
 "$VSIM" determinism --workload smoke --seeds 0..200
