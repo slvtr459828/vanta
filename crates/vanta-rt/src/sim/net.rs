@@ -3,6 +3,7 @@
 //! Mỗi kết nối là hai `Endpoint` (một mỗi đầu) trong `Net`. Mỗi chiều có thứ tự: thời điểm giao của tin sau không
 //! bao giờ trước tin trước (`last_deliver`); hoà thời điểm thì timer `Backend` giao theo `seq` (FIFO).
 //! Backpressure: `used` (byte đã gửi mà peer chưa `recv`) bị chặn bởi `SEND_BUF_BYTES`.
+//! Ranh giới `recv` do fault `Rechunk` quyết định lúc gói tới nơi (`apply` -> `rechunk`): thứ tự byte luôn giữ.
 //! Partition (tính lúc gói TỚI NƠI): gói bị giữ trong `Net::parked` theo từng endpoint gửi, giao theo thứ tự ngay
 //! khi heal (`release_healed`); gói tới sau một gói đang bị giữ cũng bị giữ, để không vượt mặt nó.
 use std::collections::{BTreeMap, VecDeque};
@@ -377,7 +378,8 @@ impl Conn {
         }
     }
 
-    /// Nhận một khúc dữ liệu (sim giữ nguyên ranh giới tin gửi; code KHÔNG được dựa vào điều đó).
+    /// Nhận một khúc dữ liệu. Ranh giới khúc KHÔNG phải ranh giới tin gửi: sim chia/gộp khúc theo seed (fault `Rechunk`),
+    /// TCP thật thì tuỳ ý. Framing là việc của tầng trên (`vanta_io::frame::FrameReader`).
     #[track_caller]
     pub fn recv(&self) -> impl Future<Output = IoResult<IoBuf>> {
         let (ep, loc) = (self.ep, Location::caller());
@@ -528,19 +530,26 @@ fn apply(e: &Executor, from_ep: u64, to_ep: u64, payload: Payload) {
     {
         let mut w = e.bk().borrow_mut();
         match payload {
-            Payload::Data(buf) => match w.net.eps.get_mut(&to_ep) {
-                Some(t) => {
-                    t.recv_q.push_back(buf);
-                    wake.extend(t.recv_waker.take());
-                }
-                None => {
-                    // Đầu kia đã đóng: bỏ gói, trả tín dụng để bên gửi không kẹt.
-                    if let Some(x) = w.net.eps.get_mut(&from_ep) {
-                        x.used = x.used.saturating_sub(buf.len());
-                        wake.append(&mut x.send_wakers);
+            Payload::Data(buf) => {
+                let ppm = w.faults.rechunk();
+                match w.net.eps.get_mut(&to_ep) {
+                    Some(t) => {
+                        if faults::roll(e, Stream::Net, ppm) {
+                            rechunk(e, t, buf, to_ep);
+                        } else {
+                            t.recv_q.push_back(buf);
+                        }
+                        wake.extend(t.recv_waker.take());
+                    }
+                    None => {
+                        // Đầu kia đã đóng: bỏ gói, trả tín dụng để bên gửi không kẹt.
+                        if let Some(x) = w.net.eps.get_mut(&from_ep) {
+                            x.used = x.used.saturating_sub(buf.len());
+                            wake.append(&mut x.send_wakers);
+                        }
                     }
                 }
-            },
+            }
             Payload::Fin => {
                 if let Some(t) = w.net.eps.get_mut(&to_ep) {
                     if t.remote == Remote::Open {
@@ -562,6 +571,46 @@ fn apply(e: &Executor, from_ep: u64, to_ep: u64, payload: Payload) {
     for x in wake {
         x.wake();
     }
+}
+
+/// Fault `Rechunk`: đưa `buf` vào `recv_q` của `t` với ranh giới khác, GIỮ NGUYÊN thứ tự và nội dung byte (TCP không
+/// bảo đảm ranh giới, `docs/net-contract.md` mục 5). Hai chế độ, chọn bằng một lần rút từ `Stream::Net`:
+/// - gộp: nối mọi khúc đang chờ với `buf` thành một khúc (chỉ khi `recv_q` không rỗng);
+/// - chia: cắt `buf` thành 2..=4 khúc có độ dài >= 1 ở các điểm ngẫu nhiên (cần `buf.len() >= 2`).
+///
+/// Không đổi được gì (gộp mà hàng đợi rỗng và `buf` 1 byte) thì đẩy nguyên và không đếm. Tín dụng gửi tính theo byte
+/// (`used`), trả lại theo độ dài từng khúc lúc `recv`, nên tổng không đổi.
+fn rechunk(e: &Executor, t: &mut Endpoint, buf: IoBuf, ep: u64) {
+    let coalesce = e.with_rng(Stream::Net, |r| r.below(2)) == 1;
+    if coalesce && !t.recv_q.is_empty() {
+        let total = t.recv_q.iter().map(|b| b.len()).sum::<usize>() + buf.len();
+        let mut merged = IoBuf::zeroed(total);
+        let mut at = 0;
+        for b in t.recv_q.drain(..).chain([buf]) {
+            merged[at..at + b.len()].copy_from_slice(&b);
+            at += b.len();
+        }
+        t.recv_q.push_back(merged);
+        faults::fault(e, FaultKind::Rechunk, ep, 0);
+        return;
+    }
+    let n = buf.len();
+    if n < 2 {
+        t.recv_q.push_back(buf);
+        return;
+    }
+    let max_pieces = n.min(4) as u64;
+    let pieces = 2 + e.with_rng(Stream::Net, |r| r.below(max_pieces - 1)) as usize;
+    let mut at = 0;
+    for left in (1..pieces).rev() {
+        // Chừa >= 1 byte cho mỗi khúc còn lại.
+        let room = (n - at - left) as u64;
+        let take = 1 + e.with_rng(Stream::Net, |r| r.below(room)) as usize;
+        t.recv_q.push_back(IoBuf::from_slice(&buf[at..at + take]));
+        at += take;
+    }
+    t.recv_q.push_back(IoBuf::from_slice(&buf[at..]));
+    faults::fault(e, FaultKind::Rechunk, ep, pieces as u64);
 }
 
 /// Heal: giao NGAY, theo thứ tự gửi, mọi gói đang bị giữ mà đường đã thông; hẹn lại các `connect` đang chờ mà

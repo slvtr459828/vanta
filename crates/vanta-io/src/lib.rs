@@ -1,4 +1,5 @@
 //! Kiểu dùng chung của bề mặt I/O: `IoBuf`, `IoError`, `Addr`. Không có logic I/O, không `cfg(vanta_sim)`.
+//! Cùng chỗ (ADR-0013 D3, chỉ là byte): `codec` (LE), `crc32c` (vô hướng), `frame` (frame trên dây + `FrameReader`).
 //!
 //! Vì sao là một crate riêng: `vanta-rt` dưới sim không được link `vanta-rt-real`, còn `vanta-rt-real` không được
 //! phụ thuộc `vanta-rt` (docs/guardrails.md). Kiểu xuất hiện trong chữ ký của cả hai backend phải nằm ở chỗ cả

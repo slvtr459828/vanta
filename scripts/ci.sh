@@ -31,11 +31,11 @@ step "smoke: 10^3 seed, fault on, coverage gate"
 step "smoke: 10^3 seed, fault off (lần chạy sạch, hiệu chỉnh heal)"
 "$VSIM" run --workload smoke --seeds 0..1000 --faults off >/dev/null
 # PrimaryBackupRegister (phase 07B): 10^4 seed bản đúng phải sạch. Workload không dùng đĩa nên --min-fault-hits (áp cho cả
-# 15 loại) không dùng được: tự kiểm >= 100 lần chạm ở 10^4 cho đúng các loại mà nó chạm. Điểm await có crash đo được 10 (APPLY/READ là sleep có nhãn).
+# 16 loại) không dùng được: tự kiểm >= 100 lần chạm ở 10^4 cho đúng các loại mà nó chạm. Điểm await có crash đo được 10 (APPLY/READ là sleep có nhãn).
 step "register: 10^4 seed bản đúng, fault on, coverage gate"
 REG_OUT=$("$VSIM" run --workload register --seeds 0..10000 --min-crash-sites 10)
 echo "$REG_OUT" | sed -n '1,3p'
-for k in machine_crash process_crash latency_tail conn_drop partition_sym partition_asym heal partition_blocked silent_peer_death; do
+for k in machine_crash process_crash latency_tail conn_drop partition_sym partition_asym heal partition_blocked silent_peer_death rechunk; do
   echo "$REG_OUT" | awk -v k="$k" '$1==k && $2>=100 {ok=1} END {exit !ok}' || { echo "FAIL: register chạm $k < 100 lần"; exit 1; }
 done
 step "durablelog: 10^4 seed sạch, fault on, coverage gate (N=100 mọi fault kind, >=10 điểm crash)"

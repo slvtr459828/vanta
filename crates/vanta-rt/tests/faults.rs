@@ -494,6 +494,88 @@ fn long_tail_latency_on_the_wire_keeps_connection_order() {
     });
 }
 
+/// Chia/gộp khúc chỉ đổi ranh giới `recv`: dòng byte nhận được bằng đúng dòng byte đã gửi, và cả hai chế độ đều xảy ra.
+#[test]
+fn rechunk_keeps_the_byte_stream_and_changes_the_boundaries() {
+    const MSGS: u8 = 100;
+    const LEN: usize = 40;
+    let (mut splits, mut merges) = (0, 0);
+    for seed in 0..20 {
+        let chunks = run_cfg(seed, Config::default(), async {
+            sim::set_faults(FaultConfig {
+                rechunk_ppm: 500_000,
+                ..on_cfg()
+            })
+            .unwrap();
+            let (m1, p1, _, p2) = two_machines();
+            let srv = on(p1, async {
+                let c = net::listen(5).unwrap().accept().await.unwrap();
+                // Chậm đọc để `recv_q` có thời gian dồn lại (cho chế độ gộp).
+                sleep(Duration::from_millis(5)).await;
+                let mut chunks = Vec::new();
+                let mut got = 0;
+                while got < usize::from(MSGS) * LEN {
+                    let b = c.recv().await.unwrap();
+                    got += b.len();
+                    chunks.push(b.to_vec());
+                }
+                chunks
+            });
+            drop(on(p2, async move {
+                let c = net::connect((m1, 5)).await.unwrap();
+                for i in 0..MSGS {
+                    c.send(pat(LEN, i)).await.0.unwrap();
+                }
+                sleep(Duration::from_secs(1)).await;
+            }));
+            srv.await.unwrap()
+        })
+        .value;
+        let stream: Vec<u8> = chunks.concat();
+        let want: Vec<u8> = (0..MSGS).flat_map(|i| vec![i; LEN]).collect();
+        assert_eq!(stream, want, "seed {seed}: byte bị đổi thứ tự hoặc mất");
+        splits += chunks
+            .iter()
+            .filter(|c| c.len() % LEN != 0 || c.len() < LEN)
+            .count();
+        merges += chunks.iter().filter(|c| c.len() > LEN).count();
+    }
+    assert!(splits > 0 && merges > 0, "splits={splits} merges={merges}");
+}
+
+#[test]
+fn rechunk_is_off_when_disabled_or_zero() {
+    for cfg in [
+        FaultConfig {
+            rechunk_ppm: 1_000_000,
+            ..FaultConfig::none()
+        },
+        on_cfg(),
+    ] {
+        run_cfg(1, Config::default(), async move {
+            sim::set_faults(cfg).unwrap();
+            let (m1, p1, _, p2) = two_machines();
+            let srv = on(p1, async {
+                let c = net::listen(5).unwrap().accept().await.unwrap();
+                let mut lens = Vec::new();
+                for _ in 0..20 {
+                    lens.push(c.recv().await.unwrap().len());
+                }
+                lens
+            });
+            drop(on(p2, async move {
+                let c = net::connect((m1, 5)).await.unwrap();
+                for _ in 0..20 {
+                    c.send(pat(40, 1)).await.0.unwrap();
+                }
+                sleep(Duration::from_secs(1)).await;
+            }));
+            assert_eq!(srv.await.unwrap(), vec![40; 20]);
+            assert_eq!(count(FaultKind::Rechunk), 0);
+        });
+    }
+}
+
 #[test]
 fn connection_drop_resets_both_ends() {
     run_cfg(1, Config::default(), async {
@@ -941,6 +1023,7 @@ fn heavy_cfg() -> FaultConfig {
         zombie_delay_max: Duration::from_millis(5),
         tail_ppm: 100_000,
         conn_drop_ppm: 20_000,
+        rechunk_ppm: 300_000,
         buggify_site_ppm: 500_000,
         buggify_fire_ppm: 250_000,
         crash_machine_every: Duration::from_millis(40),

@@ -22,10 +22,10 @@ fn correct_register_is_clean() {
 /// thì test đỏ, nghĩa là thay đổi sim/fault/workload đã làm đổi tần suất bắt và cần đo lại.
 const BUGS: [(&str, u64, bool); 5] = [
     ("register-b6", 27, true),
-    ("register-b7", 32, true),
+    ("register-b7", 72, true),
     ("register-b8", 0, false),
-    ("register-b9", 794, true),
-    ("register-c2", 7186, true),
+    ("register-b9", 454, true),
+    ("register-c2", 5300, true),
 ];
 
 #[test]

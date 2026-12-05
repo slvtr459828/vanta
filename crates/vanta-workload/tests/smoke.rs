@@ -103,7 +103,7 @@ fn every_fault_kind_is_reachable_through_swarm() {
     if !SIM_BACKEND {
         return;
     }
-    let mut total = [0u64; 15];
+    let mut total = [0u64; vanta_rt::sim::FAULT_KINDS];
     let (mut buggify_sites, mut crash_sites) = (0, std::collections::BTreeSet::new());
     for seed in 0..600 {
         let r = run("smoke", seed, &Opts::default());

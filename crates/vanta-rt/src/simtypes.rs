@@ -63,6 +63,9 @@ pub struct FaultConfig {
     pub tail_ppm: u32,
     /// Xác suất mỗi `send` làm kết nối bị reset (cả hai đầu thấy `Reset`, tin đó mất).
     pub conn_drop_ppm: u32,
+    /// Xác suất một gói dữ liệu tới nơi bị chia thành nhiều khúc, hoặc gộp với các khúc đang chờ trong `recv_q`
+    /// (giữ thứ tự byte). Không bao giờ mất, lặp hay đảo byte: chỉ đổi ranh giới `recv`, như TCP.
+    pub rechunk_ppm: u32,
 
     // ---- buggify
     /// Xác suất một điểm `buggify!()` được BẬT trong seed (quyết định ở lần chạm đầu tiên).
@@ -95,6 +98,7 @@ impl FaultConfig {
             zombie_delay_max: Duration::ZERO,
             tail_ppm: 0,
             conn_drop_ppm: 0,
+            rechunk_ppm: 0,
             buggify_site_ppm: 0,
             buggify_fire_ppm: 0,
             crash_machine_every: Duration::ZERO,
@@ -115,6 +119,10 @@ impl FaultConfig {
     pub(crate) fn conn_drop(&self) -> u32 {
         if self.enabled { self.conn_drop_ppm } else { 0 }
     }
+    #[cfg_attr(not(vanta_sim), allow(dead_code, reason = "chỉ sim đọc"))]
+    pub(crate) fn rechunk(&self) -> u32 {
+        if self.enabled { self.rechunk_ppm } else { 0 }
+    }
 }
 
 impl Default for FaultConfig {
@@ -125,7 +133,7 @@ impl Default for FaultConfig {
 
 // ---------------------------------------------------------------- bộ đếm
 
-pub const FAULT_KINDS: usize = 15;
+pub const FAULT_KINDS: usize = 16;
 
 /// Loại sự kiện fault, để đếm coverage. Một dòng của bảng M0 trong `docs/fault-model.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +163,9 @@ pub enum FaultKind {
     PartitionBlocked,
     /// Một đầu socket biến mất im lặng vì máy mất điện, peer còn sống không nhận gì.
     SilentPeerDeath,
+    /// Một gói dữ liệu bị chia thành nhiều khúc hoặc gộp với khúc đang chờ trong `recv_q` (chỉ đổi ranh giới `recv`).
+    /// Thêm ở CUỐI: không đổi chỉ số các loại cũ.
+    Rechunk,
 }
 
 impl FaultKind {
@@ -174,6 +185,7 @@ impl FaultKind {
         FaultKind::Heal,
         FaultKind::PartitionBlocked,
         FaultKind::SilentPeerDeath,
+        FaultKind::Rechunk,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -192,6 +204,7 @@ impl FaultKind {
             FaultKind::Heal => "heal",
             FaultKind::PartitionBlocked => "partition_blocked",
             FaultKind::SilentPeerDeath => "silent_peer_death",
+            FaultKind::Rechunk => "rechunk",
         }
     }
 }

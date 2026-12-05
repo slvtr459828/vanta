@@ -136,6 +136,12 @@ pub fn swarm(seed: u64, window: Duration) -> FaultConfig {
         };
     }
 
+    // 12: chia/gộp khúc `recv` (nhóm thêm sau M0: ở CUỐI để không đổi tham số các nhóm cũ)
+    let mut r = Rng::new(seed, 12);
+    if r.pct(50) {
+        f.rechunk_ppm = ppm(&mut r, 50_000, 800_000);
+    }
+
     f.enabled = any_on(&f);
     f
 }
@@ -150,6 +156,7 @@ fn any_on(f: &FaultConfig) -> bool {
         || f.zombie_ppm > 0
         || f.tail_ppm > 0
         || f.conn_drop_ppm > 0
+        || f.rechunk_ppm > 0
         || f.buggify_site_ppm > 0
         || f.crash_machine_every.as_nanos() > 0
         || f.crash_process_every.as_nanos() > 0
@@ -195,6 +202,9 @@ pub fn disable(f: &mut FaultConfig, kinds: &[FaultKind]) {
     }
     if has(FaultKind::ConnDrop) {
         f.conn_drop_ppm = 0;
+    }
+    if has(FaultKind::Rechunk) {
+        f.rechunk_ppm = 0;
     }
     let (sym, asym) = (has(FaultKind::PartitionSym), has(FaultKind::PartitionAsym));
     if (sym && asym) || has(FaultKind::Heal) || has(FaultKind::PartitionBlocked) {
@@ -254,7 +264,7 @@ mod tests {
     #[test]
     fn each_fault_is_on_in_a_reasonable_fraction() {
         let n = 2000u32;
-        let mut on = [0u32; 12];
+        let mut on = [0u32; 13];
         let mut enabled = 0;
         for s in 0..u64::from(n) {
             let f = swarm(s, W);
@@ -272,6 +282,7 @@ mod tests {
                 f.crash_machine_every.as_nanos() > 0,
                 f.crash_process_every.as_nanos() > 0,
                 f.partition_every.as_nanos() > 0,
+                f.rechunk_ppm > 0,
             ];
             for (c, b) in on.iter_mut().zip(flags) {
                 *c += u32::from(b);

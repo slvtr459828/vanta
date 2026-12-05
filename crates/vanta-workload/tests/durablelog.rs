@@ -25,14 +25,14 @@ fn correct_durablelog_is_clean() {
 /// (workload, seed đầu tiên fail đo ở 10^4 seed; C1 ở 10^5). Nếu bug thôi bị bắt ở seed đó thì test đỏ: thay đổi
 /// sim/fault/workload đã làm đổi tần suất bắt và cần đo lại.
 const BUGS: [(&str, u64); 8] = [
-    ("durablelog-b1", 5),
-    ("durablelog-b2", 22),
-    ("durablelog-b3", 54),
-    ("durablelog-b4", 426),
+    ("durablelog-b1", 3),
+    ("durablelog-b2", 5),
+    ("durablelog-b3", 28),
+    ("durablelog-b4", 519),
     ("durablelog-b5", 3),
-    ("durablelog-b10", 5),
+    ("durablelog-b10", 3),
     ("durablelog-b11", 316),
-    ("durablelog-c1", 4187),
+    ("durablelog-c1", 728),
 ];
 
 #[test]
