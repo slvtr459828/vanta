@@ -160,9 +160,9 @@ impl Workload for KvWriteSkew {
     type History = History;
     const NAME: &'static str = "kv-write-skew";
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
-    // Hiệu chỉnh từ `vsim run --workload kv-write-skew --faults off` (`heal_max` ≈ 390 ms ở 300 seed: chỉ ~45% transaction
-    // commit nên mỗi slot cần nhiều lượt hơn `kv-bank` để có một commit mới).
-    const HEAL_BASE: Duration = Duration::from_millis(400);
+    // Hiệu chỉnh từ `vsim run --workload kv-write-skew --faults off` (`heal_max` = 603 ms ở 10^4 seed: chỉ ~45% transaction
+    // commit nên mỗi slot cần nhiều lượt hơn `kv-bank` để có một commit mới; 300 seed chỉ cho 390 ms, đuôi dài hơn nhiều).
+    const HEAL_BASE: Duration = Duration::from_millis(620);
 
     async fn run(ctx: Ctx) -> History {
         run_kv::<Self>(ctx, vanta_kv::BugFlags::default()).await

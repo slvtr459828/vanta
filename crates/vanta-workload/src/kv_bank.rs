@@ -203,8 +203,8 @@ impl Workload for KvBank {
     type History = History;
     const NAME: &'static str = "kv-bank";
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
-    // Hiệu chỉnh từ `vsim run --workload kv-bank --faults off` (`heal_max` ≈ 255 ms ở 200 seed).
-    const HEAL_BASE: Duration = Duration::from_millis(260);
+    // Hiệu chỉnh từ `vsim run --workload kv-bank --faults off` (`heal_max` = 298 ms ở 10^4 seed).
+    const HEAL_BASE: Duration = Duration::from_millis(310);
 
     async fn run(ctx: Ctx) -> History {
         run_kv::<Self>(ctx, vanta_kv::BugFlags::default()).await

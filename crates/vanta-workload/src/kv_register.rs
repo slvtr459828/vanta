@@ -161,7 +161,7 @@ impl Workload for KvRegister {
     type History = History;
     const NAME: &'static str = "kv-register";
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
-    // Hiệu chỉnh từ `vsim run --workload kv-register --faults off` (`heal_max` ≈ 415 ms ở 2000 seed).
+    // Hiệu chỉnh từ `vsim run --workload kv-register --faults off` (`heal_max` = 415 ms ở 10^4 seed).
     const HEAL_BASE: Duration = Duration::from_millis(450);
 
     async fn run(ctx: Ctx) -> History {
