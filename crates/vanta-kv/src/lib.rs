@@ -53,6 +53,8 @@ pub struct BugFlags {
     /// đuổi kịp và bỏ chờ `applied >= rv`. Lộ khi cả hai: storage đã restart VÀ một cú cắt khiến log im (proxy↔log, hoặc
     /// proxy↔resolver), rồi ack đầu tiên sau khi hết cắt đua với vòng kéo của storage. Như K9, chỉ áp cho incarnation sau restart.
     pub c1: bool,
+    /// Đột biến giữ kín (phase 06c). Không mô tả ở đây; xem `docs/bug-catalog.md` mục "Bug giữ kín" cho số đo.
+    pub h3: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition

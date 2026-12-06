@@ -40,6 +40,8 @@ const SLEEPY_UNTIL: u64 = 3_500_000_000;
 pub const OK: u8 = 0;
 pub const K7: u8 = 1;
 pub const K10: u8 = 2;
+/// Bug giữ kín (phase 06c), xem `docs/bug-catalog.md` mục "Bug giữ kín".
+pub const H3: u8 = 3;
 
 /// `BUG` chọn bản đúng (`kv-bank`) hoặc fixture đột biến CỐ Ý fail: `K7` (resolver không trả `TooOld`), `K10` (client retry
 /// commit sau `Unknown`).
@@ -211,6 +213,7 @@ impl<const BUG: u8> Workload for KvBank<BUG> {
         OK => "kv-bank",
         K7 => "kv-k7",
         K10 => "kv-k10",
+        H3 => "hidden-3-bank",
         _ => "kv-bank-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
@@ -221,6 +224,7 @@ impl<const BUG: u8> Workload for KvBank<BUG> {
         let bugs = vanta_kv::BugFlags {
             k7: BUG == K7,
             k10: BUG == K10,
+            h3: BUG == H3,
             ..vanta_kv::BugFlags::default()
         };
         run_kv::<Self>(ctx, bugs).await

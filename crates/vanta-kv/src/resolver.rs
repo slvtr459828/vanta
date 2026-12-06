@@ -103,6 +103,14 @@ impl StepMap {
         }
         // Giá trị tại `end` phải đọc TRƯỚC khi xoá biên trong (b, e): có thể nó đến từ một biên sắp bị xoá.
         let at_end = self.at(&r.end);
+        self.insert_with(r, v, at_end);
+    }
+
+    /// `insert` với giá trị tại `r.end` do người gọi đã đọc trước (`at_end`).
+    fn insert_with(&mut self, r: &KeyRange, v: Version, at_end: Version) {
+        if r.is_empty() {
+            return;
+        }
         self.steps
             .extract_if(
                 (Bound::Excluded(&r.begin), Bound::Excluded(&r.end)),
@@ -160,6 +168,15 @@ impl Resolver {
         }
     }
 
+    fn put(&mut self, w: &KeyRange, v: Version) {
+        if self.bugs.h3 {
+            let at_end = self.map.at(&w.begin);
+            self.map.insert_with(w, v, at_end);
+        } else {
+            self.map.insert(w, v);
+        }
+    }
+
     /// Decision của từng transaction của batch `(prev, v)`, hoặc `None` nếu batch bị từ chối (xem đầu file).
     pub fn resolve(
         &mut self,
@@ -191,7 +208,7 @@ impl Resolver {
                     if self.bugs.k2 {
                         deferred.extend(&t.writes);
                     } else {
-                        t.writes.iter().for_each(|w| self.map.insert(w, v));
+                        t.writes.iter().for_each(|w| self.put(w, v));
                     }
                     Decision::Accepted
                 }
@@ -583,5 +600,24 @@ mod tests {
             resolve(&mut r, far, far + 1, vec![rd]),
             [Decision::Conflict]
         );
+    }
+
+    /// Cờ `h3` làm bản đúng và bản đột biến cho quyết định khác nhau ở ít nhất một lịch (cờ không được là no-op).
+    #[test]
+    fn h3_flag_changes_a_verdict() {
+        let run = |bugs| {
+            let mut r = Resolver::new(bugs);
+            let a = resolve(&mut r, 0, 10, vec![txn(0, &[], &[rng("m", "p")])]);
+            let b = resolve(&mut r, 10, 20, vec![txn(0, &[], &[rng("a", "n")])]);
+            let c = resolve(&mut r, 20, 30, vec![txn(5, &[rng("o", "p")], &[])]);
+            [a, b, c].concat()
+        };
+        let ok = run(BugFlags::default());
+        assert_eq!(ok[2], Decision::Conflict);
+        let h3 = run(BugFlags {
+            h3: true,
+            ..BugFlags::default()
+        });
+        assert_eq!(h3[2], Decision::Accepted);
     }
 }

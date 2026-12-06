@@ -21,7 +21,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 37] = [
+pub static WORKLOADS: [Entry; 39] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -72,6 +72,9 @@ pub static WORKLOADS: [Entry; 37] = [
     // Bug giữ kín (phase 07): chỉ đo độ nhạy, không vào CI.
     Entry::of::<hidden_log::HiddenLog<0>>(false),
     Entry::of::<hidden_register::HiddenRegister<{ hidden_register::H2 }>>(false),
+    // Bug giữ kín của M1 (phase 06c): cùng một đột biến, đo trên `kv-random` và `kv-bank`. Không golden, không vào CI.
+    Entry::of::<kv_random::KvRandom<{ kv_random::H3 }>>(false),
+    Entry::of::<kv_bank::KvBank<{ kv_bank::H3 }>>(false),
 ];
 
 pub fn find(name: &str) -> Option<&'static Entry> {

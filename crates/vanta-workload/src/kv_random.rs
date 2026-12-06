@@ -42,6 +42,8 @@ pub const K6: u8 = 7;
 pub const K8: u8 = 8;
 pub const K9: u8 = 9;
 pub const C1: u8 = 10;
+/// Bug giữ kín (phase 06c), xem `docs/bug-catalog.md` mục "Bug giữ kín".
+pub const H3: u8 = 11;
 
 /// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
 pub struct KvRandom<const BUG: u8>;
@@ -133,6 +135,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         K8 => "kv-k8",
         K9 => "kv-k9",
         C1 => "kv-c1",
+        H3 => "hidden-3",
         _ => "kv-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
@@ -152,6 +155,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             k8: BUG == K8,
             k9: BUG == K9,
             c1: BUG == C1,
+            h3: BUG == H3,
             ..BugFlags::default()
         };
         run_kv::<Self>(ctx, bugs).await
