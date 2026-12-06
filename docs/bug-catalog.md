@@ -184,6 +184,7 @@ một lệch, đăng ký `golden = false`, không vào `scripts/ci.sh`. Mục ti
 |---|---|---|---|
 | `hidden-1` | đĩa | `rec_crc` không băm trường `id` của record (chỉ `len`, `epoch`, `gi`, payload): kiểu lỗi người thêm trường sau và quên đưa vào checksum. Trường `id` nằm ngoài sự bảo vệ của crc; payload thì vẫn được bảo vệ. | `BitFlip` trúng 8 byte `id` của một record đã bền vững; recovery nhận record với `id` sai (crc vẫn khớp), checker thấy payload không khớp payload chuẩn của `id` đó (kiểm toàn vẹn, luôn bật kể cả khi có bitflip). Xé write không đủ (id nằm cùng sector đầu với magic/len/crc). Dự đoán: hiếm, vì cần lật bit đúng 8 trong ~1.7 KiB trung bình mỗi record. |
 | `hidden-2` | mạng | Primary giữ lại kết nối peer khi chờ ACK quá `T_ACK` (đỡ tốn một lần connect) và khớp ACK chỉ theo epoch, không theo `seq`. ACK trễ của push cũ nằm trên kết nối, bị đọc như ACK của push kế tiếp. | `LatencyTail` trên đường B->A làm ACK về sau `T_ACK` (2 ms) + một ghi kế tiếp trên cùng kết nối được "ack" bằng ACK cũ trong khi push mới chưa tới B (partition A->B hoặc rớt kết nối hoặc crash A ngay sau) + failover sang B: ghi đã ack bị mất, không tuyến tính hoá được. Cần 2-3 fault đúng thứ tự, dự đoán hiếm. |
+| `hidden-3` | đường transaction M1 (resolver) | Giữ kín: cơ chế do phiên khác viết và chỉ người review biết, không ghi trong repo. Cờ tắt thì bản đúng không đổi digest. | Không có dự đoán: fixture chỉ đo, không viết kỳ vọng trước. |
 
 Kết quả đo (`vsim run --workload <tên> --seeds 0..100000 -j 8`, release, `--cfg vanta_sim`, không sửa bug sau đó). Đo lần đầu ở M0: 8 và 20305 seed (sửa framing giữ nguyên hai số này). Số trong bảng là đo lại SAU phase 02 của M1 (framing sửa, `Rechunk` bật). Bản M0 của bảng này ghi median/p95 của `hidden-1` là ~87000/~375000, sai 10 lần (8/10^5 cho median ~8700, p95 ~37500); số dưới đã tính lại đúng.
 
@@ -191,6 +192,8 @@ Kết quả đo (`vsim run --workload <tên> --seeds 0..100000 -j 8`, release, `
 |---|---|---|---|---|---|
 | `hidden-1` | 10 / 10^5 | 0.010% (median ~6900 seed, p95 ~30000) | 20295 | safety (10/10): "corrupt record (id ...) read out" | cùng verdict (`vsim repro`, seed 20295) |
 | `hidden-2` | 20306 / 10^5 | 20.3%: safety 2339 (2.34%), liveness 17967 (17.97%) | 0 (liveness); safety đầu: 6 | safety "not linearizable" + liveness "op(s) unfinished within T after heal" | cùng verdict (`vsim repro`, seed 6) |
+| `hidden-3` (trên `kv-random`) | 18638 / 10^5 | 18,64% (median ~3,7 seed, p95 ~16 seed) | 0 | safety (18638/18638); không liveness, không panic | cùng verdict (`vsim repro`) |
+| `hidden-3-bank` (trên `kv-bank`) | 0 / 10^5 | 0% (khoảng tin cậy 95% trên: ~3·10^-5, quy tắc ba) | - | - | - |
 
 Kết luận: 2/2 bug bị bắt trong 10^5 seed (mục tiêu tham chiếu >= 50%: đạt), nhưng độ nhạy lệch xa dự đoán ở cả hai chiều.
 - `hidden-1`: bắt đúng cơ chế dự kiến (8 byte `id` trong ~1.7 KiB, cần `BitFlip` trúng đúng chỗ; mọi seed fail đều có bit_flip), nhưng chỉ 10 seed/10^5 (8 ở M0).
@@ -201,6 +204,10 @@ Kết luận: 2/2 bug bị bắt trong 10^5 seed (mục tiêu tham chiếu >= 50
   bug kiểu "ack nhầm theo kết nối" rất dễ. 18% liveness là hệ quả thứ hai của cùng bug (suy luận, chưa trace): kết nối giữ lại tới peer chết im lặng không
   bao giờ lỗi (không RST) nên primary không connect lại sau khi peer restart, và mọi push sau đó timeout.
 - Cả hai ghi nhận trên bản sao tại thời điểm viết; điểm crash của register nếu đổi ở `register.rs` không áp cho `hidden_register.rs`.
+- `hidden-3` (phase 06c, SEED_EPOCH 11, `--seeds 0..100000 -j 8`): bị bắt trên `kv-random` ở 18,64% seed (seed 0 đã fail), không bị bắt 0/10^5 trên `kv-bank`.
+  Hai workload dùng chung một cờ (`kv-random`: `hidden-3`; `kv-bank`: `hidden-3-bank`). Không sửa workload, witness, fault hay swarm để bắt nó. `kv-write-skew` và `kv-register` KHÔNG đo
+  (hai workload này không generic theo `BUG`; thêm tham số sẽ đụng workload gate). Số 0/10^5 của `kv-bank` là kết quả hợp lệ về độ phủ, không phải bằng chứng bug vô hại: nó chỉ nói rằng
+  mix transaction của `kv-bank` không đi qua điều kiện lộ. Cơ chế không ghi ở đây.
 
 ## Đường transaction M1 (phase 03b, 04, 06b)
 
