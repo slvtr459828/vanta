@@ -30,6 +30,8 @@ Plan chi tiết: `plans/261205-m0-runtime-simulator/plan.md`.
 - **KHÔNG làm:** bất cứ gì liên quan tới DB; các fault chưa có bug chứng minh (xem M2, M3).
 
 ## M1 — Đường transaction, không replicate, không recovery
+**Đã đóng 2026-12-06** — kết quả: `plans/261205-m1-duong-transaction/plan.md` mục "Kết quả exit gate M1".
+
 Plan chi tiết: `plans/261205-m1-duong-transaction/plan.md`. Ngữ cảnh đã chốt: `plans/reports/brainstorm-261205-m1-duong-transaction.md`. Đường commit: ADR-0015.
 
 - **Thành phần:** sequencer (cấp version), commit proxy (kiêm GRV, lấy read version), resolver (kiểm tra xung đột theo khoảng key, cửa sổ write gần đây nằm trong RAM), log (một bản, trong RAM), storage (MVCC trong RAM). Mỗi vai trò một bản và là **một process sim riêng**, giao tiếp qua `Net` bằng RPC framed tự viết (ADR-0011). Không phải task gọi qua channel trong một process: nếu vậy format (ADR-0013 D2) rỗng và nợ Net không trả được.

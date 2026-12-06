@@ -4,7 +4,7 @@
 - `docs/bug-catalog.md` (khuôn của M0), brainstorm M1 mục "Catalog bug M1", `plan.md` mục "Cổng ra".
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: In progress (06a xong) · Effort: 3w
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 3w
 - Thêm ba workload gate còn lại, catalog bug có cờ, bug giữ kín, chạy các gate và ghi kết quả.
 
 ## Requirements
@@ -83,4 +83,9 @@ catalog (red-team mục 8). NoResolver, K1, K3, K4, K5 đã có từ phase 03b/0
   witness kiểm abort oan (`conflict` cần writer đã commit/chờ trong cửa sổ, `too_old` cần `response − rv > WINDOW`) và
   `cv − rv ≤ WINDOW`. Cả hai kiểm là cận dưới — trade-off: không cần `v` của batch trên wire, đổi lại không bắt abort
   oan tinh vi sát biên; xét lại khi wire có `v`. Commit f5f2af2 … 28acc3f, vá review 8512603, 5fe22d6, 52e1291, 5e8d0d8.
+- **06b (Done):** K2, K6–K10, C1 có cờ + fixture, đo lại fixture cũ ở epoch 11, ablation (e599a0f, 74a192b; sửa catalog
+  theo review 3a30c3a).
+- **06c (Done):** bug giữ kín `hidden-3` (fcab506, 9a4ed92).
+- **06d (Done):** cổng ra M1 đạt hết (7393a4f + commit này); soak 10⁶ chạy trên GitHub Actions. Xem `plan.md` mục
+  "Kết quả exit gate M1".
 - Trần `vanta-workload` 8000 dòng sắp chạm: ADR-0013 K1 cấm tách crate theo số dòng ⇒ nâng trần bằng commit có lý do.

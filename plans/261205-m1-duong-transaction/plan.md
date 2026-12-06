@@ -1,7 +1,7 @@
 ---
 title: "M1 — Đường transaction (không replicate, không recovery)"
 description: "Sequencer, commit proxy (kiêm GRV), resolver, log và storage trong RAM, mỗi vai trò một process sim qua Net và RPC tự viết; API KV strict serializable; checker witness theo version; codec có khoá (ADR-0013 D2)."
-status: in-progress
+status: done
 priority: P1
 effort: 18-22w
 branch: main
@@ -30,7 +30,7 @@ Ngữ cảnh đã chốt: `../reports/brainstorm-261205-m1-duong-transaction.md`
 | 3b | Checker witness và fixture đột biến đầu tiên | Done | 2w | [phase-03b](./phase-03b-checker-witness.md) |
 | 4 | Resolver, range, `too_old` | Done | 2w | [phase-04](./phase-04-resolver.md) |
 | 5 | Fault: crash storage/client, kết quả chưa biết, liveness | Done | 2.5w | [phase-05](./phase-05-fault.md) |
-| 6 | Workload gate, catalog bug, cổng ra | In progress | 3w | [phase-06](./phase-06-workload-catalog-gate.md) |
+| 6 | Workload gate, catalog bug, cổng ra | Done | 3w | [phase-06](./phase-06-workload-catalog-gate.md) |
 
 Tổng ≈ 17w, cộng khoảng 25% dự phòng, thành 18–22w (red-team mục 15: 12–16w không đáng tin so với M0 12–15w;
 validation 1 thêm khoảng 1w để sửa framing M0).
@@ -218,14 +218,16 @@ Chạy ở commit `3280fa5` (release `--cfg vanta_sim`, máy 8 lõi dùng chung,
 
 | # | Mục cổng ra | Kết quả | Bằng chứng |
 |---|---|---|---|
-| 1 | 10⁶ seed sạch × 4 workload gate, fault bật, `--liveness-k 3` | **CHỜ CI (main thread điền)** | Soak chuyển sang GitHub Actions. Bản chạy 10⁴ seed (cờ như `scripts/ci.sh`): `kv-random` pass=10000 (1341 CPU-s), `kv-bank` pass=10000 (1920), `kv-write-skew` pass=10000 (1241), `kv-register` pass=10000 (955). |
+| 1 | 10⁶ seed sạch × 4 workload gate, fault bật, `--liveness-k 3` | ĐẠT | GitHub Actions workflow `soak` ([run](https://github.com/slvtr459828/vanta/actions/runs/47672383819), commit 46b68fd = 3280fa5 + workflow; code sim không đổi), 10 shard × 10⁵ seed/workload, runner 4 vCPU, `-j4`: `kv-random` pass=10⁶ fail=0 (16,2 CPU-h), `kv-bank` pass=10⁶ (21,1), `kv-write-skew` pass=10⁶ (16,2), `kv-register` pass=10⁶ (11,4); tổng 64,9 CPU-h, wall 1 giờ 4 phút. `kv-bank` ~95 ms/seed median trên runner. |
 | 2 | Catalog NoResolver, K1–K10 ≤ 10⁴ seed, C1 ≤ 10⁵; tỷ lệ bắt bug giữ kín | ĐẠT (chỉ đọc, không đo lại) | Mục "Đường transaction M1" của `docs/bug-catalog.md`: 12 fixture đều bắt; seed fail nhỏ nhất NoResolver, K1, K3, K4: 0, K7 144 (p 0,35%), K9 13, C1 28 (10⁵). `hidden-3`: 18638/10⁵ = 18,64% trên `kv-random` (median ~3,7 seed), 0/10⁵ trên `kv-bank` (`hidden-3-bank`). |
-| 3 | `kv-register`: witness và WGL cùng kết luận mọi seed, `GaveUp` không là pass | ĐẠT ở 10⁴ (10⁶: chờ CI) | `crates/vanta-workload/src/kv_register.rs::combine`: chỉ `Pass` khi cả hai pass, `GaveUp` và bất đồng đều là `SafetyViolation`. 10⁴ seed pass=10000. |
+| 3 | `kv-register`: witness và WGL cùng kết luận mọi seed, `GaveUp` không là pass | ĐẠT | `crates/vanta-workload/src/kv_register.rs::combine`: chỉ `Pass` khi cả hai pass, `GaveUp` và bất đồng đều là `SafetyViolation`. 10⁶ seed pass (mục 1). |
 | 4 | D2: golden byte fixture + `FORMAT_EPOCH`, decode toàn phần, fuzz xanh | ĐẠT | 22 kind (`SEQ/LOG/ST/PX/RS_*_KINDS` = 1,2,10–15,20–24,30–35,40–42) đều có `pin` trong `golden_fixture_pins_every_byte` (`crates/vanta-kv/src/msg.rs`, 24 pin, frame mang `FORMAT_EPOCH` = 1). `vsim run --workload codec-fuzz-kv --seeds 0..10000`: xanh (có trong `scripts/ci.sh`). |
 | 5 | Determinism: process mới, release và debug | ĐẠT (x86_64) | Release 10⁴ seed, process mới (env sạch, `-j` khác): `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register` đều khớp 10000/10000. Debug vs release: khớp 1000/1000 mỗi workload (10⁴ debug đắt: ~1,2–1,5 s/seed ở debug trong đo thử 100 seed, 4 workload × 10⁴ vượt xa ngân sách 2 giờ; chọn 10³). CPU-giờ: release 0,53–0,96 CPU-h/workload (tổng 2,84 CPU-h), debug 0,34–0,50 CPU-h/workload (tổng 1,7). |
-| 5b | Digest chéo aarch64 (A6) | **CHỜ CI (main thread điền)** | `scripts/ci.sh` có bước qemu (`arch-digests.sh`, 1000 seed/workload) và `cross-arch.yml` (runner arm native); cả hai chạy mọi workload không-fixture của `vsim workloads` (`awk 'NF==1'`) nên phủ 4 workload M1. Chưa chạy ở bản này. |
+| 5b | Digest chéo aarch64 (A6) | ĐẠT | `cross-arch.yml` trên 46b68fd ([run](https://github.com/slvtr459828/vanta/actions/runs/47672386080)): digest `ubuntu-24.04` == `ubuntu-24.04-arm` (`arch-digests.sh` phủ mọi workload không-fixture, gồm 4 workload M1). |
 | 6 | `golden/digests.txt`, `golden/allocs.txt` có workload M1 | ĐẠT | `vsim golden`: ok 180 digest, epoch 11; `vsim allocs`: ok 180 dòng; mỗi file có 20 dòng cho từng `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register`. |
 | 7 | Nợ Net xoá, `Rechunk` bật toàn cục, catalog M0 đo lại | ĐẠT | `docs/net-contract.md` không còn mục nợ (commit 754b14c xoá "Nợ đã biết"; mục 5 mô tả `rechunk_ppm` bật trong swarm cho mọi workload); `docs/bug-catalog.md` có mục "Chạy lại sau khi sửa framing và bật `Rechunk`" cho M0. |
 | 8 | Coverage | ĐẠT | 10⁴ seed fault bật mỗi workload: 8 loại fault của M1 chạm ≥ 5307 lần (thấp nhất `partition_asym`, `kv-random`), ngưỡng N=100. `kv-random`: 9 điểm `crash_point()` có nhãn trong source, mỗi điểm 33–200 hit (thấp nhất `client.rs:296` = 35, `storage.rs:169` = 33), ngưỡng 10. |
 
-Soak 10⁶ đã dừng ở local theo thay đổi phạm vi (xem báo cáo của phase 06d, không ghi số dở dang ở đây).
+Soak 10⁶ chạy trên GitHub Actions thay vì local: máy local dùng chung (load 8–17) cần cả ngày; repo public nên runner không tính phút, sim tất định nên kết quả runner là bằng chứng hợp lệ (seed fail thì `vsim repro` ở local).
+
+**Kết luận: M1 đóng (2026-12-06), mọi mục cổng ra ĐẠT.**
