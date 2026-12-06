@@ -51,7 +51,8 @@ K4, K5: checker có răng với nhiều loại lỗi trước khi resolver tồn
 - `golden/allocs.txt` và `golden/digests.txt` có workload M1.
 - Nợ Net đã xoá khỏi `docs/net-contract.md`; chế độ chia/gộp khúc bật toàn cục trong swarm, workload M0 đã sửa framing
   và catalog M0 đo lại.
-- Coverage: mọi fault M1 kích hoạt ≥ N lần (N như M0), ≥ 10 điểm crash có nhãn của vai trò.
+- Coverage: mọi fault M1 kích hoạt ≥ N lần (N như M0), ≥ 9 điểm crash có nhãn của vai trò, mỗi điểm ≥ 10 hit/10⁴ seed
+  (hạ từ 10 ở phase 05: không có điểm thứ 10 có nghĩa, xem `phase-05-fault.md`).
 
 ## KHÔNG làm trong M1
 - Replicate log, persist, recovery theo epoch, coordinator (→ M2).
