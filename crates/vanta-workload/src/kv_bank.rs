@@ -37,7 +37,13 @@ const BULK_KEYS: u64 = 48;
 /// Giai đoạn đầu (ns thời gian sim) mới được ngủ: `SLEEPY_UNTIL + WINDOW + 0,1 s` còn nằm trong `FAULT_WINDOW` (10 s).
 const SLEEPY_UNTIL: u64 = 3_500_000_000;
 
-pub struct KvBank;
+pub const OK: u8 = 0;
+pub const K7: u8 = 1;
+pub const K10: u8 = 2;
+
+/// `BUG` chọn bản đúng (`kv-bank`) hoặc fixture đột biến CỐ Ý fail: `K7` (resolver không trả `TooOld`), `K10` (client retry
+/// commit sau `Unknown`).
+pub struct KvBank<const BUG: u8>;
 
 fn acct(i: u64) -> Vec<u8> {
     format!("acct/{i:02}").into_bytes()
@@ -80,7 +86,7 @@ async fn transfer(
     Ok(())
 }
 
-impl Scenario for KvBank {
+impl<const BUG: u8> Scenario for KvBank<BUG> {
     type State = ();
 
     async fn setup(rec: &Recorder, px: Addr, st: Addr) {
@@ -199,15 +205,25 @@ fn bank(txns: &[Txn], log: &[Batch]) -> Result<(), String> {
     Ok(())
 }
 
-impl Workload for KvBank {
+impl<const BUG: u8> Workload for KvBank<BUG> {
     type History = History;
-    const NAME: &'static str = "kv-bank";
+    const NAME: &'static str = match BUG {
+        OK => "kv-bank",
+        K7 => "kv-k7",
+        K10 => "kv-k10",
+        _ => "kv-bank-?",
+    };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
     // Hiệu chỉnh từ `vsim run --workload kv-bank --faults off` (`heal_max` = 298 ms ở 10^4 seed).
     const HEAL_BASE: Duration = Duration::from_millis(310);
 
     async fn run(ctx: Ctx) -> History {
-        run_kv::<Self>(ctx, vanta_kv::BugFlags::default()).await
+        let bugs = vanta_kv::BugFlags {
+            k7: BUG == K7,
+            k10: BUG == K10,
+            ..vanta_kv::BugFlags::default()
+        };
+        run_kv::<Self>(ctx, bugs).await
     }
 
     fn check(h: &History) -> Verdict {

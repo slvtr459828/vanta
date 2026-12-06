@@ -176,20 +176,28 @@ impl Resolver {
             return None;
         }
         let oldest = v.saturating_sub(WINDOW);
+        // K2 (đột biến): write của transaction đứng trước chỉ vào step map sau khi cả batch đã quyết.
+        let mut deferred: Vec<&KeyRange> = Vec::new();
         let decisions: Vec<Decision> = txns
             .iter()
             .map(|t| {
-                if t.rv < oldest {
+                // K7 (đột biến): không bao giờ trả `TooOld`.
+                if t.rv < oldest && !self.bugs.k7 {
                     Decision::TooOld
                 // K1 (đột biến): bỏ kiểm read range.
                 } else if !self.bugs.k1 && t.reads.iter().any(|r| self.map.conflicts(r, t.rv)) {
                     Decision::Conflict
                 } else {
-                    t.writes.iter().for_each(|w| self.map.insert(w, v));
+                    if self.bugs.k2 {
+                        deferred.extend(&t.writes);
+                    } else {
+                        t.writes.iter().for_each(|w| self.map.insert(w, v));
+                    }
                     Decision::Accepted
                 }
             })
             .collect();
+        deferred.into_iter().for_each(|w| self.map.insert(w, v));
         self.last = v;
         if self.map.len() > self.expire_at {
             self.map.expire(oldest);
@@ -513,6 +521,37 @@ mod tests {
             resolve(&mut r, 10, v, vec![txn(1, &[], &[])]),
             [Decision::TooOld]
         );
+    }
+
+    #[test]
+    fn k2_ignores_writes_of_earlier_transactions_in_the_same_batch() {
+        let batch = || vec![txn(0, &[], &[rng("a", "b")]), txn(5, &[rng("a", "b")], &[])];
+        let mut ok = Resolver::new(BugFlags::default());
+        assert_eq!(
+            resolve(&mut ok, 0, 10, batch()),
+            [Decision::Accepted, Decision::Conflict]
+        );
+        let mut r = Resolver::new(BugFlags {
+            k2: true,
+            ..BugFlags::default()
+        });
+        assert_eq!(resolve(&mut r, 0, 10, batch()), [Decision::Accepted; 2]);
+        // Batch sau vẫn thấy write của batch trước: K2 chỉ bỏ xung đột TRONG batch.
+        let rd = txn(5, &[rng("a", "b")], &[]);
+        assert_eq!(resolve(&mut r, 10, 11, vec![rd]), [Decision::Conflict]);
+    }
+
+    #[test]
+    fn k7_accepts_a_transaction_past_the_window_that_the_resolver_must_refuse() {
+        let v = WINDOW + 50;
+        let stale = || vec![txn(10, &[rng("a", "b")], &[rng("c", "d")])];
+        let mut ok = Resolver::new(BugFlags::default());
+        assert_eq!(resolve(&mut ok, 0, v, stale()), [Decision::TooOld]);
+        let mut r = Resolver::new(BugFlags {
+            k7: true,
+            ..BugFlags::default()
+        });
+        assert_eq!(resolve(&mut r, 0, v, stale()), [Decision::Accepted]);
     }
 
     #[test]

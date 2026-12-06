@@ -10,7 +10,13 @@
 //! - `K4` (`kv-k4`): storage trả đọc khi `applied < rv` (`BugFlags::k4`);
 //! - `K5` (`kv-k5`): proxy ack trước khi log nhận, append lỗi thì bỏ batch (`BugFlags::k5`);
 //! - `K1` (`kv-k1`): resolver bỏ kiểm read range (`BugFlags::k1`);
-//! - `K3` (`kv-k3`): client mở sai biên read range của `get_range` bị `limit` cắt, thiếu key cuối (`BugFlags::k3`).
+//! - `K3` (`kv-k3`): client mở sai biên read range của `get_range` bị `limit` cắt, thiếu key cuối (`BugFlags::k3`);
+//! - `K2` (`kv-k2`): resolver không xét xung đột trong cùng batch (`BugFlags::k2`);
+//! - `K6` (`kv-k6`): GRV trả `committed_version` cũ, cache cập nhật trễ (`BugFlags::k6`);
+//! - `K8` (`kv-k8`): log bỏ kiểm `prev_version` và khử trùng (`BugFlags::k8`);
+//! - `K9` (`kv-k9`): storage sau restart phục vụ đọc trước khi kéo lại từ log (`BugFlags::k9`);
+//! - `C1` (`kv-c1`): storage sau restart bỏ chờ khi log im lặng, tức cần cả restart storage lẫn cú cắt làm log im (`BugFlags::c1`).
+//!   K7 và K10 nằm ở `kv-bank` (transaction ngủ; marker trùng).
 use vanta_kv::BugFlags;
 use vanta_kv::client::{Client, Error, Transaction};
 use vanta_kv::types::KeyRange;
@@ -31,6 +37,11 @@ pub const K4: u8 = 2;
 pub const K5: u8 = 3;
 pub const K1: u8 = 4;
 pub const K3: u8 = 5;
+pub const K2: u8 = 6;
+pub const K6: u8 = 7;
+pub const K8: u8 = 8;
+pub const K9: u8 = 9;
+pub const C1: u8 = 10;
 
 /// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
 pub struct KvRandom<const BUG: u8>;
@@ -117,6 +128,11 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         K5 => "kv-k5",
         K1 => "kv-k1",
         K3 => "kv-k3",
+        K2 => "kv-k2",
+        K6 => "kv-k6",
+        K8 => "kv-k8",
+        K9 => "kv-k9",
+        C1 => "kv-c1",
         _ => "kv-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
@@ -131,6 +147,12 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             k1: BUG == K1,
             k3: BUG == K3,
             no_resolver: BUG == NORESOLVER,
+            k2: BUG == K2,
+            k6: BUG == K6,
+            k8: BUG == K8,
+            k9: BUG == K9,
+            c1: BUG == C1,
+            ..BugFlags::default()
         };
         run_kv::<Self>(ctx, bugs).await
     }

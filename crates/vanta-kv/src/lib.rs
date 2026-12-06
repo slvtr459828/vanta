@@ -31,6 +31,28 @@ pub struct BugFlags {
     pub k3: bool,
     /// Proxy bỏ qua resolver, chấp nhận mọi transaction (phase 04): không có serializability cho transaction đọc-ghi.
     pub no_resolver: bool,
+    /// Resolver không xét xung đột trong cùng batch (K2, phase 06b): write của transaction đứng trước chỉ vào step map sau
+    /// khi cả batch đã quyết, nên transaction đứng sau đọc key đó ở `rv < v` vẫn được chấp nhận.
+    pub k2: bool,
+    /// GRV trả `committed_version` cũ (K6): proxy chỉ đưa version mới vào GRV sau `proxy::K6_LAG` kể từ lúc ack, nên một
+    /// transaction bắt đầu ngay sau ack của T1 có `rv < cv(T1)`.
+    pub k6: bool,
+    /// Resolver không trả `TooOld` khi `rv < v - WINDOW` (K7): transaction quá cửa sổ chỉ bị kiểm xung đột trên phần lịch sử
+    /// còn nhớ, nên được chấp nhận nếu không đụng ghi gần đây.
+    pub k7: bool,
+    /// Log bỏ kiểm `prev_version` và khử trùng (K8): mọi `append` được nhận ở cuối; retry trùng sau khi reply bị mất (cut
+    /// bất đối xứng, rớt kết nối) nằm lại ở vị trí sai, sau các batch mới hơn.
+    pub k8: bool,
+    /// Storage sau restart phục vụ đọc trước khi kéo lại từ log (K9): bỏ chờ `applied >= rv` tới khi vòng kéo xong lần đầu.
+    /// Chỉ có nghĩa ở incarnation sau restart (harness tắt cờ này ở lần boot đầu).
+    pub k9: bool,
+    /// Client tự retry `commit` một lần khi nhận `Unknown` (K10): lần đầu có thể đã vào log, retry thành `Conflict` (slice
+    /// của lần đầu vẫn trong log) hoặc ghi lần hai (marker trùng).
+    pub k10: bool,
+    /// Kết hợp (C1): storage sau restart, khi log im lặng quá `storage::C1_IDLE` (proxy không append được), coi như đã
+    /// đuổi kịp và bỏ chờ `applied >= rv`. Lộ khi cả hai: storage đã restart VÀ một cú cắt khiến log im (proxy↔log, hoặc
+    /// proxy↔resolver), rồi ack đầu tiên sau khi hết cắt đua với vòng kéo của storage. Như K9, chỉ áp cho incarnation sau restart.
+    pub c1: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition

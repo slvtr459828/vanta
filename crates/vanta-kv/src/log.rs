@@ -12,6 +12,7 @@ use std::rc::Rc;
 use vanta_rt::sync::{Either, Notify, select2};
 use vanta_rt::{Duration, Listener, sleep};
 
+use crate::BugFlags;
 use crate::msg::{LogReq, LogResp};
 use crate::rpc::serve;
 use crate::types::{Batch, TxnSlice, Version, batch_wire_len};
@@ -23,11 +24,19 @@ pub const PULL_WAIT: Duration = Duration::from_millis(50);
 pub struct Log {
     batches: RefCell<Vec<Batch>>,
     grew: Notify,
+    bugs: BugFlags,
 }
 
 impl Log {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_bugs(bugs: BugFlags) -> Self {
+        Log {
+            bugs,
+            ..Self::default()
+        }
     }
 
     pub fn last_version(&self) -> Version {
@@ -37,6 +46,13 @@ impl Log {
     pub fn append(&self, prev: Version, v: Version, slices: Vec<TxnSlice>) -> LogResp {
         let mut bs = self.batches.borrow_mut();
         let last = bs.last().map_or(0, |b| b.0);
+        // K8 (đột biến): không kiểm `prev`, không khử trùng: mọi append nằm ở cuối.
+        if self.bugs.k8 {
+            bs.push((v, slices));
+            drop(bs);
+            self.grew.notify_waiters();
+            return LogResp::Appended;
+        }
         if prev == last {
             if v <= prev {
                 return LogResp::AppendDiverged;
@@ -101,8 +117,8 @@ impl Log {
 }
 
 /// Phục vụ `append` và `pull` trên `listener` cho tới khi process chết.
-pub async fn run(listener: Listener) {
-    let log = Rc::new(Log::new());
+pub async fn run(listener: Listener, bugs: BugFlags) {
+    let log = Rc::new(Log::with_bugs(bugs));
     serve(listener, move |q: LogReq| {
         let log = Rc::clone(&log);
         async move {
@@ -153,6 +169,27 @@ mod tests {
         assert_eq!(l.append(0, 9, slice("b")), LogResp::AppendDiverged);
         assert_eq!(l.append(2, 7, vec![]), LogResp::AppendDiverged);
         assert_eq!(l.pull_now(0, usize::MAX).len(), 3);
+    }
+
+    #[test]
+    fn k8_keeps_a_late_duplicate_at_the_tail_where_the_correct_log_acks_it_in_place() {
+        let build = |bugs| {
+            let l = Log::with_bugs(bugs);
+            assert_eq!(l.append(0, 5, slice("a")), LogResp::Appended);
+            assert_eq!(l.append(5, 9, slice("b")), LogResp::Appended);
+            // retry trùng của batch 5 tới muộn, sau khi batch 9 đã vào
+            assert_eq!(l.append(0, 5, slice("a")), LogResp::Appended);
+            l.pull_now(0, usize::MAX)
+                .iter()
+                .map(|b| b.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(build(BugFlags::default()), [5, 9]);
+        let k8 = BugFlags {
+            k8: true,
+            ..BugFlags::default()
+        };
+        assert_eq!(build(k8), [5, 9, 5]);
     }
 
     #[test]

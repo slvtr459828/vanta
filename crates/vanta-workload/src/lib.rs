@@ -21,7 +21,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 30] = [
+pub static WORKLOADS: [Entry; 37] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -56,7 +56,15 @@ pub static WORKLOADS: [Entry; 30] = [
     Entry::of::<kv_random::KvRandom<{ kv_random::K1 }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::K3 }>>(false),
     // Đường transaction M1, phase 06: ngân hàng (chuyển tiền, kiểm toán, churn để `expire` chạy, transaction ngủ để có `TooOld`).
-    Entry::of::<kv_bank::KvBank>(true),
+    Entry::of::<kv_bank::KvBank<{ kv_bank::OK }>>(true),
+    // Catalog bug M1 phase 06b (fixture CỐ Ý fail, không golden): K2/K6/K8/K9/C1 trên `kv-random`, K7/K10 trên `kv-bank`.
+    Entry::of::<kv_random::KvRandom<{ kv_random::K2 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::K6 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::K8 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::K9 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::C1 }>>(false),
+    Entry::of::<kv_bank::KvBank<{ kv_bank::K7 }>>(false),
+    Entry::of::<kv_bank::KvBank<{ kv_bank::K10 }>>(false),
     // Cặp key với ràng buộc `x + y >= 1`: bắt write skew (thiếu kiểm read range), cặp mỗi transaction đọc cả hai rồi ghi một bên.
     Entry::of::<kv_write_skew::KvWriteSkew>(true),
     // Một key mỗi transaction: witness + WGL từng key (≤ 64 op/key), hai checker phải đồng ý.

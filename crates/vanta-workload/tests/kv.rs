@@ -1,12 +1,24 @@
 //! Kiểm `kv-random` (M1 phase 03b): bản đúng sạch, mỗi fixture đột biến bị witness bắt ở seed đầu đã đo, repro khớp
 //! digest. Chỉ có nghĩa ở build `--cfg vanta_sim` (CI chạy ở target dir sim); ở build thường mỗi test tự bỏ qua.
 //! Số đo đầy đủ: docs/bug-catalog.md mục "Đường transaction M1".
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use vanta_rt::SIM_BACKEND;
 use vanta_sim::{Opts, SeedReport, Verdict};
 use vanta_workload::find;
 
 fn run(name: &str, seed: u64) -> SeedReport {
     (find(name).expect("registered").run)(seed, &Opts::default())
+}
+
+/// Như `run` nhưng panic của một seed (K8: storage từ chối batch trùng) thành `Err(thông điệp)` thay vì kéo test chết.
+fn try_run(name: &str, seed: u64) -> Result<SeedReport, String> {
+    catch_unwind(AssertUnwindSafe(|| run(name, seed))).map_err(|p| {
+        p.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    })
 }
 
 #[test]
@@ -55,12 +67,18 @@ fn kv_bank_reaches_resolver_expire_and_too_old() {
 
 /// (workload, seed fail thấp nhất đo ở 10^4 seed). Nếu fixture thôi bị bắt ở seed đó thì test đỏ: một thay đổi sim, fault,
 /// workload hay checker đã đổi tần suất bắt và cần đo lại.
-const BUGS: [(&str, u64); 5] = [
+const BUGS: [(&str, u64); 11] = [
     ("kv-noresolver", 0),
     ("kv-k1", 0),
+    ("kv-k2", 0),
     ("kv-k3", 0),
     ("kv-k4", 0),
     ("kv-k5", 1),
+    ("kv-k6", 0),
+    ("kv-k7", 144),
+    ("kv-k9", 13),
+    ("kv-k10", 1),
+    ("kv-c1", 28),
 ];
 
 #[test]
@@ -87,4 +105,24 @@ fn each_mutant_is_caught_by_the_witness_and_repro_is_identical() {
             );
         }
     }
+}
+
+/// K8 lộ qua hai đường: storage từ chối batch trùng ở cuối log (panic, ~33% seed) hoặc witness thấy log không tăng nghiêm
+/// ngặt (~18%). Cả hai đều là fail: seed 0 sạch, seed 1 panic, seed 9 là seed safety đầu tiên.
+#[test]
+fn k8_is_caught_by_the_storage_assert_or_the_witness() {
+    if !SIM_BACKEND {
+        return;
+    }
+    assert_eq!(run("kv-k8", 0).verdict, Verdict::Pass);
+    let msg = try_run("kv-k8", 1).expect_err("seed 1 panics");
+    assert!(msg.contains("không lớn hơn applied"), "{msg}");
+    assert_eq!(try_run("kv-k8", 1).expect_err("repro"), msg);
+    let (a, b) = (run("kv-k8", 9), run("kv-k8", 9));
+    assert!(
+        a.verdict.message().contains("not strictly increasing"),
+        "{:?}",
+        a.verdict
+    );
+    assert_eq!((a.verdict, a.digest), (b.verdict, b.digest));
 }

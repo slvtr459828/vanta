@@ -16,7 +16,7 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use vanta_rt::sync::{Either, Notify, select2};
-use vanta_rt::{Addr, Duration, Listener, sleep, spawn};
+use vanta_rt::{Addr, Duration, Listener, now, sleep, spawn};
 
 use crate::msg::{LogReq, LogResp, StReq, StResp};
 use crate::rpc::{RpcClient, serve};
@@ -28,6 +28,9 @@ pub const FUTURE_WAIT: Duration = Duration::from_millis(50);
 /// Trần byte một lần `pull` (mềm: luôn ít nhất một batch).
 const PULL_BYTES: u32 = 256 * 1024;
 const PULL_RETRY: Duration = Duration::from_millis(10);
+/// C1 (đột biến): log im lặng quá ngần này (tip cũ hơn, tính bằng version = µs) thì storage coi là không còn gì phải chờ.
+/// Lớn hơn nhịp heartbeat của proxy (`proxy::HEARTBEAT`, 100 ms) và một vòng retry `append`, nên chỉ cắt dài mới chạm.
+pub const C1_IDLE_US: u64 = 250_000;
 
 /// `[begin, end)` làm cận của `BTreeMap::range` (`Range<&[u8]>` không dùng được vì `[u8]` không `Sized`). Chỉ gọi khi
 /// khoảng không rỗng: `range` panic nếu `begin > end`.
@@ -42,6 +45,10 @@ pub struct Store {
     data: RefCell<BTreeMap<Key, Versions>>,
     applied: Cell<Version>,
     advanced: Notify,
+    /// Đã kéo log thành công ít nhất một lần (K9, C1).
+    warm: Cell<bool>,
+    /// `last_version` của log trong reply `pull` gần nhất (C1).
+    tip: Cell<Version>,
 }
 
 fn at(vs: &Versions, rv: Version) -> Option<&Value> {
@@ -128,7 +135,10 @@ impl Store {
 
     async fn handle(&self, q: StReq, bugs: BugFlags) -> StResp {
         // K4: bỏ chờ `applied >= rv`, đọc ngay phần đã áp (thiếu commit `<= rv` nếu storage đang tụt sau).
-        let stale_ok = bugs.k4;
+        // K9: bỏ chờ tới khi vòng kéo xong lần đầu. C1: đã kéo, nhưng tip của log cũ quá `C1_IDLE_US` (log im lặng).
+        let idle = now().as_nanos() / 1_000 > self.tip.get() + C1_IDLE_US;
+        let stale_ok =
+            bugs.k4 || (bugs.k9 && !self.warm.get()) || (bugs.c1 && self.warm.get() && idle);
         crash_point().await;
         let resp = match q {
             StReq::Get { key, rv } => {
@@ -162,10 +172,15 @@ async fn pull_loop(store: Rc<Store>, log: Addr) {
             max_bytes: PULL_BYTES,
         };
         match rpc.call(&req, RPC_TIMEOUT).await {
-            Ok(LogResp::Batches { batches, .. }) => {
+            Ok(LogResp::Batches {
+                batches,
+                last_version,
+            }) => {
                 for (v, slices) in batches {
                     store.apply(v, &slices);
                 }
+                store.tip.set(last_version);
+                store.warm.set(true);
             }
             Ok(other) => panic!("storage: log trả {other:?} cho pull"),
             Err(_) => sleep(PULL_RETRY).await,

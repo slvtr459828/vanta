@@ -178,7 +178,13 @@ pub(crate) struct Cluster<S: Scenario> {
     pub(crate) clients: Vec<ProcessId>,
 }
 
-fn spawn_storage(pst: ProcessId, lg: Addr, bugs: BugFlags) {
+/// `restarted`: incarnation sau crash. `k9` và `c1` là đột biến của storage sau restart nên bị tắt ở lần boot đầu.
+fn spawn_storage(pst: ProcessId, lg: Addr, bugs: BugFlags, restarted: bool) {
+    let bugs = BugFlags {
+        k9: bugs.k9 && restarted,
+        c1: bugs.c1 && restarted,
+        ..bugs
+    };
     spawn_in(pst, async move {
         storage::run(net::listen(P_ST).expect("listen"), lg, bugs).await
     })
@@ -208,8 +214,8 @@ impl<S: Scenario> Cluster<S> {
             sequencer::run(net::listen(P_SEQ).expect("listen")).await
         })
         .expect("alive");
-        spawn_in(pl, async {
-            log::run(net::listen(P_LOG).expect("listen")).await
+        spawn_in(pl, async move {
+            log::run(net::listen(P_LOG).expect("listen"), bugs).await
         })
         .expect("alive");
         let ex = Rc::clone(&expires);
@@ -228,7 +234,7 @@ impl<S: Scenario> Cluster<S> {
             .await
         })
         .expect("alive");
-        spawn_storage(pt, (lg, P_LOG), bugs);
+        spawn_storage(pt, (lg, P_LOG), bugs, false);
         Rc::new(Cluster {
             rec: Recorder::default(),
             state: S::State::default(),
@@ -269,7 +275,7 @@ impl<S: Scenario> Cluster<S> {
     pub(crate) fn recover(self: &Rc<Self>, pid: ProcessId) {
         let _ = restart(pid);
         if pid == self.pst {
-            spawn_storage(pid, self.lg, self.bugs);
+            spawn_storage(pid, self.lg, self.bugs, true);
         } else if let Some(slot) = self.clients.iter().position(|c| *c == pid) {
             let cid = self.live.next_cid.get();
             self.live

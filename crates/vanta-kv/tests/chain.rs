@@ -70,7 +70,7 @@ where
     })
     .expect("alive");
     spawn_in(pl, async move {
-        log::run(net::listen(P_LOG).expect("listen")).await
+        log::run(net::listen(P_LOG).expect("listen"), BugFlags::default()).await
     })
     .expect("alive");
     spawn_in(pp, async move {

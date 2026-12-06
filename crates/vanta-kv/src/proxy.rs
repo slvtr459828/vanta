@@ -35,6 +35,9 @@ const _: () = assert!(
 pub const MAX_BATCH_BYTES: usize = 512 * 1024;
 /// Rảnh quá chu kỳ này thì phát batch rỗng. Phải ≪ cửa sổ `too_old` của resolver (`resolver::WINDOW`, 5 s).
 pub const HEARTBEAT: Duration = Duration::from_millis(100);
+/// K6 (đột biến): độ trễ cập nhật của cache GRV. Phải dưới nhịp nghỉ tối thiểu của client (10 ms) để cùng một client không tự
+/// bắt gặp, và đủ dài để client khác (vừa hết nghỉ) bắt đầu giữa ack và lúc cache cập nhật.
+pub const K6_LAG: Duration = Duration::from_millis(3);
 const QUEUE: usize = 256;
 /// Hạn handler `commit` chờ `core`. Client ghi `Unknown` sau `RPC_TIMEOUT` rồi không còn ai đọc reply, nên giữ slot
 /// `SERVE_MAX_INFLIGHT` lâu hơn là vô ích; để `core` kẹt retry `append` (partition) không chiếm hết slot rồi nghẹt cả GRV.
@@ -220,7 +223,15 @@ async fn core(
             replies.push((reply, resp));
         }
         let ack = |replies: Vec<(oneshot::Sender<PxResp>, PxResp)>| {
-            committed.set(v);
+            if bugs.k6 {
+                let c = Rc::clone(&committed);
+                let _ = spawn(async move {
+                    sleep(K6_LAG).await;
+                    c.set(c.get().max(v));
+                });
+            } else {
+                committed.set(v);
+            }
             for (reply, resp) in replies {
                 // `Err`: handler đã chết (kết nối đứt); transaction vẫn đã commit, client thấy `Unknown`.
                 let _ = reply.send(resp);

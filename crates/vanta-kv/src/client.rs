@@ -288,7 +288,11 @@ impl Transaction<'_> {
             wranges: self.wranges,
         };
         crash_point().await;
-        let res = self.client.px.call(&req, RPC_TIMEOUT).await;
+        let mut res = self.client.px.call(&req, RPC_TIMEOUT).await;
+        // K10 (đột biến): retry commit một lần sau `Unknown` dù lần đầu có thể đã vào log.
+        if self.client.bugs.k10 && matches!(res, Err(RpcError::Unknown)) {
+            res = self.client.px.call(&req, RPC_TIMEOUT).await;
+        }
         crash_point().await;
         match res {
             Ok(PxResp::Committed { cv, idx }) => Ok((cv, idx)),
