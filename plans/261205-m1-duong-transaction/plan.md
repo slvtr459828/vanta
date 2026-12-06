@@ -142,6 +142,13 @@ Dòng 5 ms: 236 517 event/seed, 219 715 alloc/seed, checker 1,6% chi phí chạy
   10⁴ seed 0 fail cả ba (bản đầu 260 / 400 ms thấp hơn baseline, write-skew đỏ ở k=1 cả khi fault tắt). Chi phí `kv-bank` cao hơn vì
   audit `get_range` và churn 48 key làm step map lớn tới ngưỡng `expire`. Với 10⁶ seed ở `-j1`: bank ≈ 18 CPU-giờ, write-skew ≈ 10, register ≈ 8.
 
+- Đo phase 06b (catalog bug, `SEED_EPOCH` 11, 10⁴ seed fault bật, `-j8`, máy dùng chung nên mỗi lần chạy 3-8 phút; số đầy đủ và ablation ở
+  `docs/bug-catalog.md` mục "Đường transaction M1"): p của 12 fixture: không resolver 100%, K1 100%, K2 86,18%, K3 42,73%, K4 66,49%,
+  K5 44,85%, K6 100%, K7 0,35% (median ~198 seed, seed nhỏ nhất 144), K8 51,53% (18,46% safety + 33,07% panic assert của storage), K9 0,55%
+  (median ~126, seed 13), K10 52,68%, C1 1,58% (median ~44, seed 28). Mọi bug trong ngân sách (K <= 10⁴, C1 <= 10⁵) ngay lần đầu, không vòng tinh chỉnh. C1: bỏ
+  `process_crash` -> 0, bỏ `partition_*` -> 0, tắt hết fault -> 0 ở 10⁴ seed ; ở 10⁵ seed bỏ `process_crash` -> 0, bỏ `partition_*` -> 0. Thêm 7 cờ vào `BugFlags` không đổi digest bản đúng; byte alloc của bốn workload kv tăng
+  (`golden/allocs.txt` cập nhật), số lần alloc không đổi.
+
 ## Red Team Review
 Ngày 2026-12-05. 4 reviewer song song (Protocol Correctness, Assumption Destroyer, Failure Mode, Scope & Estimate);
 36 phát hiện thô, gộp còn 15, người dùng chọn áp toàn bộ.
