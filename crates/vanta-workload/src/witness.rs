@@ -46,6 +46,12 @@
 //! version `v` của batch chứa T (thêm vào sẽ đổi wire format), nên không chặn được nguyên nhân là một writer muộn hơn
 //! batch của T nếu nó vẫn invoke trước `response(T)`.
 //!
+//! Cùng mục, `Aborted("too_old")`: resolver chỉ trả `TooOld` khi `rv < v - WINDOW`, mà version `v` của batch chứa T được
+//! cấp bởi `max(prev + 1, now_µs)` của sequencer trước khi T nhận trả lời, nên `v <= response_µs` (version = µs của giờ
+//! sim, ADR-0015 V1; `response` của history tính bằng ns, cắt xuống µs như sequencer). Vậy `rv + WINDOW < v <=
+//! response_µs`: `response_µs - rv <= WINDOW` là abort oan. Cận dưới, cùng lý do như `conflict`: không ghi `v` nên không
+//! chặn trên được. Giả định `prev + 1 <= now_µs` (sequencer không cấp nhanh hơn 1 version/µs; proxy gom batch 500 µs).
+//!
 //! Chi phí replay: `ClearRange` duyệt cả trạng thái (`retain`), O(|state|). Workload M1 chỉ có ~20 key nên rẻ; đổi
 //! workload sang keyspace lớn thì xét lại (điều kiện xoá: dùng `BTreeMap::extract_if` hoặc range xoá có chỉ mục).
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,7 +101,7 @@ fn verify(txns: &[Txn], log: &[Batch]) -> Result<(), String> {
     let m = match_log(txns, log)?;
     real_time(txns, &m.at)?;
     replay(txns, log, &m)?;
-    justified_conflicts(txns, log, &m)
+    justified_aborts(txns, log, &m)
 }
 
 fn pos(v: Version, i: usize) -> Pos {
@@ -531,18 +537,32 @@ fn writes_into(s: &[Mutation], reads: &[KeyRange]) -> bool {
     })
 }
 
-/// Mục (c) đầu file: mỗi `Aborted("conflict")` phải có nguyên nhân khả dĩ trong log.
-fn justified_conflicts(txns: &[Txn], log: &[Batch], m: &Matched) -> Result<(), String> {
-    for t in txns
-        .iter()
-        .filter(|t| t.outcome == Outcome::Aborted("conflict"))
-    {
+/// Mục (c) đầu file: mỗi `Aborted("conflict")` phải có nguyên nhân khả dĩ trong log, mỗi `Aborted("too_old")` phải
+/// đã đủ già.
+fn justified_aborts(txns: &[Txn], log: &[Batch], m: &Matched) -> Result<(), String> {
+    for t in txns {
+        let why = match t.outcome {
+            Outcome::Aborted(w @ ("conflict" | "too_old")) => w,
+            _ => continue,
+        };
         let (Some(rv), Some(resp)) = (t.rv, t.response) else {
             return Err(format!(
-                "{} aborted (conflict) without a read version or response",
+                "{} aborted ({why}) without a read version or response",
                 label(t)
             ));
         };
+        if why == "too_old" {
+            // `response` ns -> µs (cắt như sequencer); bão hoà về 0 nếu `rv` lớn hơn (history hỏng, (a) đã bắt).
+            let age = (resp / 1_000).saturating_sub(rv);
+            if age <= WINDOW {
+                return Err(format!(
+                    "{} aborted (too_old) at read version {rv} but its response at {} µs is only {age} µs later, within WINDOW ({WINDOW})",
+                    label(t),
+                    resp / 1_000
+                ));
+            }
+            continue;
+        }
         let reads = read_ranges(t);
         let first = m.owners.partition_point(|((v, _), _)| *v <= rv);
         let cause = m.owners[first..].iter().any(|&((v, i), o)| {
@@ -1379,5 +1399,27 @@ mod tests {
         // đối xứng: cv - rv == WINDOW thì `rv >= v - WINDOW`, resolver còn nhận.
         let edge = wr(1, 10, vec![set("a", "1")], 10 + WINDOW, 0);
         pass(std::slice::from_ref(&edge), &[batch(10 + WINDOW, &[&edge])]);
+    }
+
+    #[test]
+    fn too_old_abort_needs_a_response_more_than_the_window_after_its_read_version() {
+        // response tính bằng ns, version bằng µs. rv 10, response = (10 + WINDOW) µs: age == WINDOW, abort oan.
+        let old = |resp_us: u64| {
+            let mut t = base(
+                1,
+                Some(10),
+                vec![get("a", None)],
+                Outcome::Aborted("too_old"),
+            );
+            t.response = Some(resp_us * 1_000 + 999);
+            t
+        };
+        fail(&[old(10 + WINDOW)], &[], "aborted (too_old)");
+        // đối xứng: thêm 1 µs thì resolver có thể đã trả TooOld.
+        pass(&[old(11 + WINDOW)], &[]);
+        // thiếu response hoặc rv: không chứng minh được gì, vi phạm.
+        let mut t = old(11 + WINDOW);
+        t.response = None;
+        fail(&[t], &[], "without a read version or response");
     }
 }
