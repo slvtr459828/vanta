@@ -4,7 +4,7 @@
 - `docs/bug-catalog.md` (khuôn của M0), brainstorm M1 mục "Catalog bug M1", `plan.md` mục "Cổng ra".
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 3w
+- Ưu tiên: P1 · Trạng thái: In progress (06a xong) · Effort: 3w
 - Thêm ba workload gate còn lại, catalog bug có cờ, bug giữ kín, chạy các gate và ghi kết quả.
 
 ## Requirements
@@ -77,3 +77,10 @@ catalog (red-team mục 8). NoResolver, K1, K3, K4, K5 đã có từ phase 03b/0
 - Cờ bug nằm trong `vanta-kv` (crate domain). Đã chốt (validation 1): struct `BugFlags` truyền lúc dựng vai trò, mặc
   định tắt, không `cfg`, không const generic (tránh tham số kiểu lan khắp mọi vai trò).
 - Soak 10⁶ đắt: dùng số chốt ở phase 00.
+
+## Tiến độ
+- **06a (Done):** `kv_harness` tách từ `kv-random`; `kv-bank`, `kv-write-skew`, `kv-register` vào CI (10⁴ seed fault bật);
+  witness kiểm abort oan (`conflict` cần writer đã commit/chờ trong cửa sổ, `too_old` cần `response − rv > WINDOW`) và
+  `cv − rv ≤ WINDOW`. Cả hai kiểm là cận dưới — trade-off: không cần `v` của batch trên wire, đổi lại không bắt abort
+  oan tinh vi sát biên; xét lại khi wire có `v`. Commit f5f2af2 … 28acc3f, vá review 8512603, 5fe22d6, 52e1291, 5e8d0d8.
+- Trần `vanta-workload` 8000 dòng sắp chạm: ADR-0013 K1 cấm tách crate theo số dòng ⇒ nâng trần bằng commit có lý do.

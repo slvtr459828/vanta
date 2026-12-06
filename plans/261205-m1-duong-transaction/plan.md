@@ -30,7 +30,7 @@ Ngữ cảnh đã chốt: `../reports/brainstorm-261205-m1-duong-transaction.md`
 | 3b | Checker witness và fixture đột biến đầu tiên | Done | 2w | [phase-03b](./phase-03b-checker-witness.md) |
 | 4 | Resolver, range, `too_old` | Done | 2w | [phase-04](./phase-04-resolver.md) |
 | 5 | Fault: crash storage/client, kết quả chưa biết, liveness | Done | 2.5w | [phase-05](./phase-05-fault.md) |
-| 6 | Workload gate, catalog bug, cổng ra | Pending | 3w | [phase-06](./phase-06-workload-catalog-gate.md) |
+| 6 | Workload gate, catalog bug, cổng ra | In progress | 3w | [phase-06](./phase-06-workload-catalog-gate.md) |
 
 Tổng ≈ 17w, cộng khoảng 25% dự phòng, thành 18–22w (red-team mục 15: 12–16w không đáng tin so với M0 12–15w;
 validation 1 thêm khoảng 1w để sửa framing M0).
@@ -137,8 +137,9 @@ Dòng 5 ms: 236 517 event/seed, 219 715 alloc/seed, checker 1,6% chi phí chạy
   `kv-bank` 7,31 triệu txn: commit 64,2%, chỉ đọc 23,8%, `Unknown` 2,03%, abort conflict 4,50%, `too_old` 0,26% (18 695),
   abort lỗi đọc/RPC 5,2%; `resolver_expires` 17 569 (≈ 1,8 lần/seed). `kv-write-skew` 11,23 triệu txn: commit 41,4%, chỉ đọc 44,4%,
   `Unknown` 1,40%, conflict 6,65%, `too_old` 0, lỗi đọc/RPC 6,2%, `expire` 0. `kv-register` 12,25 triệu txn: commit 47,5%, chỉ đọc 47,8%,
-  `Unknown` 1,43%, conflict 0 (ghi mù, không có read set), lỗi đọc/RPC 3,3%. `HEAL_BASE`: bank 260 ms, write-skew 400 ms, register 450 ms
-  (`heal_max` fault tắt 298 / 603 / 415 ms; write-skew vượt `HEAL_BASE` nhưng qua ở `--liveness-k 3`). Chi phí `kv-bank` cao hơn vì
+  `Unknown` 1,43%, conflict 0 (ghi mù, không có read set), lỗi đọc/RPC 3,3%. `HEAL_BASE` (sau vá review 06a, 5e8d0d8): bank 310 ms,
+  write-skew 620 ms, register 450 ms, theo `heal_max` fault tắt 10⁴ seed 298 / 603 / 415 ms; `--faults off --liveness-k 1`
+  10⁴ seed 0 fail cả ba (bản đầu 260 / 400 ms thấp hơn baseline, write-skew đỏ ở k=1 cả khi fault tắt). Chi phí `kv-bank` cao hơn vì
   audit `get_range` và churn 48 key làm step map lớn tới ngưỡng `expire`. Với 10⁶ seed ở `-j1`: bank ≈ 18 CPU-giờ, write-skew ≈ 10, register ≈ 8.
 
 ## Red Team Review
