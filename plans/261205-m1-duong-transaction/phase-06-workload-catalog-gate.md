@@ -9,9 +9,9 @@
 
 ## Requirements
 ### Workload (đều dùng topology và fault của phase 05)
-- **`kv-bank`:** N tài khoản (key), transaction chuyển tiền đọc 2 key, ghi 2 key + marker; có thêm loại chuyển tiền
-  dạng delta-write (ghi `cũ ± d` tính lúc commit từ giá trị đã đọc, để áp hai lần làm lệch tổng — cần cho K10);
-  transaction kiểm toán đọc
+- **`kv-bank`:** N tài khoản (key), transaction chuyển tiền đọc 2 key, ghi 2 key + marker; giá trị ghi là tuyệt đối
+  (`cũ ± d` tính từ giá trị đã đọc). Delta-write thật (áp hai lần làm lệch tổng) cần mutation atomic add mà `Mutation`
+  chỉ có `Set | ClearRange`; đã bỏ ở 06a vì K10 lộ qua witness (xem bảng catalog). Transaction kiểm toán đọc
   `get_range` mọi tài khoản. Bất biến: mọi lần kiểm toán thấy tổng bằng tổng ban đầu; cuối run tổng từ replay log
   bằng tổng ban đầu. Witness cũng chạy trên history này.
 - **`kv-write-skew`:** cặp key `(x, y)` với ràng buộc `x + y ≥ 1`; transaction đọc cả hai rồi giảm một bên nếu còn thoả.
@@ -35,7 +35,7 @@ catalog (red-team mục 8). NoResolver, K1, K3, K4, K5 đã có từ phase 03b/0
 | K7 | Hết cửa sổ mà không trả `TooOld` | loại transaction "ngủ" lâu hơn WINDOW giữa đọc và commit | random |
 | K8 | Log bỏ kiểm `prev_version` | append trùng/muộn sau reset được nhận ở vị trí sai | random |
 | K9 | Storage restart phục vụ trước khi kéo lại từ log | crash storage | random |
-| K10 | Client tự retry commit sau `Unknown` | delta-write áp hai lần làm lệch tổng | bank |
+| K10 | Client tự retry commit sau `Unknown` | lần đầu đã áp ⇒ retry tự xung đột, slice `Aborted` vẫn trong log; ghi mù ⇒ marker trùng (witness Bước 0; review 06a đo 1 612/3 000 seed `kv-bank`) | bank, random, register |
 | C1 | Kết hợp: K4 chỉ lộ khi storage restart **và** partition proxy↔log cùng lúc (chốt cơ chế khi implement, phải cần đủ cả hai fault; ablation chứng minh; dùng partition tường minh nếu xác suất tổ hợp thấp, phase 05) | cả hai fault | random |
 
 - Ngân sách: K ≤ 10⁴ seed (trung vị mục tiêu ≤ 10³), C ≤ 10⁵. Tối đa 2 vòng tinh chỉnh fault/workload cho mỗi bug,
