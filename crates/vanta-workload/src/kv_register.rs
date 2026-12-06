@@ -138,16 +138,18 @@ fn registers(txns: &[Txn]) -> Result<(), String> {
     Ok(())
 }
 
-/// Gộp hai checker: chỉ `Pass` khi cả hai pass; bất đồng (một đỏ một xanh) nói rõ ai nói gì.
+/// Gộp hai checker: chỉ `Pass` khi cả hai pass. Witness báo vi phạm thì in vi phạm của witness trước, kèm WGL nói gì
+/// (WGL không với tới mọi vi phạm của witness, ví dụ marker trùng, nên "WGL linearizable" là bình thường). Chỉ khi WGL
+/// đỏ còn witness xanh mới là bất đồng thật: dấu hiệu bug của một trong hai checker.
 fn combine(witness: Verdict, wgl: Result<(), String>) -> Verdict {
     match (witness, wgl) {
         (Verdict::Pass, Ok(())) => Verdict::Pass,
         (Verdict::Pass, Err(e)) => Verdict::SafetyViolation(format!(
             "checkers disagree: witness says pass, WGL says: {e}"
         )),
-        (Verdict::SafetyViolation(m), Ok(())) => Verdict::SafetyViolation(format!(
-            "checkers disagree: witness says: {m}; WGL says: linearizable"
-        )),
+        (Verdict::SafetyViolation(m), Ok(())) => {
+            Verdict::SafetyViolation(format!("witness says: {m}; WGL says: linearizable"))
+        }
         (Verdict::SafetyViolation(m), Err(e)) => {
             Verdict::SafetyViolation(format!("witness says: {m}; WGL says: {e}"))
         }
@@ -257,13 +259,14 @@ mod tests {
         assert_eq!(combine(Verdict::Pass, Ok(())), Verdict::Pass);
         let v = combine(Verdict::Pass, Err("key k is not linearizable".into()));
         assert!(
-            v.message().contains("witness says pass, WGL says: key k"),
+            v.message()
+                .starts_with("checkers disagree: witness says pass, WGL says: key k"),
             "{v:?}"
         );
         let v = combine(Verdict::SafetyViolation("replay".into()), Ok(()));
         assert!(
             v.message()
-                .contains("witness says: replay; WGL says: linearizable"),
+                .starts_with("witness says: replay; WGL says: linearizable"),
             "{v:?}"
         );
         let v = combine(
@@ -271,6 +274,8 @@ mod tests {
             Err("gave up".into()),
         );
         assert_eq!(v.message(), "witness says: replay; WGL says: gave up");
+        // vi phạm của witness không bao giờ mang nhãn "disagree": nhãn đó dành cho dấu hiệu bug checker.
+        assert!(!v.message().contains("disagree"));
         assert_eq!(v.kind(), "safety");
         let live = Verdict::LivenessViolation("heal".into());
         assert_eq!(combine(live.clone(), Ok(())), live);
