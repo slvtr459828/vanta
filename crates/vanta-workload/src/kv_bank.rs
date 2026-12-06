@@ -6,8 +6,10 @@
 //!
 //! # Transaction
 //! `setup` ghi `ACCOUNTS` tài khoản số dư `INITIAL` bằng một transaction thường (vào history, có marker). Sau đó mỗi client:
-//! - **chuyển tiền** (55%): đọc 2 tài khoản, ghi lại `cũ - d` và `cũ + d` TÍNH TỪ giá trị đã đọc (delta-write), kèm marker.
-//!   Hai lần ghi dùng giá trị tuyệt đối tính từ lần đọc nên một resolver bỏ sót xung đột (lost update) làm lệch tổng;
+//! - **chuyển tiền** (55%): đọc 2 tài khoản, ghi lại `cũ - d` và `cũ + d` TÍNH TỪ giá trị đã đọc, kèm marker.
+//!   Đây là ghi tuyệt đối (`Set`), không phải delta-write: delta thật (áp hai lần làm lệch tổng) cần mutation atomic add
+//!   mà `Mutation` không có (`Set | ClearRange`). Vì giá trị tính từ lần đọc nên một resolver bỏ sót xung đột (lost
+//!   update) vẫn làm lệch tổng. Retry commit sau `Unknown` (K10) không lộ qua tổng mà qua marker trùng ở witness Bước 0;
 //! - **kiểm toán** (25%): chỉ đọc, `get_range` toàn bộ tài khoản;
 //! - **churn** (19%): ghi mù `BULK_KEYS` key ngẫu nhiên trong một keyspace lớn (`bulk/...`) để step map của resolver vượt
 //!   `EXPIRE_MIN` và `expire` chạy trong sim (review phase 04); không đọc nên không xung đột với ai;
@@ -279,11 +281,12 @@ mod tests {
         let ok = vec![set(0, 90), set(1, 110)];
         let log = [(1, vec![setup_slice(), ok.clone()])];
         assert_eq!(bank(&[], &log), Ok(()));
-        // ghi một nửa chuyển tiền (delta áp một bên): lệch tổng ngay sau slice đó.
+        // ghi một nửa chuyển tiền (chỉ một trong hai `Set`): lệch tổng ngay sau slice đó.
         let half = vec![set(0, 90)];
         let e = bank(&[], &[(1, vec![setup_slice(), half.clone()])]).unwrap_err();
         assert!(e.contains("after the slice at (1, 1)"), "{e}");
-        // chuyển tiền áp hai lần bằng giá trị cũ ± d tính lại: bù nhau nên tổng vẫn đúng.
+        // cùng slice ghi tuyệt đối áp hai lần: `Set` idempotent nên tổng vẫn đúng (chuyển tiền áp lại không bị replay bắt;
+        // trùng lặp như vậy chỉ lộ qua marker trùng của witness, không qua tổng).
         assert_eq!(
             bank(&[], &[(1, vec![setup_slice(), ok.clone(), ok])]),
             Ok(())
