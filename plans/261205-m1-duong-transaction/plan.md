@@ -212,3 +212,20 @@ Nợ: không có nợ mới.
 #### Impact on Phases
 - Phase 02: thêm sửa framing M0, tăng `SEED_EPOCH`, chạy lại catalog M0; effort 2.5w → 3.5w.
 - Phase 03b, 06: cờ bug là `BugFlags`.
+
+## Kết quả exit gate M1
+Chạy ở commit `3280fa5` (release `--cfg vanta_sim`, máy 8 lõi dùng chung, load nền 8–17, `nice`; CPU-giờ bị phồng bởi tranh chấp: 127–300 ms/seed ở 10⁴ seed, gấp ~2–3 lần số đo spike). Chi tiết bug: `docs/bug-catalog.md`.
+
+| # | Mục cổng ra | Kết quả | Bằng chứng |
+|---|---|---|---|
+| 1 | 10⁶ seed sạch × 4 workload gate, fault bật, `--liveness-k 3` | **CHỜ CI (main thread điền)** | Soak chuyển sang GitHub Actions. Bản chạy 10⁴ seed (cờ như `scripts/ci.sh`): `kv-random` pass=10000 (1341 CPU-s), `kv-bank` pass=10000 (1920), `kv-write-skew` pass=10000 (1241), `kv-register` pass=10000 (955). |
+| 2 | Catalog NoResolver, K1–K10 ≤ 10⁴ seed, C1 ≤ 10⁵; tỷ lệ bắt bug giữ kín | ĐẠT (chỉ đọc, không đo lại) | Mục "Đường transaction M1" của `docs/bug-catalog.md`: 12 fixture đều bắt; seed fail nhỏ nhất NoResolver, K1, K3, K4: 0, K7 144 (p 0,35%), K9 13, C1 28 (10⁵). `hidden-3`: 18638/10⁵ = 18,64% trên `kv-random` (median ~3,7 seed), 0/10⁵ trên `kv-bank` (`hidden-3-bank`). |
+| 3 | `kv-register`: witness và WGL cùng kết luận mọi seed, `GaveUp` không là pass | ĐẠT ở 10⁴ (10⁶: chờ CI) | `crates/vanta-workload/src/kv_register.rs::combine`: chỉ `Pass` khi cả hai pass, `GaveUp` và bất đồng đều là `SafetyViolation`. 10⁴ seed pass=10000. |
+| 4 | D2: golden byte fixture + `FORMAT_EPOCH`, decode toàn phần, fuzz xanh | ĐẠT | 22 kind (`SEQ/LOG/ST/PX/RS_*_KINDS` = 1,2,10–15,20–24,30–35,40–42) đều có `pin` trong `golden_fixture_pins_every_byte` (`crates/vanta-kv/src/msg.rs`, 24 pin, frame mang `FORMAT_EPOCH` = 1). `vsim run --workload codec-fuzz-kv --seeds 0..10000`: xanh (có trong `scripts/ci.sh`). |
+| 5 | Determinism: process mới, release và debug | ĐẠT (x86_64) | Release 10⁴ seed, process mới (env sạch, `-j` khác): `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register` đều khớp 10000/10000. Debug vs release: khớp 1000/1000 mỗi workload (10⁴ debug đắt: ~1,2–1,5 s/seed ở debug trong đo thử 100 seed, 4 workload × 10⁴ vượt xa ngân sách 2 giờ; chọn 10³). CPU-giờ: release 0,53–0,96 CPU-h/workload (tổng 2,84 CPU-h), debug 0,34–0,50 CPU-h/workload (tổng 1,7). |
+| 5b | Digest chéo aarch64 (A6) | **CHỜ CI (main thread điền)** | `scripts/ci.sh` có bước qemu (`arch-digests.sh`, 1000 seed/workload) và `cross-arch.yml` (runner arm native); cả hai chạy mọi workload không-fixture của `vsim workloads` (`awk 'NF==1'`) nên phủ 4 workload M1. Chưa chạy ở bản này. |
+| 6 | `golden/digests.txt`, `golden/allocs.txt` có workload M1 | ĐẠT | `vsim golden`: ok 180 digest, epoch 11; `vsim allocs`: ok 180 dòng; mỗi file có 20 dòng cho từng `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register`. |
+| 7 | Nợ Net xoá, `Rechunk` bật toàn cục, catalog M0 đo lại | ĐẠT | `docs/net-contract.md` không còn mục nợ (commit 754b14c xoá "Nợ đã biết"; mục 5 mô tả `rechunk_ppm` bật trong swarm cho mọi workload); `docs/bug-catalog.md` có mục "Chạy lại sau khi sửa framing và bật `Rechunk`" cho M0. |
+| 8 | Coverage | ĐẠT | 10⁴ seed fault bật mỗi workload: 8 loại fault của M1 chạm ≥ 5307 lần (thấp nhất `partition_asym`, `kv-random`), ngưỡng N=100. `kv-random`: 9 điểm `crash_point()` có nhãn trong source, mỗi điểm 33–200 hit (thấp nhất `client.rs:296` = 35, `storage.rs:169` = 33), ngưỡng 10. |
+
+Soak 10⁶ đã dừng ở local theo thay đổi phạm vi (xem báo cáo của phase 06d, không ghi số dở dang ở đây).
