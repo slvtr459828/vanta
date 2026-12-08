@@ -72,3 +72,8 @@ M2a (`plans/reports/brainstorm-261208-m2-phan-tan-recovery.md`) phải giữ com
 - **Storage rollback về `RV`, hoặc xoá hết khi đổi gen:** rollback thêm một đường code MVCC M2a chưa cần. Xoá hết thì mỗi recovery storage mất O(lịch sử). Giao theo `KCV` loại bỏ cả hai.
 - **Ghi dấu "đã sync" riêng để phân biệt bản ghi xé với lật bit:** mỗi batch tốn hai lần sync.
 - **Cắt log tại chỗ về `RV`:** lệnh cắt từ master zombie có thể xoá commit của thế hệ sau, và zombie write có thể ghi đè đúng offset vừa ghi lại. Segment theo gen loại bỏ cả hai.
+
+## Đính chính 2026-12-08
+Không đổi quyết định nào. R4 viết "Batch rỗng cũng mang `KCV`, nên storage luôn nhận được tới `rv` mà client sắp đọc". Câu này không chính xác: một batch mang `KCV` của proxy **lúc gửi**, nên `KCV < v` của chính batch đó. Batch GRV `v` chỉ đưa storage tới một version `< v`; khi cụm rảnh không có batch kế, storage không bao giờ tới `rv` và lần đọc tại `rv` gặp `FutureVersion` mãi.
+
+Bổ sung cho R1/R4 (**đẩy KCV**): sau khi batch `v` đủ 3/3 mà trong khoảng Δ không có batch kế, proxy gửi một batch rỗng mang `kcv = v`, Δ ≪ thời gian chờ `FutureVersion` của storage. Proxy chỉ đẩy khi đã trả một `rv` lớn hơn `kcv` đã gửi, nên không đẩy lặp. Cơ chế vẫn đi qua đường append, đúng tinh thần R4. Phát hiện ở red team plan M2a (`plans/261208-m2a-log-replicate-recovery/plan.md`).
