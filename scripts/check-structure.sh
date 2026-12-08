@@ -25,6 +25,9 @@ for d in "$@"; do
   # Ngưỡng kích thước (ADR-0013 K1), mọi crate kể cả miễn trừ nên đặt TRƯỚC `continue`. Đếm `wc -l`. Không phải ratchet:
   # chạm ngưỡng thì quyết định tách (có lý do) hoặc nâng ngưỡng bằng một commit có lý do.
   max_file=1500; max_crate=8000; total=0
+  # vanta-workload: mỗi workload là một kịch bản + oracle riêng (~800 dòng), số workload tăng theo số bug của catalog, và
+  # ADR-0013 K1 cấm tách crate theo số dòng. Nâng trần riêng cho crate này (M2a phase 04: coord-register đưa nó qua 8000).
+  [ "$name" = vanta-workload ] && max_crate=12000
   while IFS= read -r f; do
     lines=$(wc -l <"$f"); total=$((total + lines))
     [ "$lines" -gt "$max_file" ] && fail SIZE "$f: $lines dòng > $max_file"
