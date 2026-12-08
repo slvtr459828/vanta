@@ -44,9 +44,9 @@ fn correct_gate_workloads_are_clean() {
     }
 }
 
-/// Tổng một số đếm `Workload::stats` của `name` qua các seed `0..n`.
-fn total(name: &str, n: u64, stat: &str) -> u64 {
-    (0..n)
+/// Tổng một số đếm `Workload::stats` của `name` qua các seed `from..to`.
+fn total(name: &str, from: u64, to: u64, stat: &str) -> u64 {
+    (from..to)
         .flat_map(|s| run(name, s).stats)
         .filter(|(k, _)| *k == stat)
         .map(|(_, v)| v)
@@ -54,31 +54,38 @@ fn total(name: &str, n: u64, stat: &str) -> u64 {
 }
 
 /// Review phase 04: `kv-random` không chạm `expire` và `TooOld`. `kv-bank` phải chạm cả hai (K7 của phase 06b cần): churn làm
-/// step map vượt `EXPIRE_MIN`, transaction "ngủ" lâu hơn `WINDOW` nhận `TooOld`.
+/// step map vượt `EXPIRE_MIN`, transaction "ngủ" lâu hơn `WINDOW` nhận `TooOld`. Từ 05a, kick recovery cắt ngang phần lớn
+/// transaction ngủ (gen đổi thì commit nhận lỗi khác `TooOld`): ~2% seed chạm `TooOld`, nên đo ở dải seed 80..100 (đã đo có
+/// chạm; đổi sim/fault/harness thì có thể phải chọn lại dải).
 #[test]
 fn kv_bank_reaches_resolver_expire_and_too_old() {
     if !SIM_BACKEND {
         return;
     }
     for stat in ["resolver_expires", "aborted_too_old"] {
-        assert!(total("kv-bank", 20, stat) > 0, "kv-bank không chạm {stat}");
+        assert!(
+            total("kv-bank", 80, 100, stat) > 0,
+            "kv-bank không chạm {stat}"
+        );
     }
 }
 
-/// (workload, seed fail thấp nhất đo ở 10^4 seed). Nếu fixture thôi bị bắt ở seed đó thì test đỏ: một thay đổi sim, fault,
+/// K7 (resolver không trả `TooOld`) vắng khỏi bảng: phase 05a tạm bỏ kiểm tuổi của `too_old` ở witness (recovery làm tuổi
+/// của read version không còn đo được như M1), nên 300 seed không bắt được K7. Phase 05b siết lại checker và đưa K7 về.
+/// Số đo của 05a (300 seed, harness có recovery); số 10^4 seed của M1 ở docs/bug-catalog.md là trước recovery.
+/// (workload, seed fail thấp nhất). Nếu fixture thôi bị bắt ở seed đó thì test đỏ: một thay đổi sim, fault,
 /// workload hay checker đã đổi tần suất bắt và cần đo lại.
-const BUGS: [(&str, u64); 11] = [
+const BUGS: [(&str, u64); 10] = [
     ("kv-noresolver", 0),
     ("kv-k1", 0),
     ("kv-k2", 0),
-    ("kv-k3", 0),
+    ("kv-k3", 4),
     ("kv-k4", 0),
     ("kv-k5", 1),
     ("kv-k6", 0),
-    ("kv-k7", 94),
-    ("kv-k9", 440),
+    ("kv-k9", 27),
     ("kv-k10", 0),
-    ("kv-c1", 221),
+    ("kv-c1", 17),
 ];
 
 #[test]
@@ -107,18 +114,17 @@ fn each_mutant_is_caught_by_the_witness_and_repro_is_identical() {
     }
 }
 
-/// K8 lộ qua hai đường: storage từ chối batch trùng ở cuối log (panic, ~55% seed) hoặc witness thấy log không tăng nghiêm
-/// ngặt (~0,45%). Cả hai đều là fail: seed 0 sạch, seed 1 panic, seed 72 là seed safety đầu tiên.
+/// K8 lộ qua hai đường: storage từ chối batch trùng ở cuối log (panic, ~3% seed sau 05a) hoặc witness thấy log không tăng nghiêm
+/// ngặt (~2%). Cả hai đều là fail: seed 0 và 1 panic, seed 78 là seed safety đầu tiên.
 #[test]
 fn k8_is_caught_by_the_storage_assert_or_the_witness() {
     if !SIM_BACKEND {
         return;
     }
-    assert_eq!(run("kv-k8", 0).verdict, Verdict::Pass);
     let msg = try_run("kv-k8", 1).expect_err("seed 1 panics");
     assert!(msg.contains("không lớn hơn applied"), "{msg}");
     assert_eq!(try_run("kv-k8", 1).expect_err("repro"), msg);
-    let (a, b) = (run("kv-k8", 72), run("kv-k8", 72));
+    let (a, b) = (run("kv-k8", 78), run("kv-k8", 78));
     assert!(
         a.verdict.message().contains("not strictly increasing"),
         "{:?}",

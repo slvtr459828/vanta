@@ -9,6 +9,7 @@ pub mod hidden_log;
 pub mod hidden_register;
 pub mod history;
 pub mod kv_bank;
+mod kv_fleet;
 mod kv_harness;
 pub mod kv_random;
 pub mod kv_register;

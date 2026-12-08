@@ -812,7 +812,8 @@ mod tests {
 
     #[test]
     fn preload_slice_needs_no_marker_but_other_unmarked_slices_still_do() {
-        let preload = |key: &[u8]| -> Batch { (10, vec![vec![Mutation::Set(key.to_vec(), vec![1])]]) };
+        let preload =
+            |key: &[u8]| -> Batch { (10, vec![vec![Mutation::Set(key.to_vec(), vec![1])]]) };
         pass(&[], &[preload(&[PRELOAD_PREFIX, b"0"].concat())]);
         fail(&[], &[preload(b"a")], "has no marker");
     }

@@ -206,8 +206,8 @@ mod tests {
             .value
     }
 
-    fn cluster() -> Rc<Cluster<KvRandom<OK>>> {
-        let c = Cluster::boot(&topology(), BugFlags::default());
+    async fn cluster() -> Rc<Cluster<KvRandom<OK>>> {
+        let c = Cluster::boot(&topology(), BugFlags::default()).await;
         c.start_clients();
         c
     }
@@ -239,8 +239,9 @@ mod tests {
         let mut in_log = 0;
         for seed in 0..8 {
             let (txns, fin) = run(seed, async move {
-                let c = cluster();
-                let (pxm, logm) = (c.px.0, c.logs[1].0);
+                let c = cluster().await;
+                let core = c.fleet.stable_core().expect("gen khoẻ sau boot");
+                let (pxm, logm) = (core.proxy.0, core.logs[1].0);
                 sleep(Duration::from_millis(100)).await;
                 sim::partition(Domain::Machine(pxm), Domain::Machine(logm), Cut::Both)
                     .expect("root");
@@ -276,12 +277,12 @@ mod tests {
         let mut dead_mid_txn = 0;
         for seed in 0..12 {
             let (txns, crashed_at, fin) = run(seed, async move {
-                let c = cluster();
+                let c = cluster().await;
                 sleep(Duration::from_millis(137)).await;
                 let crashed_at = now().as_nanos();
                 for pc in c.clients.clone() {
                     sim::crash_process(pc).expect("root");
-                    c.recover(pc);
+                    c.revive_client(pc);
                 }
                 sleep(Duration::from_millis(200)).await;
                 let fin = heal(Rc::clone(&c), Rc::new(Cell::new(""))).await;
@@ -324,12 +325,12 @@ mod tests {
         }
         for seed in 0..5 {
             let (reads, future_version) = run(seed, async move {
-                let c = Cluster::<KvRandom<OK>>::boot(&topology(), BugFlags::default());
-                let (px, st) = (c.px, c.st);
+                let c = Cluster::<KvRandom<OK>>::boot(&topology(), BugFlags::default()).await;
+                let coords = c.fleet.coords;
                 let n: Rc<Cell<(u32, u32)>> = Rc::default();
                 let n2 = Rc::clone(&n);
                 spawn_in(c.clients[0], async move {
-                    let cl = Client::new(px, st);
+                    let cl = Client::discovering(coords);
                     loop {
                         let mut t = cl.begin().await.expect("grv");
                         let (reads, fv) = n2.get();
@@ -358,6 +359,7 @@ mod tests {
             txns: Vec::new(),
             fin: None,
             expires: 0,
+            rec: Vec::new(),
             stuck: Some("heal phase did not finish within T: stuck at step 'barrier'".into()),
         };
         let v = KvRandom::<OK>::check(&h);

@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use vanta_kv::client::{Client, Error, Transaction};
 use vanta_kv::resolver::WINDOW;
 use vanta_kv::types::{Batch, KeyRange, Mutation};
-use vanta_rt::{Addr, Duration, now, sleep};
+use vanta_rt::{Duration, now, sleep};
 use vanta_sim::{Ctx, Verdict, Workload};
 
 use crate::history::{Op, Outcome, Recorder, Txn};
@@ -91,10 +91,9 @@ async fn transfer(
 impl<const BUG: u8> Scenario for KvBank<BUG> {
     type State = ();
 
-    async fn setup(rec: &Recorder, px: Addr, st: Addr) {
-        let cl = Client::new(px, st);
+    async fn setup(rec: &Recorder, cl: &Client) {
         loop {
-            if let Some((id, idx, mut t)) = begin(rec, &cl, 0).await {
+            if let Some((id, idx, mut t)) = begin(rec, cl, 0).await {
                 for i in 0..ACCOUNTS {
                     let (key, value) = (acct(i), INITIAL.to_string().into_bytes());
                     t.set(&key, &value);

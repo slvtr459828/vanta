@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use vanta_kv::client::Client;
 use vanta_kv::types::Batch;
-use vanta_rt::{Addr, Duration, sleep};
+use vanta_rt::{Duration, sleep};
 use vanta_sim::{Ctx, Verdict, Workload};
 
 use crate::history::{Op, Outcome, Recorder, Txn};
@@ -46,10 +46,9 @@ fn num(v: Option<&[u8]>) -> Option<u8> {
 impl Scenario for KvWriteSkew {
     type State = ();
 
-    async fn setup(rec: &Recorder, px: Addr, st: Addr) {
-        let cl = Client::new(px, st);
+    async fn setup(rec: &Recorder, cl: &Client) {
         loop {
-            if let Some((id, idx, mut t)) = begin(rec, &cl, 0).await {
+            if let Some((id, idx, mut t)) = begin(rec, cl, 0).await {
                 for (p, s) in (0..PAIRS).flat_map(|p| [(p, 0), (p, 1)]) {
                     let (key, value) = (key(p, s), vec![b'0' + START]);
                     t.set(&key, &value);

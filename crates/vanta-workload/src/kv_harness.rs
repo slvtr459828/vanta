@@ -1,29 +1,31 @@
-//! Nền chung của các workload trên đường commit M1 (client -> proxy -> sequencer -> log -> storage): `kv-random`,
+//! Nền chung của các workload trên đường commit KV (client -> proxy -> sequencer -> log -> storage, có recovery): `kv-random`,
 //! `kv-bank`, `kv-write-skew`, `kv-register`. Mỗi workload chỉ viết `Scenario` (dữ liệu ban đầu và MỘT transaction của
 //! client) và hàm `check` trên history; topology, fault, liveness và barrier dùng chung ở đây.
 //!
 //! # Topology và lỗi
-//! Topology tĩnh của M2a phase 03 (`topology`): AZ0 = machine 0 (ROOT, không bao giờ là đích fault) + máy client; AZ1-3 mỗi
-//! AZ 3 máy. Ba log ở ba AZ khác nhau (không hai log cùng máy); sequencer + storage ở AZ1, proxy ở AZ2, resolver ở AZ3,
-//! mỗi vai trò một máy (máy còn lại để trống: đích partition vô nghĩa, như M1). Harness spawn vai trò trực tiếp, gen = 1
-//! (không worker, `Recruit`, sổ vai trò: phase 05a). `Driver` chạy với mọi machine (trừ machine 0) làm đích partition, NHƯNG
-//! `MachineCrash` và `SyncError` bị tắt (`swarm::disable`) và chỉ process client và storage là đích crash:
-//! sequencer/proxy/resolver/log không có recovery. Không sửa `Driver`.
+//! AZ0 = machine 0 (ROOT, không bao giờ là đích fault) + máy client; AZ1-3 mỗi AZ 3 máy, mỗi máy một worker, mỗi AZ một
+//! coordinator (`kv_fleet`). Gen 1 và mọi gen sau do master recovery R3 dựng (`vanta_kv::master`): harness chỉ kích master
+//! (`kv_fleet::kicker`) và đọc `CoreState`. Vai trò đổi máy theo gen nên `Driver` chạy với mọi machine (trừ machine 0) làm
+//! đích partition và KHÔNG có đích process: crash process do `crasher` (client, storage, coordinator, vai trò lõi của
+//! `CoreState` hiện tại). `MachineCrash` TẮT (06b); `SyncError` bật. Không sửa `Driver`.
 //!
-//! - **Storage crash** => restart ngay, rỗng, kéo lại từ một log; đọc chờ `applied >= rv` trong lúc đó.
+//! - **Storage crash** => restart ngay, rỗng, kéo lại từ log của gen hiện tại; đọc chờ `applied >= rv` trong lúc đó.
 //! - **Client crash** => transaction đang dở là `Unknown` (invoke đã ghi trước RPC đầu); client thay thế dùng `cid` MỚI
 //!   nên marker và trường `client` của history không trùng client cũ.
+//! - **Crash vai trò lõi** (master, proxy, resolver, log) và **coordinator**: tối đa một cái treo cùng lúc. Coordinator
+//!   được dựng lại ngay; vai trò lõi do kicker phát hiện và kích gen mới.
 //! - **Partition tường minh** (`chaos`): `Driver` chọn cặp machine không theo vai trò (phần lớn vô nghĩa), nên thêm một
-//!   task cắt đúng các cặp quan trọng (proxy-từng log, proxy-resolver, storage-từng log) và, khi cắt proxy-log, thường crash
-//!   storage ngay giữa lúc đó (C1 của phase 06 cần tổ hợp này). Cùng núm với `Driver` (`partition_every`,
-//!   `crash_process_every`) nên `--faults off`/`--disable-fault` tắt chúng theo.
+//!   task cắt đúng các cặp quan trọng của `CoreState` hiện tại (proxy-từng log, proxy-resolver, storage-từng log) và, khi cắt
+//!   proxy-log, thường crash storage ngay giữa lúc đó (C1 của phase 06 cần tổ hợp này). Cùng núm với `Driver`
+//!   (`partition_every`, `crash_process_every`) nên `--faults off`/`--disable-fault` tắt chúng theo.
 //!
 //! # Heal, liveness và kết thúc (ADR-0015 V6)
-//! `heal` (ngân sách `T`) gồm ba bước theo thứ tự, vượt ngân sách ở bất kỳ bước nào là `LivenessViolation` kèm tên
-//! bước kẹt: (1) mỗi slot client commit được ít nhất một transaction MỚI (bắt đầu sau heal); (2) giết MỌI process client
-//! (không còn commit nào đang bay từ client), commit transaction barrier từ ROOT và kéo một log tới hết version của nó. Mọi
-//! commit của client có `cv` nhỏ hơn `cv` barrier nên đã nằm trong log kéo về: log là bản chốt để checker so;
-//! (3) storage đuổi kịp `committed_version` của proxy: một đọc tại GRV mới phải trả đúng giá trị barrier.
+//! `heal` (ngân sách `T`) gồm bốn bước theo thứ tự, vượt ngân sách ở bất kỳ bước nào là `LivenessViolation` kèm tên
+//! bước kẹt: (0) một gen khoẻ: mọi vai trò lõi sống, proxy đã mở, hai lần quan sát cùng gen (kicker vẫn chạy, không kích
+//! ngẫu nhiên, không dặn master chết); (1) mỗi slot client commit được ít nhất một transaction MỚI (bắt đầu sau heal);
+//! (2) giết MỌI process client (không còn commit nào đang bay từ client), commit transaction barrier từ ROOT và kéo một
+//! log tới hết version của nó. Mọi commit của client có `cv` nhỏ hơn `cv` barrier nên đã nằm trong log kéo về: log là bản
+//! chốt để checker so; (3) storage đuổi kịp `committed_version` của proxy: một đọc tại GRV mới phải trả đúng giá trị barrier.
 //!
 //! Transaction chạy trong task phụ (`spawn`) của process client (ví dụ transaction "ngủ" của `kv-bank`) chết cùng
 //! process: không tính cho liveness của slot, và ở lúc heal bị giết như mọi thứ của client.
@@ -31,29 +33,25 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use vanta_kv::client::{Client, Error, Transaction};
-use vanta_kv::msg::{LogReq, LogResp};
+use vanta_kv::core_state::CoreState;
+use vanta_kv::msg::{LogReq, LogResp, PxReq, PxResp};
 use vanta_kv::rpc::RpcClient;
-use vanta_kv::types::{Batch, Version};
-use vanta_kv::{BugFlags, RPC_TIMEOUT, log, proxy, resolver, sequencer, storage};
+use vanta_kv::types::{Batch, Gen, Mutation, Version};
+use vanta_kv::{BugFlags, RPC_TIMEOUT, coord};
 use vanta_rt::sim::{
-    self, AzId, Cut, Domain, FaultConfig, FaultEvent, FaultKind, Targets, create_az,
-    create_machine, spawn_process_on,
+    self, AzId, Cut, Domain, FaultConfig, FaultKind, Targets, create_az, create_machine,
+    spawn_process_on,
 };
 use vanta_rt::sync::oneshot;
 use vanta_rt::{
-    Addr, Duration, Instant, MachineId, Port, ProcessId, Stream, kill, net, now, process_alive,
-    restart, sleep, spawn, spawn_in, with_rng,
+    Duration, Instant, MachineId, ProcessId, Stream, kill, now, process_alive, restart, sleep,
+    spawn, spawn_in, with_rng,
 };
 use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, swarm};
 
 use crate::history::{Op, Outcome, Recorder, Txn, feed_log};
-use crate::witness::{BARRIER_KEY, MARKER};
-
-const P_SEQ: Port = 9001;
-const P_PX: Port = 9002;
-const P_LOG: Port = 9003;
-const P_ST: Port = 9004;
-const P_RS: Port = 9005;
+use crate::kv_fleet::{Fleet, kicker};
+use crate::witness::{BARRIER_KEY, MARKER, PRELOAD_PREFIX};
 pub(crate) const CLIENTS: u8 = 3;
 
 pub(crate) fn below(n: u64) -> u64 {
@@ -75,14 +73,14 @@ pub(crate) fn why(e: Error) -> &'static str {
     }
 }
 
-/// Một kịch bản trên đường commit M1: dữ liệu ban đầu và một transaction của client.
+/// Một kịch bản trên đường commit KV: dữ liệu ban đầu và một transaction của client.
 pub(crate) trait Scenario: 'static {
     /// Trạng thái dùng chung của các client trong một seed (ví dụ số op đã dùng của từng key).
     type State: Default + 'static;
 
     /// Ghi dữ liệu ban đầu, một lần, TRƯỚC khi client chạy và trước fault (nên commit được ngay). Phải đi qua `begin` và
     /// `commit_marked` để vào history như transaction thường.
-    async fn setup(_rec: &Recorder, _px: Addr, _st: Addr) {}
+    async fn setup(_rec: &Recorder, _cl: &Client) {}
 
     /// Chạy một transaction (từ `invoke` tới `finish`); `true` nếu nó `Committed`.
     async fn txn(rec: &Recorder, state: &Self::State, cl: &Client, cid: u8) -> bool;
@@ -155,7 +153,7 @@ impl Live {
 }
 
 async fn client_loop<S: Scenario>(c: Rc<Cluster<S>>, slot: usize, cid: u8) {
-    let cl = Client::new(c.px, c.st).with_bugs(c.bugs);
+    let cl = Client::discovering(c.fleet.coords).with_bugs(c.bugs);
     loop {
         // Nghỉ 10..30 ms: ~1000 transaction mỗi seed với 3 client trong 10 s giả lập.
         sleep(Duration::from_millis(10 + below(21))).await;
@@ -166,52 +164,26 @@ async fn client_loop<S: Scenario>(c: Rc<Cluster<S>>, slot: usize, cid: u8) {
     }
 }
 
-/// Dựng và chạy lại các vai trò; giữ địa chỉ và process để phục hồi sau crash.
+/// Cluster của một seed: `Fleet` (coordinator, worker, kicker) cộng process client.
 pub(crate) struct Cluster<S: Scenario> {
     pub(crate) rec: Recorder,
     pub(crate) state: S::State,
     live: Live,
-    pub(crate) px: Addr,
-    pub(crate) st: Addr,
-    /// Ba log, mỗi log một AZ.
-    pub(crate) logs: [Addr; 3],
+    pub(crate) fleet: Rc<Fleet>,
     bugs: BugFlags,
-    /// Số lần `expire` của resolver đã chạy (`resolver::run`).
-    expires: Rc<Cell<u32>>,
-    /// Process storage (restart cùng `ProcessId` nên `Targets` của `Driver` vẫn đúng).
-    pub(crate) pst: ProcessId,
     /// Process client theo slot.
     pub(crate) clients: Vec<ProcessId>,
 }
 
-/// `restarted`: incarnation sau crash. `k9` và `c1` là đột biến của storage sau restart nên bị tắt ở lần boot đầu.
-fn spawn_storage(pst: ProcessId, logs: [Addr; 3], bugs: BugFlags, restarted: bool) {
-    let bugs = BugFlags {
-        k9: bugs.k9 && restarted,
-        c1: bugs.c1 && restarted,
-        ..bugs
-    };
-    spawn_in(pst, async move {
-        // Gen tĩnh: storage không có lý do thoát (`PullError` là bug giao thức), nên coi là seed fail.
-        if let Err(e) = storage::run(net::listen(P_ST).expect("listen"), logs, bugs).await {
-            panic!("storage thoát: {e:?}");
-        }
-    })
-    .expect("alive");
-}
-
-/// Vị trí các vai trò (xem đầu file). `machines`: mọi machine trừ machine 0 (đích partition của `Driver`).
+/// Vị trí máy (xem đầu file). `machines`: mọi machine trừ machine 0 (đích partition của `Driver`).
 pub(crate) struct Topo {
-    seq: MachineId,
-    px: MachineId,
-    rs: MachineId,
-    st: MachineId,
-    logs: [MachineId; 3],
+    /// Ba máy của mỗi AZ1-3.
+    az: [[MachineId; 3]; 3],
     clients: Vec<MachineId>,
     pub(crate) machines: Vec<MachineId>,
 }
 
-/// Dựng AZ và machine: AZ1-3 mỗi AZ 3 máy (máy 0 = log của AZ đó), AZ0 = ROOT + `CLIENTS` máy client.
+/// Dựng AZ và machine: AZ1-3 mỗi AZ 3 máy, AZ0 = ROOT + `CLIENTS` máy client.
 pub(crate) fn topology() -> Topo {
     let azs = [
         create_az().expect("root"),
@@ -224,46 +196,20 @@ pub(crate) fn topology() -> Topo {
     let mut machines: Vec<MachineId> = rows.iter().flatten().copied().collect();
     machines.extend(&clients);
     Topo {
-        seq: rows[0][1],
-        st: rows[0][2],
-        px: rows[1][1],
-        rs: rows[2][1],
-        logs: [rows[0][0], rows[1][0], rows[2][0]],
+        az: rows,
         clients,
         machines,
     }
 }
 
 impl<S: Scenario> Cluster<S> {
-    pub(crate) fn boot(t: &Topo, bugs: BugFlags) -> Rc<Cluster<S>> {
-        let p = |m| spawn_process_on(m).expect("up");
-        let expires = Rc::new(Cell::new(0));
-        let (ps, pp, pt, pr) = (p(t.seq), p(t.px), p(t.st), p(t.rs));
-        let logs = t.logs.map(|m| (m, P_LOG));
-        let (seq, rs) = (t.seq, t.rs);
-        spawn_in(ps, async {
-            sequencer::run(net::listen(P_SEQ).expect("listen")).await
-        })
-        .expect("alive");
-        for m in t.logs {
-            spawn_in(p(m), async move {
-                log::run_genesis(net::listen(P_LOG).expect("listen"), bugs).await
-            })
-            .expect("alive");
+    /// Dựng coordinator, worker, kicker và chờ gen 1 `Opened`. `bugs` là cờ đột biến của fixture.
+    pub(crate) async fn boot(t: &Topo, bugs: BugFlags) -> Rc<Cluster<S>> {
+        let fleet = Fleet::boot(&t.az, bugs);
+        let _ = spawn(kicker(Rc::clone(&fleet)));
+        while fleet.stable_core().is_none() {
+            sleep(Duration::from_millis(1)).await;
         }
-        let ex = Rc::clone(&expires);
-        spawn_in(pr, async move {
-            resolver::run(net::listen(P_RS).expect("listen"), bugs, ex).await
-        })
-        .expect("alive");
-        spawn_in(pp, async move {
-            let listener = net::listen(P_PX).expect("listen");
-            if let Err(e) = proxy::run(listener, (seq, P_SEQ), (rs, P_RS), logs, bugs).await {
-                panic!("proxy thoát: {e:?}");
-            }
-        })
-        .expect("alive");
-        spawn_storage(pt, logs, bugs, false);
         Rc::new(Cluster {
             rec: Recorder::default(),
             state: S::State::default(),
@@ -272,13 +218,13 @@ impl<S: Scenario> Cluster<S> {
                 healing: Cell::new(false),
                 fresh: RefCell::new([false; CLIENTS as usize]),
             },
-            px: (t.px, P_PX),
-            st: (t.st, P_ST),
-            logs,
+            fleet,
             bugs,
-            expires,
-            pst: pt,
-            clients: t.clients.iter().map(|m| p(*m)).collect(),
+            clients: t
+                .clients
+                .iter()
+                .map(|m| spawn_process_on(*m).expect("up"))
+                .collect(),
         })
     }
 
@@ -290,19 +236,15 @@ impl<S: Scenario> Cluster<S> {
         }
     }
 
-    /// Đích crash của `Driver`: client và storage.
-    fn crash_targets(&self) -> Vec<ProcessId> {
-        let mut v = self.clients.clone();
-        v.push(self.pst);
-        v
+    /// Client của ROOT (setup, barrier, heal): tìm đường qua `CoreState` như client thật.
+    pub(crate) fn root_client(&self) -> Client {
+        Client::discovering(self.fleet.coords)
     }
 
-    /// Process `pid` vừa bị crash: dựng lại ngay. Storage về rỗng (kéo lại từ log); client thay thế dùng `cid` mới.
-    pub(crate) fn recover(self: &Rc<Self>, pid: ProcessId) {
+    /// Dựng lại client vừa crash với `cid` mới (marker và history không trùng client cũ).
+    pub(crate) fn revive_client(self: &Rc<Self>, pid: ProcessId) {
         let _ = restart(pid);
-        if pid == self.pst {
-            spawn_storage(pid, self.logs, self.bugs, true);
-        } else if let Some(slot) = self.clients.iter().position(|c| *c == pid) {
+        if let Some(slot) = self.clients.iter().position(|c| *c == pid) {
             let cid = self.live.next_cid.get();
             self.live
                 .next_cid
@@ -312,22 +254,78 @@ impl<S: Scenario> Cluster<S> {
     }
 
     /// Crash storage rồi dựng lại ngay (lịch tường minh của `chaos`).
-    pub(crate) fn crash_storage(self: &Rc<Self>) {
-        if process_alive(self.pst) && sim::crash_process(self.pst).is_ok() {
-            self.recover(self.pst);
+    pub(crate) fn crash_storage(&self) {
+        if let Some(row) = self.fleet.storage_row()
+            && process_alive(row.pid)
+            && sim::crash_process(row.pid).is_ok()
+        {
+            self.fleet.respawn_storage(&row);
+        }
+    }
+
+    /// Crash một process do lịch fault chọn: client (dựng lại cid mới), storage, coordinator hoặc vai trò lõi của
+    /// `CoreState` hiện tại (coordinator và vai trò lõi tối đa một cái treo, xem `Fleet::may_crash_core`).
+    fn crash_one(self: &Rc<Self>) {
+        let f = &self.fleet;
+        let r = below(100);
+        let core = f.probe().confirmed();
+        if r >= 40 && f.may_crash_core() {
+            if r < 60 {
+                let i = usize::try_from(below(3)).expect("small");
+                f.crash_core(f.coord_pid(i), true);
+            } else if let Some(c) = core {
+                let roles = [
+                    c.master, c.proxy, c.resolver, c.logs[0], c.logs[1], c.logs[2],
+                ];
+                let a = roles[usize::try_from(below(roles.len() as u64)).expect("small")];
+                if let Some(pid) = f.pid_of(a) {
+                    f.crash_core(pid, false);
+                }
+            }
+        } else if r < 25 {
+            let pid =
+                self.clients[usize::try_from(below(self.clients.len() as u64)).expect("small")];
+            if process_alive(pid) && sim::crash_process(pid).is_ok() {
+                self.revive_client(pid);
+            }
+        } else {
+            self.crash_storage();
         }
     }
 }
 
-/// Partition tường minh giữa các vai trò quan trọng (`pairs`: ba cặp proxy-log đứng đầu), cộng crash storage giữa lúc cắt proxy-log. Cùng cadence và độ dài
-/// với `Driver` (`partition_every`, `partition_len_*`, `partition_asym_ppm`); crash chỉ khi `crash_process_every > 0`.
-/// Chạy tới `end`, mọi partition của nó đã heal khi trả về.
-async fn chaos<S: Scenario>(
-    c: Rc<Cluster<S>>,
-    f: FaultConfig,
-    pairs: &[(MachineId, MachineId)],
-    end: Instant,
-) {
+/// Ba cặp đầu là proxy-log (cặp combo của `chaos`), rồi proxy-resolver, rồi storage-từng log, theo `CoreState` hiện tại.
+fn core_pairs(f: &Fleet) -> Vec<(MachineId, MachineId)> {
+    let Some(c) = f.probe().confirmed() else {
+        return Vec::new();
+    };
+    let mut p: Vec<_> = c.logs.iter().map(|l| (c.proxy.0, l.0)).collect();
+    p.push((c.proxy.0, c.resolver.0));
+    p.extend(c.logs.iter().map(|l| (c.storage.0, l.0)));
+    p.into_iter().filter(|(a, b)| a != b).collect()
+}
+
+/// Lịch crash tường minh: `Driver` không còn đích process (vai trò đổi theo gen), nên chaos tự crash theo cùng cadence
+/// `crash_process_every` (`--faults off`/`--disable-fault` tắt theo).
+async fn crasher<S: Scenario>(c: Rc<Cluster<S>>, f: FaultConfig, end: Instant) {
+    let every = f.crash_process_every.as_nanos();
+    if every == 0 {
+        return;
+    }
+    loop {
+        let gap = Duration::from_nanos(1 + below(2 * every));
+        if now() + gap >= end {
+            return;
+        }
+        sleep(gap).await;
+        c.crash_one();
+    }
+}
+
+/// Partition tường minh giữa các vai trò quan trọng của `CoreState` hiện tại, cộng crash storage giữa lúc cắt proxy-log.
+/// Cùng cadence và độ dài với `Driver` (`partition_every`, `partition_len_*`, `partition_asym_ppm`); crash chỉ khi
+/// `crash_process_every > 0`. Chạy tới `end`, mọi partition của nó đã heal khi trả về.
+async fn chaos<S: Scenario>(c: Rc<Cluster<S>>, f: FaultConfig, end: Instant) {
     let every = f.partition_every.as_nanos();
     if every == 0 {
         return;
@@ -338,6 +336,10 @@ async fn chaos<S: Scenario>(
             return;
         }
         sleep(gap).await;
+        let pairs = core_pairs(&c.fleet);
+        if pairs.len() < 7 {
+            continue;
+        }
         // Có crash thì một nửa số lần cắt là một cặp proxy-log (ba cặp đầu), đi kèm crash storage; còn lại chọn đều.
         let combo = f.crash_process_every.as_nanos() > 0 && below(2) == 0;
         let i = if combo {
@@ -372,10 +374,11 @@ async fn chaos<S: Scenario>(
 }
 
 /// Barrier (V6): commit tới khi `Committed`, rồi kéo log từ đầu tới hết version đó. Log chỉ giao tới KCV nên `cv` tới được
-/// khi proxy gửi batch kế (GRV của harness, hoặc nhịp `proxy::HEARTBEAT`). Chạy trong ROOT. Trả `(cv, log,
-/// lần thử thành công)`.
-async fn barrier(px: Addr, st: Addr, log_addr: Addr) -> (Version, Vec<Batch>, u64) {
-    let cl = Client::new(px, st);
+/// khi proxy gửi batch kế (GRV của harness, hoặc nhịp `proxy::HEARTBEAT`). Chạy trong ROOT. Sau recovery, log của gen mới
+/// giao cả tiền tố (chuỗi nhiều tầng) nên cùng một `Pull` từ 0 trả lịch sử đầy đủ; gen đổi giữa chừng thì dò lại `CoreState`
+/// và kéo lại từ đầu. Trả `(cv, log, lần thử thành công)`.
+async fn barrier<S: Scenario>(c: &Cluster<S>) -> (Version, Vec<Batch>, u64) {
+    let cl = c.root_client();
     let mut attempt = 0u64;
     let cv = loop {
         attempt += 1;
@@ -387,34 +390,55 @@ async fn barrier(px: Addr, st: Addr, log_addr: Addr) -> (Version, Vec<Batch>, u6
         }
         sleep(Duration::from_millis(1)).await;
     };
-    let rpc = RpcClient::<LogReq, LogResp>::new(log_addr);
-    let (mut from, mut all) = (0, Vec::new());
-    loop {
-        let req = LogReq::Pull {
-            generation: 1,
-            from,
-            max_bytes: 1 << 20,
+    let pc = coord::Client::new(c.fleet.coords);
+    'regen: loop {
+        let Some(core) = peek_core(&pc).await else {
+            sleep(Duration::from_millis(1)).await;
+            continue;
         };
-        match rpc.call(&req, RPC_TIMEOUT).await {
-            Ok(LogResp::Batches {
-                last_version,
-                batches,
-                ..
-            }) => {
-                if let Some(b) = batches.last() {
-                    from = b.0;
+        let (mut from, mut all) = (0, Vec::new());
+        let mut i = 0;
+        let mut rpc = RpcClient::<LogReq, LogResp>::new(core.logs[i]);
+        loop {
+            let req = LogReq::Pull {
+                generation: core.generation,
+                from,
+                max_bytes: 1 << 20,
+            };
+            match rpc.call(&req, RPC_TIMEOUT).await {
+                Ok(LogResp::Batches { batches, .. }) => {
+                    if let Some(b) = batches.last() {
+                        from = b.0;
+                    }
+                    all.extend(batches);
+                    // Không đòi một pull rỗng: cụm đột biến K6/D12 đẩy KCV liên tục (mỗi 1 ms một batch rỗng) nên pull
+                    // luôn thấy batch mới. Batch cuối đã tới `cv` là đủ: mọi batch `<= cv` đã nằm trong `all`. Không dùng
+                    // `last_version` của reply: đó là đuôi log, không phải batch cuối được giao (reply bị cắt ở `max_bytes`).
+                    if all.last().is_some_and(|b| b.0 >= cv) {
+                        return (cv, all, attempt);
+                    }
                 }
-                all.extend(batches);
-                // Không đòi một pull rỗng: cụm đột biến K6/D12 đẩy KCV liên tục (mỗi 1 ms một batch rỗng) nên pull
-                // luôn thấy batch mới. `last_version >= cv` là đủ: mọi batch `<= cv` đã nằm trong `all`.
-                if last_version >= cv {
-                    return (cv, all, attempt);
+                // Gen đã sang: dò `CoreState` mới, kéo lại từ đầu. `NotYet`: gen mới chưa có `Append` đầu, thử lại.
+                Ok(LogResp::WrongGen { .. } | LogResp::Locked { .. }) => {
+                    sleep(Duration::from_millis(1)).await;
+                    continue 'regen;
+                }
+                Ok(LogResp::NotYet) => sleep(Duration::from_millis(1)).await,
+                Ok(other) => panic!("log trả {other:?} cho pull"),
+                Err(_) => {
+                    i = (i + 1) % 3;
+                    rpc = RpcClient::new(core.logs[i]);
+                    sleep(Duration::from_millis(1)).await;
                 }
             }
-            Ok(other) => panic!("log trả {other:?} cho pull"),
-            Err(_) => sleep(Duration::from_millis(1)).await,
         }
     }
+}
+
+/// `CoreState` hiện hành theo `peek` (có thể chưa chốt; nơi gọi chịu lỗi bằng cách thử lại).
+async fn peek_core(pc: &coord::Client) -> Option<CoreState> {
+    let r = pc.peek().await.ok().filter(|r| r.value_gen > 0)?;
+    CoreState::decode(&r.value).ok()
 }
 
 /// Kết quả giai đoạn heal.
@@ -427,9 +451,20 @@ pub(crate) struct Fin {
     pub(crate) storage_ok: bool,
 }
 
-/// Giai đoạn heal (ba bước, xem đầu file). `stage` ghi bước đang chạy để báo kẹt ở đâu khi quá ngân sách.
+/// Giai đoạn heal (bốn bước, xem đầu file). `stage` ghi bước đang chạy để báo kẹt ở đâu khi quá ngân sách.
 pub(crate) async fn heal<S: Scenario>(c: Rc<Cluster<S>>, stage: Rc<Cell<&'static str>>) -> Fin {
     c.live.healing.set(true);
+    c.fleet.chaos.set(false);
+    stage.set("a stable generation: every core role alive and opened");
+    // Hai lần quan sát cách nhau một nhịp cùng một gen khoẻ: recovery đang chạy hoặc vai trò vừa chết thì chưa tính.
+    let mut seen: Option<Gen> = None;
+    loop {
+        match c.fleet.stable_core() {
+            Some(core) if seen == Some(core.generation) => break,
+            s => seen = s.map(|core| core.generation),
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
     stage.set("clients commit a new transaction");
     while !c.live.missing().is_empty() {
         sleep(Duration::from_millis(1)).await;
@@ -440,9 +475,9 @@ pub(crate) async fn heal<S: Scenario>(c: Rc<Cluster<S>>, stage: Rc<Cell<&'static
         let _ = kill(*pc);
     }
     stage.set("barrier and log pull");
-    let (barrier_cv, log, attempt) = barrier(c.px, c.st, c.logs[0]).await;
+    let (barrier_cv, log, attempt) = barrier(&c).await;
     stage.set("storage catches up with the proxy");
-    let cl = Client::new(c.px, c.st);
+    let cl = c.root_client();
     let value = loop {
         if let Ok(mut t) = cl.begin().await
             && let Ok(v) = t.get(BARRIER_KEY).await
@@ -465,6 +500,8 @@ pub struct History {
     pub(crate) stuck: Option<String>,
     /// Số lần `expire` của resolver đã chạy (số đo; không vào digest).
     pub(crate) expires: u32,
+    /// Số đo của recovery (nhãn crash bước 1-8, zombie, kicker): không vào digest.
+    pub(crate) rec: Vec<(&'static str, u64)>,
 }
 
 impl HistoryHash for History {
@@ -489,47 +526,95 @@ impl HistoryHash for History {
     }
 }
 
+/// Số đo recovery cho `stats`: nhãn crash bước, zombie master, và cơ cấu kích.
+fn recovery_stats(f: &Fleet) -> Vec<(&'static str, u64)> {
+    const STEP: [&str; 8] = [
+        "crash_step_1",
+        "crash_step_2",
+        "crash_step_3",
+        "crash_step_4",
+        "crash_step_5",
+        "crash_step_6",
+        "crash_step_7",
+        "crash_step_8",
+    ];
+    let p = f.probe();
+    let c = *f.counters.borrow();
+    let mut v: Vec<(&'static str, u64)> = STEP
+        .iter()
+        .zip(&p.hits)
+        .map(|(k, h)| (*k, h.get()))
+        .collect();
+    v.extend([
+        ("zombie_master", p.zombie.get()),
+        ("gens_opened", p.opened_gen.get()),
+        ("kicks", c.kicks),
+        ("kick_dead_role", c.kick_dead_role),
+        ("kick_random", c.kick_random),
+        ("kick_stacked", c.kick_stacked),
+        ("rekick_failed", c.rekick_failed),
+        ("rekick_watchdog", c.rekick_watchdog),
+        ("core_crashes", c.core_crashes),
+        ("coord_crashes", c.coord_crashes),
+        ("rec_n", c.rec_ge[0]),
+        ("rec_ge_50ms", c.rec_ge[1]),
+        ("rec_ge_200ms", c.rec_ge[2]),
+        ("rec_ge_800ms", c.rec_ge[3]),
+    ]);
+    v
+}
+
 /// Chạy một seed: dựng cluster, `setup`, client + chaos + fault, heal. `bugs` là cờ đột biến của fixture.
 pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
     let topo = topology();
-    let c = Cluster::<S>::boot(&topo, bugs);
-    S::setup(&c.rec, c.px, c.st).await;
+    let c = Cluster::<S>::boot(&topo, bugs).await;
+    S::setup(&c.rec, &c.root_client()).await;
+    preload(&c, ctx.preload_bytes).await;
     c.start_clients();
 
-    // M1 không crash máy (docs/fault-model.md): `Driver` dùng `Targets.machines` cho cả crash máy lẫn partition, nên
-    // tắt `MachineCrash`, giữ mọi machine làm đích partition và chỉ đưa process client/storage vào đích crash.
-    // `SyncError` cũng tắt: log đã bền nên `sync` lỗi làm log tự crash (đúng, `docs/disk-contract.md`), mà harness M1 chỉ
-    // dựng lại client và storage. Đường crash/sync lỗi của log do workload `log-server` kiểm.
+    // M2a không crash máy (docs/fault-model.md, 06b): `Driver` dùng `Targets.machines` cho cả crash máy lẫn partition, nên
+    // tắt `MachineCrash` và giữ mọi machine làm đích partition. Crash process do `crasher` (đích đổi theo gen nên không
+    // đưa cho `Driver`); `SyncError` bật: coordinator và log tự crash khi `sync` lỗi, harness dựng lại coordinator và
+    // kicker thay vai trò chết.
     let mut ctx = ctx;
-    swarm::disable(
-        &mut ctx.faults,
-        &[FaultKind::MachineCrash, FaultKind::SyncError],
-    );
+    swarm::disable(&mut ctx.faults, &[FaultKind::MachineCrash]);
+    // Kích ngẫu nhiên và "master chết ở bước k" là crash process: theo núm `crash_process_every`. Không có thì lịch kích
+    // cố định (một lần giữa giai đoạn lỗi) để `--faults off` vẫn đo được heal có kèm một recovery.
+    if ctx.faults.crash_process_every.as_nanos() > 0 {
+        c.fleet.chaos.set(true);
+    } else {
+        let (f, half) = (
+            Rc::clone(&c.fleet),
+            Duration::from_nanos(ctx.fault_window.as_nanos() / 2),
+        );
+        let _ = spawn(async move {
+            sleep(half).await;
+            f.force_kick.set(true);
+        });
+    }
     let end = now() + ctx.fault_window;
-    // Ba cặp đầu là proxy-log (cặp combo của `chaos`), rồi proxy-resolver, rồi storage-từng log.
-    let mut pairs: Vec<(MachineId, MachineId)> = topo.logs.iter().map(|l| (topo.px, *l)).collect();
-    pairs.push((topo.px, topo.rs));
-    pairs.extend(topo.logs.iter().map(|l| (topo.st, *l)));
     let (done_tx, done_rx) = oneshot::channel();
     let (cc, faults) = (Rc::clone(&c), ctx.faults);
     let _ = spawn(async move {
-        chaos(cc, faults, &pairs, end).await;
+        chaos(cc, faults, end).await;
         let _ = done_tx.send(());
     });
-    let cc = Rc::clone(&c);
+    let (done2_tx, done2_rx) = oneshot::channel();
+    let (cc, faults) = (Rc::clone(&c), ctx.faults);
+    let _ = spawn(async move {
+        crasher(cc, faults, end).await;
+        let _ = done2_tx.send(());
+    });
     ctx.fault_phase(
         Targets {
             machines: topo.machines.clone(),
-            processes: c.crash_targets(),
+            processes: Vec::new(),
         },
-        move |ev| {
-            if let FaultEvent::ProcessCrash(p) = ev {
-                cc.recover(p);
-            }
-        },
+        |_| {},
     )
     .await;
     let _ = done_rx.await;
+    let _ = done2_rx.await;
 
     let stage = Rc::new(Cell::new("not started"));
     let fin = ctx
@@ -546,7 +631,8 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         txns: c.rec.snapshot(),
         fin,
         stuck,
-        expires: c.expires.get(),
+        expires: c.fleet.env.expires.get(),
+        rec: recovery_stats(&c.fleet),
     }
 }
 
@@ -572,12 +658,12 @@ pub(crate) fn check_kv(h: &History, f: impl FnOnce(&[Txn], &[Batch]) -> Verdict)
     f(&h.txns, &fin.log)
 }
 
-/// `Workload::stats` chung: cơ cấu outcome của mọi transaction và số lần `expire` của resolver.
+/// `Workload::stats` chung: cơ cấu outcome của mọi transaction, số lần `expire` của resolver và số đo recovery.
 pub(crate) fn stats(h: &History) -> Vec<(&'static str, u64)> {
     let n = |f: &dyn Fn(&Outcome) -> bool| h.txns.iter().filter(|t| f(&t.outcome)).count() as u64;
     let aborted = |why: &str| n(&|o| matches!(o, Outcome::Aborted(w) if *w == why));
     let (conflict, too_old) = (aborted("conflict"), aborted("too_old"));
-    vec![
+    let mut v = vec![
         ("txns", h.txns.len() as u64),
         ("committed", n(&|o| matches!(o, Outcome::Committed(..)))),
         ("read_only", n(&|o| matches!(o, Outcome::ReadOnly))),
@@ -589,5 +675,44 @@ pub(crate) fn stats(h: &History) -> Vec<(&'static str, u64)> {
             n(&|o| matches!(o, Outcome::Aborted(_))) - conflict - too_old,
         ),
         ("resolver_expires", u64::from(h.expires)),
-    ]
+    ];
+    v.extend(h.rec.iter().copied());
+    v
+}
+
+/// Preload (`--preload-bytes`): ghi ~`bytes` byte dưới `PRELOAD_PREFIX` qua proxy (commit thô, 4 x 128 KiB mỗi lần) TRƯỚC khi
+/// client chạy và trước fault, để log/storage có lịch sử lớn khi recovery chép và storage kéo lại. Không vào history:
+/// witness chấp nhận slice preload (`witness::PRELOAD_PREFIX`).
+async fn preload<S: Scenario>(c: &Cluster<S>, bytes: u64) {
+    const VALUE: usize = 128 * 1024;
+    let per_commit = 4;
+    let n = bytes.div_ceil((VALUE * per_commit) as u64);
+    let mut done = 0u64;
+    while done < n {
+        let Some(core) = c.fleet.stable_core() else {
+            sleep(Duration::from_millis(1)).await;
+            continue;
+        };
+        let px = RpcClient::<PxReq, PxResp>::new(core.proxy);
+        let Ok(PxResp::Grv(rv)) = px.call(&PxReq::Grv, RPC_TIMEOUT).await else {
+            sleep(Duration::from_millis(1)).await;
+            continue;
+        };
+        let writes = (0..per_commit)
+            .map(|j| {
+                let mut k = PRELOAD_PREFIX.to_vec();
+                k.extend_from_slice(format!("{done:08}-{j}").as_bytes());
+                Mutation::Set(k, vec![b'p'; VALUE])
+            })
+            .collect();
+        let req = PxReq::Commit {
+            rv,
+            reads: Vec::new(),
+            writes,
+            wranges: Vec::new(),
+        };
+        if let Ok(PxResp::Committed { .. }) = px.call(&req, RPC_TIMEOUT).await {
+            done += 1;
+        }
+    }
 }
