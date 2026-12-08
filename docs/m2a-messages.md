@@ -174,7 +174,7 @@ Domain = Node { label: bytes, children: Vec<Domain> } | Leaf { worker: Addr }
   epoch 2.
 - Pin golden sinh ở phase 02–06 là **nháp**: sinh lại tự do trong khi `FORMAT_EPOCH` = 2 chưa khoá. **Phase 07 khoá.**
   Không tăng lên 3 giữa chừng; sửa byte trước khoá thì chỉ sinh lại pin.
-- `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 11): **chờ quyết định phase 00** (spike đo topology mới).
+- `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 11): **tăng 11 → 12** (quyết định phase 00) ở commit đầu làm đổi digest golden M1 (phase 02 hoặc 03); phase 06b tăng 12 → 13 khi thêm `AzLoss`/`AzPartition`.
   `crates/vanta-rt/tests/golden.rs` (`assert_eq!(SEED_EPOCH, 11, …)`, dòng 19) phải sửa mỗi lần `SEED_EPOCH` đổi, cùng
   bảng `GOLDEN` và `golden/digests.txt`.
 

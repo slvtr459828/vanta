@@ -1,7 +1,7 @@
 # Phase 00 — Spike đo chi phí seed và thời gian chép (code bỏ đi)
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 3d
+- Ưu tiên: P1 · Trạng thái: Done (2026-12-08) · Effort: 3d
 - Có số thật trước khi chốt ngân sách CPU-h và trước khi tin cổng thời gian. M1: 46 ms CPU/seed (`-j1`), 65 CPU-h cho
   10⁶ × 4 workload. M2a có thêm ≈ 7 process, đĩa, 3× append, recovery.
 - <!-- Red Team: spike thu nhỏ thành lát dọc, chép 64 MiB tính bằng công thức, không recovery giả - 2026-12-08 -->
@@ -33,6 +33,11 @@
 - Chốt có tăng `SEED_EPOCH` không (gần như chắc chắn có, vì topology đổi): ghi quyết định cho phase 01.
 - Ghi thời gian chép 64 MiB giả lập (công thức); nếu > 3 s thì báo ngay (cổng p99 < 5 s gồm cả phát hiện, khoá, register).
 - Code spike đã xoá.
+
+## Kết quả
+Xong 2026-12-08. Số đo, bảng CPU-h tính lại, so trần 1.500 và các quyết định chốt (`FAULT_WINDOW`, txn/seed, PR, `THROUGHPUT`,
+`SEED_EPOCH` 11 → 12) nằm ở `plan.md` mục "Số đo spike", "Ngân sách CPU-h" và "Quyết định chốt". Tóm tắt: 130,7 ms/seed (1,73× M1 cùng
+máy), dự báo 1.536 CPU-h bảng gốc (102% trần) → 985 sau quy tắc giảm (66%), ×2 an toàn 1.970 (131%); chép 64 MiB ≈ 1,1–1,7 s ≤ 3 s.
 
 ## KHÔNG làm
 - Tối ưu executor hay disk sim.

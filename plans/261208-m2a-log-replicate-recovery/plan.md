@@ -25,8 +25,8 @@ Validation Log), `../../docs/adr/0016-coordinator-la-quorum-register.md` (C1–C
 
 | # | Phase | Bước roadmap | Status | Effort | Link |
 |---|---|---|---|---|---|
-| 0 | Spike lát dọc đo ms/seed và RSS (code bỏ đi) | phase 0 | Pending | 3d | [phase-00](./phase-00-spike-chi-phi-seed.md) |
-| 1 | Hợp đồng message toàn M2a, `CoreState`, epoch, catalog dự kiến | — | Pending | 3d | [phase-01](./phase-01-hop-dong-message.md) |
+| 0 | Spike lát dọc đo ms/seed và RSS (code bỏ đi) | phase 0 | Done | 3d | [phase-00](./phase-00-spike-chi-phi-seed.md) |
+| 1 | Hợp đồng message toàn M2a, `CoreState`, epoch, catalog dự kiến | — | Done | 3d | [phase-01](./phase-01-hop-dong-message.md) |
 | 2 | Log server bền trên `Disk` (viết mới) | A0 | Pending | 3w | [phase-02](./phase-02-log-server-ben.md) |
 | 3 | Replicate 3/3 tĩnh, GRV qua append, đẩy KCV | A1 | Pending | 2.5w | [phase-03](./phase-03-replicate-tinh-worker.md) |
 | 4 | Coordinator register chạy riêng | A2 | Pending | 1.5w | [phase-04](./phase-04-coordinator-register.md) |
@@ -78,29 +78,109 @@ Bug mới đặt tên `D1..`; bản log server của bug M0 giữ tên gốc kè
 điều kiện lộ, lớp phòng thủ che và phase gài: phase 01 (D15 gộp vào D4, C2 thành ablation D8 ở 06b). Ngân sách như M1: bug
 đơn ≤ 10⁴ seed, bug kết hợp ≤ 10⁵.
 
+## Số đo spike
+<!-- Phase 00 (2026-12-08): spike lát dọc đã xoá, số đo ghi lại ở đây -->
+Máy: i7-10510U, 4 core / 8 thread, load 2,5–4 suốt lúc đo (dùng chung). Release `--cfg vanta_sim`, `vsim run -j 1 --liveness-k 3`,
+swarm fault bật, 10 s giả lập/seed, 300 seed/lần (lịch sử dài: 10 seed/lần), **trung vị 7 lần xen kẽ**; CPU = user+sys của process
+chia số seed (`/usr/bin/time`), cùng phương pháp M1. Mọi lần: pass, 0 fail.
+
+Spike (code bỏ đi, trên đường commit M1): AZ0 chỉ harness và 3 client; AZ1–3 mỗi AZ một máy chạy 1 log + 1 coordinator giả; sequencer
+(AZ1), proxy (AZ2), resolver + storage (AZ3) rải đều. Log tự viết: bản ghi `[len][crc32c][payload]`, `write_at` + `sync` trước khi
+ack, `kcv` = `prev` của append mới nhất, chỉ giao cho storage phần `≤ kcv`. Coordinator giả: ghi 512 B + sync mỗi request; master giả
+ghi slot cả 3 mỗi 1 s. Proxy append 3 log song song, ack khi 3/3. GRV gom theo batch, mỗi batch GRV đi qua sequencer, resolver,
+3 log (batch rỗng nếu không có commit), trả `rv = v` khi 3/3; sau batch đã trả GRV, nếu rảnh Δ = 1 ms thì đẩy KCV bằng batch rỗng.
+Checker giả (không witness), không recovery.
+
+| Cấu hình | ms CPU/seed | txn/seed | poll/seed | event/seed | alloc/seed | RSS đỉnh | µs/txn |
+|---|---|---|---|---|---|---|---|
+| M1 hiện có (`kv-random`) | **75,5** | 1 142 | 60 041 | 217 k | 384 582 | 9,4 MiB | 66 |
+| + 3 log bền + 3 coordinator giả (GRV trả ngay, `kcv = v`) | 93,6 | 1 071 | 73 127 | 251 k | 458 528 | 11,4 MiB | 87 |
+| + GRV qua append rỗng (`kcv = v`, chưa đẩy KCV) | 123,2 | 867 | 97 960 | — | 619 317 | 11,2 MiB | 142 |
+| **M2a spike đầy đủ** (+ `kcv = prev` và đẩy KCV) | **130,7** | **832** | **106 682** | **343 k** | **675 818** | **11,0 MiB** | 157 |
+| Đầy đủ + lịch sử dài 64 MiB qua đường append | 4 100 | 741 | 112 140 | — | 592 132 | **784 MiB** | — |
+
+- Tỉ lệ M2a/M1 = **1,73×** ms/seed (cùng điều kiện, xen kẽ); mỗi txn 2,4× vì GRV qua append kéo dài từng txn nên 1 seed chứa ít txn hơn
+  (832 so với 1 142). CPU tỉ lệ theo poll: ≈ 1,25 µs/poll ở mọi cấu hình.
+- **Phần append rỗng GRV + đẩy KCV** = +29,6 ms (GRV qua append) + 7,5 ms (đẩy KCV) = **37,1 ms, 28% của 130,7 ms**
+  (+33,5 k poll). Replicate 3/3 + đĩa + coordinator giả = +18,1 ms (+24% so M1). Cả hai đều là giá của quyết định (R1, R4).
+- Nền cố định lớn: quét `THINK` ×1/×2/×3 (nghỉ 10–30 / 20–60 / 30–90 ms; 7 lần × 150 seed) cho 120,5 / 94,7 / 72,7 ms ứng với
+  831 / 534 / 394 txn. Hạ một nửa txn chỉ giảm ≈ 21–25% CPU (≈ 40–50 ms/seed không phụ thuộc txn: tick watchdog/ping RPC, long-poll
+  pull, heal). Vì vậy giảm txn/seed là đòn bẩy yếu.
+- **Lịch sử dài** sinh bằng 128 commit × 4 value 128 KiB (64 MiB) qua proxy -> resolver -> 3 log, trước client. 4,1 s CPU/seed
+  (≈ 3,9 s user), `perf`: ≈ 65% ở `encode_frame` + `FrameReader::pop` + `serve_conn` (CRC32C khung RPC ở `vanta-io`, mỗi byte đi qua
+  khung 5–6 lần: client->proxy, proxy->3 log, storage pull, barrier pull), digest payload < 1%. Không tối ưu (ngoài phạm vi).
+- **RSS đỉnh lịch sử dài** 748–784 MiB. Tách bằng biến thể log không giữ payload trong RAM: 217 MiB (= 3 ảnh đĩa sim ≈ 192 MiB + ~25 MiB).
+  Phần còn lại ≈ 530 MiB = log giữ RAM (3 × 64 MiB, **là kết quả của spike**; log thật có thể không giữ) + storage RAM 64 MiB (thật tới
+  M3) + bản log kéo về cho barrier V6 (≈ 64 MiB × nhân bản tạm) + đệm khung. Dự báo cho M2a thật: 550–850 MiB/seed lịch sử dài
+  (thêm ảnh đĩa thứ 4 + đệm chunk của log thay thế). Seed thường: **11 MiB**. 10³ seed lịch sử dài `-j4` ≈ 3,4 GiB, `-j8` ≈ 6,3 GiB.
+- Giới hạn: spike nhẹ hơn thật (không khoá bền, không register thật, không recovery, không worker, không heartbeat master->vai trò, một
+  storage kéo một log, checker giả, bỏ qua `sync` lỗi và zombie). Máy tải nên số tuyệt đối thổi phồng so với số yên tĩnh của M1 (M1 spike
+  46 ms/seed; `kv-random` M1 hôm nay đo 75,5 ms cùng máy, cùng code 60 k poll): **chỉ tỉ lệ 1,73× và số cùng máy là đáng tin**.
+  `alloc/seed` lấy từ bộ đếm `vsim` (`alloc_count`), `event/seed` từ `vsim repro --trace` (trung vị 7 seed).
+
+### Thời gian chép 64 MiB (công thức)
+Sim không có băng thông (net: 200–300 µs mỗi chiều; disk: write 100–200 µs, sync 500–1 000 µs, cố định theo op, không theo byte;
+`docs/net-contract.md`, `docs/disk-contract.md`, `sim/disk.rs`), nên thời gian chép chỉ có nghĩa nhờ trễ theo byte của log server
+(phase 02). **`THROUGHPUT` = 128 MiB/s.** Lý do: ≈ 1 Gbit/s hiệu dụng cho một luồng chép liên AZ có CRC và `fsync` mỗi chunk
+(chừng 1/10 liên kết 10 GbE và 1/10 ghi tuần tự NVMe, nên không bao giờ là nút thắt giả); với chunk 256 KiB, trễ byte 1,95 ms/chunk
+lớn hơn trễ op cố định (≈ 1,2–2,5 ms/chunk gồm RTT + `read_at` + `write_at` + `sync`), tức là tham số này mới là thứ quyết định, không
+bị chìm trong trễ cố định (ở 256 MiB/s thì bằng cỡ trễ cố định).
+- Chép: `64 MiB / 128 MiB/s = 0,5 s` trễ byte một chiều; Fetch và Copy nối tiếp thì tính hai lần = 1,0 s; cộng 256 chunk × ≈ 2,5 ms cố
+  định ≈ 0,64 s. **Tổng ≈ 1,1–1,7 s, dưới ngưỡng 3 s** (kể cả nhân 1,5 cho đuôi trễ: ≤ 2,6 s). Chưa vượt; cổng p99 < 5 s còn dư ≥ 2 s cho
+  phát hiện + khoá + register. Phase 06b đo thật.
+- CPU thật của một lần chép 64 MiB trong sim ≈ +1 s/seed (khung RPC + CRC); cổng thời gian 10³ seed × 3 vòng × ≈ 5 s ≈ 4,2 CPU-h local,
+  ≈ 6 CPU-h runner.
+
 ## Ngân sách CPU-h
 <!-- Red Team: ngân sách CPU-h, N=10⁶ cố định, cổng trung gian 10⁵, quy tắc giảm - 2026-12-08 -->
+<!-- Updated: phase 00 - điền ms/seed thật, tính lại, áp quy tắc giảm - 2026-12-08 -->
 N = 10⁶ cố định (sàn roadmap). Cổng trung gian (02, 03, 04) dùng **10⁵**; 05a dùng 10³ (không gate N); chỉ 05b, 06a, 06b, 07
 chạy N (riêng `coord-register`, `log-server` ở 07 chạy 10⁵). Công thức: `CPU-h = seed × workload × vòng × ms/seed × 1,4 / 3,6×10⁶`;
-đơn vị `U` = 10⁶ seed·workload, nên `CPU-h = U × ms/seed × 0,389` (M1: 46 ms ⇒ ≈ 18 CPU-h/U). Phase 00 điền `ms/seed` thật.
-**Trần cả M2a: 1.500 CPU-h** (Validation Session 1); phase 00 đo xong thì ghi lại dự báo so với trần.
+đơn vị `U` = 10⁶ seed·workload, nên `CPU-h = U × ms/seed × 0,389`. **`ms/seed` = 130,7 (đo phase 00, mục "Số đo spike")** ⇒ ≈ 50,8 CPU-h/U
+(M1 thật ở 75,5 ms ⇒ ≈ 29 CPU-h/U, tức ≈ 117 CPU-h cho 4 workload, không phải 65 như ước từ spike M1 46 ms).
+**Trần cả M2a: 1.500 CPU-h** (Validation Session 1).
 <!-- Updated: Validation Session 1 - trần 1.500 CPU-h cho cả M2a -->
 
-| Cổng | Seed × workload | Vòng chạy dự kiến | U |
-|---|---|---|---|
-| 02 | 10⁵ × 1 (`log-server`) | 3 | 0,3 |
-| 03 | 10⁵ × 4 | 3 | 1,2 |
-| 04 | 10⁵ × 1 (`coord-register`) | 3 | 0,3 |
-| 05a | 10³ × 4 | 5 | 0,02 |
-| 05b | 10⁶ × 4 | 2 (1 đóng + 1 dự phòng) | 8 |
-| 06a | 10⁶ × 4 | 2 | 8 |
-| 06b | 10⁶ × 4 (+ cổng thời gian 10³ × 3 vòng) | 2 | 8 |
-| 07 | 10⁶ × 4 + 10⁵ × 2 | 1 | 4,2 |
-| **Tổng** | | | **≈ 30** |
+| Cổng | Seed × workload | Vòng chạy dự kiến | U (bảng gốc) | CPU-h gốc | U (sau quy tắc giảm) | CPU-h sau giảm |
+|---|---|---|---|---|---|---|
+| 02 | 10⁵ × 1 (`log-server`) | 3 | 0,3 | 15 | 0,3 | 15 |
+| 03 | 10⁵ × 4 | 3 | 1,2 | 61 | 1,2 | 61 |
+| 04 | 10⁵ × 1 (`coord-register`) | 3 | 0,3 | 15 | 0,3 | 15 |
+| 05a | 10³ × 4 | 5 | 0,02 | 1 | 0,02 | 1 |
+| 05b | 10⁶ × 4 | gốc 2; giảm: 1 đóng N + 1 sửa 10⁵ | 8 | 408 | 4,4 | 224 |
+| 06a | 10⁶ × 4 | như trên | 8 | 408 | 4,4 | 224 |
+| 06b | 10⁶ × 4 | như trên | 8 | 408 | 4,4 | 224 |
+| 07 | 10⁶ × 4 + 10⁵ × 2 | 1 | 4,2 | 214 | 4,2 | 214 |
+| Cổng thời gian 06b | 10³ lịch sử dài × 3 vòng | 3 | — | 6 | — | 6 |
+| **Tổng** | | | **30,0** | **≈ 1.536** | **19,2** | **≈ 985** |
 
-Ở 46 ms/seed tổng ≈ 540 CPU-h; mỗi 2× ms/seed nhân đôi. Cộng RAM đỉnh (RSS/seed × số seed song song) ở phase 00.
+- **Dự báo bảng gốc 1.536 CPU-h = 102% trần** (vượt 2%, trước hệ số an toàn). Áp quy tắc giảm (1)+(2) (vòng sửa chạy 10⁵, chỉ một vòng
+  đóng gate chạy N, bỏ vòng dự phòng N) còn **≈ 985 CPU-h = 66% trần**, chưa phải báo người dùng theo quy tắc (3).
+- **Hệ số an toàn ×2** (spike nhẹ hơn thật, Risk của phase 00): bảng gốc ≈ 3.070 (205% trần), bảng giảm ≈ 1.970 (131% trần). Nghĩa là
+  nếu M2a thật chậm gấp đôi spike thì **vượt trần ngay cả sau khi giảm**. Ngưỡng hoà: bảng giảm vừa trần khi ms/seed ≈ 201 (1,54× spike).
+  **Báo người dùng**: đây là rủi ro đã biết, chưa cần quyết định; đo lại sau 03, 05a, 06a, 06b, và nếu ms/seed đo ≥ 200 thì dừng, báo
+  (thêm runner hoặc đổi N), không tự hạ N dưới 10⁶. Điểm dừng 2 của plan (vượt ngân sách phase 00 quá 2×) = 262 ms/seed.
+- CPU của PR (10⁴ `kv-random` + 10³ mỗi workload còn lại ≈ 1,3×10⁴ seed ≈ 28 CPU-phút local, ≈ 40 CPU-phút runner mỗi lần chạy) **không nằm
+  trong bảng** (bảng chỉ cộng cổng); ~12 phút wall ở `-j4`.
+- RAM đỉnh: seed thường 11 MiB (`-j8` ≈ 90 MiB, không đáng kể); seed lịch sử dài 550–850 MiB (`-j4` ≈ 2,2–3,4 GiB), chỉ ở cổng thời gian.
 **Quy tắc giảm nếu dự báo vượt trần 1.500 CPU-h:** (1) vòng sửa lỗi chạy 10⁵ hoặc seed fail + 10⁴, chỉ vòng đóng cổng mới chạy N; (2) giảm số
 vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner hoặc đổi N), không tự hạ N dưới sàn 10⁶.
+
+## Quyết định chốt (phase 00, cho phase 01 trở đi)
+- **`FAULT_WINDOW` = 10 s** (như M1). Chu kỳ crash/partition của swarm tỉ lệ theo cửa sổ (`w/10 .. 2w`), partition dài nhất 2,5 s
+  < `WINDOW` 5 s của resolver; recovery p99 < 5 s (cổng 06b) nằm gọn trong một cửa sổ. Không đo được tương tác với recovery ở spike
+  (không có recovery), xét lại ở 05a khi hiệu chỉnh `T` (`--faults off` + lịch kích cố định). Đổi `FAULT_WINDOW` tăng CPU gần tỉ lệ.
+- **txn/seed ≈ 830** (3 client, nghỉ 10–30 ms như M1; số thật 832 vì GRV qua append kéo dài txn). Không hạ: quét 394–831 txn cho thấy
+  giảm một nửa chỉ tiết kiệm ≈ 21–25% CPU (nền cố định ≈ 40–50 ms) mà mất ≈ 50% độ phủ txn. Giữ `think` M1.
+- **Số seed PR = 10⁴ `kv-random` + 10³ mỗi workload gate còn lại** (giữ như M1: ngân sách bug đơn ≤ 10⁴ seed). ≈ 28 CPU-phút local
+  (≈ 40 CPU-phút runner) mỗi PR. Cổng: N = 10⁶ như bảng trên.
+- **`THROUGHPUT` = 128 MiB/s** (chunk 256 KiB: 1,95 ms/chunk); chép 64 MiB ≈ 1,1–1,7 s, **không vượt 3 s**.
+- **`SEED_EPOCH`: có tăng, 11 → 12.** Lý do: topology đổi (4 AZ, 3 log, 3 coordinator, master giả → khác thứ tự `create_az`/`create_machine`/
+  spawn, khác số lần rút RNG và lập lịch) nên digest golden của mọi workload `kv-*` đổi, và cổng golden đỏ nếu digest đổi mà
+  `SEED_EPOCH` giữ nguyên. Tăng **một lần, ở commit đầu tiên làm đổi digest golden M1** (dự kiến phase 02 nếu log mới đổi digest,
+  nếu không thì phase 03), cùng commit cập nhật `crates/vanta-rt/tests/golden.rs` (assert dòng 19) và `golden/digests.txt`; không tăng
+  mỗi phase. Phase 06b tăng tiếp lần nữa (12 → 13) khi thêm `AzLoss`/`AzPartition` (đã ghi ở mục Thứ tự). Phase 01 không đổi digest nên
+  không tăng ở đó; dòng `SEED_EPOCH` của phase 01 chốt theo đây.
 
 ## Rủi ro chính
 - Chi phí seed tăng mạnh (≈ 13+ process, recovery, đĩa) ⇒ tổng CPU-h M2a lớn (bảng trên). Đo ở phase 00, đo lại 03, 05a, 06a,

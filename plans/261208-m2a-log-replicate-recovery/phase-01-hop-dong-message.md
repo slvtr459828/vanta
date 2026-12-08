@@ -1,7 +1,7 @@
 # Phase 01 — Hợp đồng message M2a, `CoreState`, epoch, catalog dự kiến
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Done (trừ dòng `SEED_EPOCH`, chờ quyết định phase 00) · Effort: 3d
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 3d
 - Chốt **toàn bộ** message M2a (client, proxy, storage, log, coordinator, worker, master) trước khi golden fixture khoá.
   Không quyết định thiết kế ADR mới: dịch ADR-0016/0017 thành bảng message và kiểu, kèm các sửa của red team.
   <!-- Red Team: phase 01 mở rộng thành hợp đồng message toàn M2a, FORMAT_EPOCH tăng một lần - 2026-12-08 -->
