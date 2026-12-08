@@ -5,7 +5,7 @@
   (port cố định 9001–9005, vai trò cố định trên machine, `swarm::disable(MachineCrash)`).
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 2.5w (đường găng; nhỏ lại vì worker/`Recruit`/sổ vai trò dời sang 05a)
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 2.5w (đường găng; nhỏ lại vì worker/`Recruit`/sổ vai trò dời sang 05a)
 - Đường commit chạy với 3 log, gen cố định = 1, chưa có recovery. **Topology tĩnh:** harness spawn vai trò trực tiếp như
   M1 (không worker, không `Recruit`, không sổ vai trò, không port/file theo `(role, gen)`).
   <!-- Red Team: dời worker/Recruit/sổ vai trò/port theo (role,gen)/Driver đích động sang 05a - 2026-12-08 -->
@@ -64,3 +64,15 @@
 ## Risk
 - Phase hạ tầng nặng đã được chia: worker và registry nằm ở 05a, nơi có người dùng đầu tiên.
 - Đổi topology làm chệch tỷ lệ bắt bug M1: cột "trước/sau" trong `docs/bug-catalog.md`.
+
+## Kết quả cổng A1 (2026-12-09)
+- 4 workload gate × 10⁵ seed fault bật sạch: GitHub Actions `soak` run 48152336780 (10 shard × 10⁴, `--liveness-k 3`),
+  commit `6da7a44`; CI run 48152215954 và `cross-arch` run 48152216103 xanh (digest aarch64 thay bước qemu local).
+- `--faults off` 10³ sạch; test cụm rảnh không `FutureVersion` xanh; determinism 10³ seed hai process khớp.
+- Catalog M1 vẫn bắt, bảng trước/sau ở `docs/bug-catalog.md`. K8 (ngoài cổng) không còn là bug sạch trên log server mới
+  (55% fail, phần lớn panic storage): quyết định số phận cờ ở 05b.
+- ms/seed: đo local máy tải (load 13–22/8 core) M1 155, M2a 245 ⇒ tỉ lệ **1,58×** (spike 1,73×); quy về M1 phase 00
+  (75,5) ≈ 119 ms < 200. Ngưỡng dừng xét theo tỉ lệ cùng máy, như phase 00 đã chốt. Soak GitHub: ≈ 22–28 s wall/10³ seed/job.
+- Δ = 1 ms, `FUTURE_WAIT` = 50 ms; `SEED_EPOCH` 12 → 13, `FORMAT_EPOCH` = 2.
+- Đổi ngoài spec: barrier harness chỉ đòi `last_version >= cv` (đẩy KCV làm pull rỗng không bao giờ tới); bỏ `crash_point`
+  đầu vòng kéo storage (0 hit ở 10⁴), `KV_SITES_FLOOR` 9 → 8.
