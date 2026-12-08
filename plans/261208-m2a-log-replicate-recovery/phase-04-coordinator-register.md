@@ -14,6 +14,8 @@
 - `read(g)`: nhận khi `g > promised_gen`; `write(g, v)`: nhận khi `g ≥ promised_gen`, ghi nguyên tử cả ba trường;
   `peek()`: không nâng gì.
 - Khởi động: cả hai slot sai, hoặc slot mới nhất sai mà slot kia không liền trước ⇒ `Corrupt`, từ chối mọi thao tác.
+  > Đã thay (ADR-0016 mục "Đính chính 2026-12-08"): ghi cả hai slot tuần tự (A sync, B sync, rồi ack), khởi động chọn slot hợp lệ
+  > có `incarnation` lớn nhất, đúng một slot hợp lệ thì dùng nó và sửa lại cả hai, cả hai hỏng ⇒ `Corrupt`. Luật "liền trước" bỏ.
 - Thư viện phía client (`coord::Client`): `read` / `write` / `peek` tới đa số, lấy `value_gen` lớn nhất; bị từ chối thì
   trả lỗi có kiểu, việc lùi thuộc R5 (phase 06a).
 - **Liveness có giả định:**

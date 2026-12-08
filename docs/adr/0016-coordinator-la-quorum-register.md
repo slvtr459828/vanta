@@ -38,3 +38,12 @@ Tập coordinator không đổi lúc chạy. Không có membership change.
 - **Lease cho master:** phụ thuộc đồng hồ. Fence bằng khoá log (ADR-0017) đã đủ.
 - **Đọc bằng `read(g)` cho mọi bên:** mỗi lần client đi tìm proxy lại nâng `promised_gen`, chặn master đang ghi. Vì vậy mới có `peek`.
 - **Coordinator hỏng thì reset về rỗng:** đơn giản, nhưng quên lời hứa và có thể để hai giá trị khác nhau cùng được chốt.
+
+## Đính chính 2026-12-08
+Quyết định C1, C2, C5 và giá trị lưu không đổi; C3 và C4 được thay cách ghi và cách khởi động. Thân C3/C4 ở trên giữ nguyên làm lịch sử.
+
+**Lỗ hổng.** C3 ghi luân phiên (mỗi lần ghi đè slot cũ hơn) và C4 chỉ có hai ca `Corrupt`: cả hai slot sai CRC, hoặc slot mới nhất hỏng mà slot kia không liền trước. Slot mới nhất đã trả lời bị bit rot, trong khi slot kia là lần ghi liền trước, thì không phân biệt được với một lần ghi bị xé chưa trả lời. Coordinator khởi động ở trạng thái cũ, lùi một lời hứa (`promised_gen`) đã trả lời, thay vì `Corrupt`; một `read` kế tiếp có thể bỏ lỡ giá trị đã chốt. Bằng chứng: `vsim repro --workload coord-register --seed 4534` (`bit_flip=1`), `read(59) returned value_gen 11 but gen 49 was already chosen`; test thuần `coord::tests::known_hole_rot_of_the_newest_acked_slot_reverts_silently` (ghi trong `docs/bug-catalog.md`, mục "Số đo phase 04").
+
+**Quyết định (thay C3/C4).** Hai slot cố định, cùng chứa MỘT trạng thái, ghi tuần tự: slot A, `sync`, slot B, `sync`, rồi mới trả lời. `incarnation` giữ lại chỉ để chọn khi hai slot lệch. Khởi động: hai slot hợp lệ thì lấy `incarnation` lớn hơn (hai slot lệch chỉ khi crash giữa hai lần ghi, tức lần ghi chưa trả lời, nên bản mới hay cũ đều an toàn); đúng một slot hợp lệ thì dùng nó; cả hai không hợp lệ thì `Corrupt` (từ chối mọi thao tác, không reset về rỗng, như C4); cả hai trống thì chưa từng ghi gì. Sau khi chọn, ghi lại cả hai slot từ trạng thái đã chọn rồi mới nhận kết nối, để fault kế tiếp trên slot còn lại không làm mất trạng thái. Luật "incarnation liền trước" bỏ. Với một fault đĩa mỗi lần, ít nhất một slot luôn mang trạng thái đã trả lời.
+
+**Giá.** Hai `sync` mỗi `read`/`write` của coordinator (trước là một), cộng hai lần ghi lại lúc khởi động. Coordinator không nằm trên đường commit (ADR-0015), chỉ ở đường recovery, nên không đụng hot path. Số đo: `docs/bug-catalog.md`, "Số đo phase 04".

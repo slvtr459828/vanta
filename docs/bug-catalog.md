@@ -330,9 +330,9 @@ partition); K5 (`append` lần đầu lỗi) kiểm lại ngữ nghĩa với 3/3
 
 | Bug | Đột biến (một chỗ lệch, đánh dấu `D1`.. trong `coord.rs`) | p (10^4 seed) | Seed fail thấp nhất | Median ~ | p95 ~ | Bắt bằng |
 |---|---|---|---|---|---|---|
-| D1 | `write(g)` nhận khi `g >= value_gen` (không phải `promised_gen`) và không nâng `promised_gen`: write của ứng viên cũ (`g` nhỏ) lọt qua sau `read(g')` | 91,89% (9189); 100% khi tắt fault | 0 | 1 | 2 | (b1): `read(9) returned value_gen 0 but gen 8 was already chosen` |
-| D2 | coordinator `Corrupt` lúc khởi động xoá cả hai slot và phục vụ như mới | 23,39% (2339) | 7 | 3 | 12 | (c): `coordinator 2 acked Read { g: 50 } after booting Corrupt` |
-| D3 | một slot, ghi tại chỗ: một lần xé là mất state | 0,31% (31) | 187 | 224 | 966 | oracle D3: `coordinator 1 went Corrupt although its disk was never bit-flipped` |
+| D1 | `write(g)` nhận khi `g >= value_gen` (không phải `promised_gen`) và không nâng `promised_gen`: write của ứng viên cũ (`g` nhỏ) lọt qua sau `read(g')` | 85,93% (8593); 100% khi tắt fault (bản trước: 91,89%) | 0 | 1 | 2 | (b1): `read(9) returned value_gen 0 but gen 8 was already chosen` |
+| D2 | coordinator `Corrupt` lúc khởi động xoá cả hai slot và phục vụ như mới | 22,13% (2213) (bản trước: 23,39%) | 7 | 3 | 12 | (c): `coordinator 2 acked Peek after booting Corrupt` |
+| D3 | một slot, ghi tại chỗ: một lần xé là mất state | 0,27% (27) (bản trước: 0,31%) | 573 | 256 | 1108 | oracle D3: `coordinator 1 went Corrupt although its disk was never bit-flipped` |
 
 Median/p95 = số seed cần để bắt với xác suất 50%/95% theo p (`ln 0,5 / ln(1-p)`, `ln 0,05 / ln(1-p)`), không phải đo trực tiếp. Cả ba trong ngân sách
 10^4. D1 lộ cả khi tắt fault (ứng viên đua + trễ mạng đã đủ để write cũ đến sau `read` lớn hơn): "zombie write" của D1 là write cũ còn bay trên mạng, không cần
@@ -340,16 +340,13 @@ fault đĩa. D2 và D3 chỉ có nghĩa khi có hai slot hỏng / một lần x�
 
 **`inject`.** Fault của sim chỉ lật một bit mỗi file mỗi lần crash máy, nên hầu như không bao giờ hỏng cả hai slot: 0 `Corrupt` trong 3000 seed
 (bản đúng) và D2 0/3000. Workload có một fault riêng của harness: 1 seed trong 4 (khi fault bật) ghi rác đè sector đầu của CẢ HAI slot của MỘT coordinator
-rồi để nó khởi động lại (bit rot hai slot). Nhờ vậy ở 10^4 seed bản đúng có 2629 lần `Corrupt` boot (xem `boots_corrupt` trong `vsim run`) và CI chặn
+rồi để nó khởi động lại (bit rot hai slot). Nhờ vậy ở 10^4 seed bản đúng có 2573 lần `Corrupt` boot (xem `boots_corrupt` trong `vsim run`) và CI chặn
 `< 100`. Tối đa một coordinator bị `inject` mỗi seed (giả định liveness phase 04: <= 1 `Corrupt`).
 
-**Giới hạn của layout hai slot (ADR-0016 C4), có bằng chứng.** Slot mới nhất đã ack bị bit rot, slot kia là lần ghi liền trước: không phân biệt được với một
-lần ghi bị xé chưa ack nên coordinator khởi động ở trạng thái cũ (lùi lời hứa) thay vì `Corrupt`. Test thuần
-`coord::tests::known_hole_rot_of_the_newest_acked_slot_reverts_silently`. Ở cấp sim: bỏ miễn trừ (a)/(b1) trong seed có bit flip thì bản đúng fail 1/10^4
-seed: `vsim repro --workload coord-register --seed 4534` (`bit_flip=1`): `read(59) returned value_gen 11 but gen 49 was already chosen (b1)`. Oracle hiện miễn (a) và (b1)
-trong seed có file coordinator bị bit flip của sim (giống `flip_from` của DurableLog); (b2), (c), (d) và D3 vẫn kiểm. Ngoài phạm vi sửa ADR: cần quyết định (ví dụ
-slot cũ mang crc của slot mới, hoặc đọc lại từ đa số khi nghi ngờ).
+**Lỗ hổng C4 đã đóng (ADR-0016 đính chính 2026-12-08).** Layout luân phiên cũ để bit rot slot mới nhất đã ack lùi coordinator về trạng thái cũ (bản đúng fail 1/10^4 seed
+khi bỏ miễn trừ: `vsim repro --workload coord-register --seed 4534`, (b1); test thuần cũ `known_hole_...`). Nay coordinator ghi cả hai slot tuần tự và khởi động sửa lại cả hai;
+oracle không còn miễn (a)/(b1) trong seed có bit flip, seed 4534 sạch. Giá: hai `sync` mỗi thao tác coordinator (không ở hot path commit).
 
-Chi phí (`vsim run -j 8`, bản đúng, 10^4 seed, fault bật): ms/seed median 35, p95 98, max 263; fault tắt median 147 (không có crash máy cắt ngắn
+Chi phí (`vsim run -j 8`, bản đúng, 10^4 seed, fault bật): ms/seed median 34,6, p95 100,7, max 224,6 (trước hai-sync-mỗi-ghi: 35 / 98 / 263; sim thời gian ảo nên hai `sync` thêm gần như không đổi chi phí thật); fault tắt (10^3 seed) median 84 (không có crash máy cắt ngắn
 ứng viên); `heal_max` 123 ms với `T` = 10 x `HEAL_BASE` (40 ms) = 400 ms. `HEAL_BASE` cao hơn số đo không lỗi (6 ms) vì phải phủ lần coordinator khởi động lại
 ngay trước heal: nó chờ `ZOMBIE_QUIESCE` 60 ms. Tăng `golden/allocs.txt` của 4 workload kv (byte, không phải số alloc): `BugFlags` thêm 3 cờ nằm trong future của mọi vai trò.
