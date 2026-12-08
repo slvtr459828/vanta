@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod codec_fuzz;
+pub mod coord_register;
 pub mod durablelog;
 pub mod hidden_log;
 pub mod hidden_register;
@@ -21,7 +22,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 39] = [
+pub static WORKLOADS: [Entry; 43] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -75,6 +76,12 @@ pub static WORKLOADS: [Entry; 39] = [
     // Bug giữ kín của M1 (phase 06c): cùng một đột biến, đo trên `kv-random` và `kv-bank`. Không golden, không vào CI.
     Entry::of::<kv_random::KvRandom<{ kv_random::H3 }>>(false),
     Entry::of::<kv_bank::KvBank<{ kv_bank::H3 }>>(false),
+    // Coordinator quorum register chạy riêng (M2a phase 04, gate A2): bản đúng (golden) và ba đột biến D1/D2/D3 (fixture
+    // CỐ Ý fail, không golden).
+    Entry::of::<coord_register::CoordRegister<{ coord_register::OK }>>(true),
+    Entry::of::<coord_register::CoordRegister<{ coord_register::D1 }>>(false),
+    Entry::of::<coord_register::CoordRegister<{ coord_register::D2 }>>(false),
+    Entry::of::<coord_register::CoordRegister<{ coord_register::D3 }>>(false),
 ];
 
 pub fn find(name: &str) -> Option<&'static Entry> {
