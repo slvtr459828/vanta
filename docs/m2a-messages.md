@@ -55,7 +55,9 @@ vẫn là "chắc chắn chưa commit". Phase 01 viết `Commit{rv, txn}` và `C
 
 Ngữ nghĩa `Append` (so với `end` của segment gen đó):
 - `v ≤ end` và đúng danh tính `(gen, prev, v)` ⇒ **ack lại, không ghi** (proxy gửi lại sau mất kết nối). Thiếu bước này là D17.
-- `prev > end` ⇒ `Gap{end}`; proxy gửi lại từ `end`. **Proxy giữ batch tới khi 3/3 ack.**
+- `prev > end` ⇒ `Gap{end}`; proxy gửi lại từ `end`. **Proxy giữ batch tới khi 3/3 ack.** Hiện thực (phase 03): mỗi batch chờ 3/3
+  trước batch kế nên proxy không còn batch cũ nào để gửi lại; `Gap` nghĩa là log mất batch đã 3/3 ack, proxy thoát với `ProxyError::Log`
+  (lỗi có kiểu), không gửi lại. Gửi lại từ `end` chỉ có nghĩa khi proxy có nhiều batch đang bay (không có ở M2a).
 - `prev < end` mà khác danh tính ⇒ `Conflict` (lỗi có kiểu, thay `AppendDiverged` của M1; là bug giao thức, không im lặng).
 - `prev == end` ⇒ ghi, sync, kiểm `gen ≥ locked_gen` **ngay trước ack**, rồi `Ack`.
 - Log restart trong một gen **vẫn nhận `Append`** theo các luật trên. An toàn dựa vào bản ghi khoá bền cộng kiểm chuỗi `prev`
@@ -66,7 +68,7 @@ Ngữ nghĩa `Append` (so với `end` của segment gen đó):
 
 **Đẩy KCV** (đính chính ADR-0017 R4): batch `v` mang `kcv < v` nên khi cụm rảnh storage không bao giờ tới `rv` của GRV.
 Sau khi batch `v` đủ 3/3 ack mà trong Δ không có batch kế, và proxy đã trả một `rv` `> kcv` đã gửi, proxy gửi một batch
-rỗng mang `kcv = v`. Δ ≪ `FUTURE_WAIT` (giá trị chốt ở phase 03). Batch đẩy là một `Append` thường (có `v` mới từ
+rỗng mang `kcv = v`. Δ = `proxy::KCV_PUSH` = 1 ms ≪ `FUTURE_WAIT` = 50 ms (chốt ở phase 03). Batch đẩy là một `Append` thường (có `v` mới từ
 sequencer); không kích đẩy tiếp vì `kcv` đã gửi `≥` mọi `rv` đã trả.
 
 ### Storage → log
@@ -174,9 +176,10 @@ Domain = Node { label: bytes, children: Vec<Domain> } | Leaf { worker: Addr }
   epoch 2.
 - Pin golden sinh ở phase 02–06 là **nháp**: sinh lại tự do trong khi `FORMAT_EPOCH` = 2 chưa khoá. **Phase 07 khoá.**
   Không tăng lên 3 giữa chừng; sửa byte trước khoá thì chỉ sinh lại pin.
-- `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 11): **tăng 11 → 12** (quyết định phase 00) ở commit đầu làm đổi digest golden M1 (phase 02 hoặc 03); phase 06b tăng 12 → 13 khi thêm `AzLoss`/`AzPartition`.
-  `crates/vanta-rt/tests/golden.rs` (`assert_eq!(SEED_EPOCH, 11, …)`, dòng 19) phải sửa mỗi lần `SEED_EPOCH` đổi, cùng
-  bảng `GOLDEN` và `golden/digests.txt`.
+- `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 13): 11 → 12 ở commit `288f879` (phase 00 quyết định, hoà cả log server và
+  coordinator); 12 → 13 ở phase 03 (topology tĩnh mới: 3 log trên 3 AZ, GRV qua append, đẩy KCV làm đổi lịch sử mọi workload `kv-*`);
+  phase 06b tăng 13 → 14 khi thêm `AzLoss`/`AzPartition`. `crates/vanta-rt/tests/golden.rs` (`assert_eq!(SEED_EPOCH, 13, …)`, dòng 19)
+  phải sửa mỗi lần `SEED_EPOCH` đổi, cùng `golden/digests.txt`.
 
 ## Giả định đã dùng (chốt ở phase 01)
 - Giữ trường M1 của `Commit` (`reads/writes/wranges`) và `Committed{cv, idx}`, thêm `gen`: phase 01 viết gọn `Commit{rv, txn}`,

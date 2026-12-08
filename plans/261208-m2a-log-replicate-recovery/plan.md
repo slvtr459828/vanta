@@ -28,7 +28,7 @@ Validation Log), `../../docs/adr/0016-coordinator-la-quorum-register.md` (C1–C
 | 0 | Spike lát dọc đo ms/seed và RSS (code bỏ đi) | phase 0 | Done | 3d | [phase-00](./phase-00-spike-chi-phi-seed.md) |
 | 1 | Hợp đồng message toàn M2a, `CoreState`, epoch, catalog dự kiến | — | Done | 3d | [phase-01](./phase-01-hop-dong-message.md) |
 | 2 | Log server bền trên `Disk` (viết mới) | A0 | Done | 3w | [phase-02](./phase-02-log-server-ben.md) |
-| 3 | Replicate 3/3 tĩnh, GRV qua append, đẩy KCV | A1 | Pending | 2.5w | [phase-03](./phase-03-replicate-tinh-worker.md) |
+| 3 | Replicate 3/3 tĩnh, GRV qua append, đẩy KCV | A1 | Impl xong, chờ cổng 10⁵ (GitHub) | 2.5w | [phase-03](./phase-03-replicate-tinh-worker.md) |
 | 4 | Coordinator register chạy riêng | A2 | Done | 1.5w | [phase-04](./phase-04-coordinator-register.md) |
 | 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Pending | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
 | 5b | Checker R6 và catalog recovery | A3 | Pending | 1.5w | [phase-05b](./phase-05b-checker-catalog-recovery.md) |
@@ -181,6 +181,16 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
   nếu không thì phase 03), cùng commit cập nhật `crates/vanta-rt/tests/golden.rs` (assert dòng 19) và `golden/digests.txt`; không tăng
   mỗi phase. Phase 06b tăng tiếp lần nữa (12 → 13) khi thêm `AzLoss`/`AzPartition` (đã ghi ở mục Thứ tự). Phase 01 không đổi digest nên
   không tăng ở đó; dòng `SEED_EPOCH` của phase 01 chốt theo đây.
+  <!-- Updated: phase 03 - SEED_EPOCH đã tăng 11 → 12 ở `288f879` (phase 02/04), nhưng phase 03 đổi topology làm đổi digest mọi `kv-*` nên tăng thêm 12 → 13; 06b thành 13 → 14 -->
+  **Thực tế (phase 03):** `SEED_EPOCH` 12 → 13 (commit phase 03), 06b sẽ là 13 → 14.
+- **Đo lại ms/seed sau phase 03 (`kv-random`, 300 seed, `user+sys`/300, trung vị 5 lần xen kẽ với build M1 trên main, máy tải cao, load avg ~13-22):**
+  M1 155 ms, M2a phase 03 245 ms (tỉ lệ 1,58×; từng cặp 1,33-2,2×). Số tuyệt đối đo trên máy đang tải gấp đôi hôm đo phase 00 (M1
+  hôm đó 75,5 ms), nên chỉ tỉ lệ đáng tin: 1,58 × 75,5 ≈ 119 ms, dưới ngưỡng 200 (và dưới 130,7 của spike). txn/seed ≈ 794 (100 seed).
+  Chưa đo lại trên máy rảnh; nếu cần số tuyệt đối thì đo lại lúc runner rảnh.
+- **Đẩy KCV (phase 03): Δ = 1 ms, `FUTURE_WAIT` = 50 ms (giữ).** Δ = `KCV_PUSH` trong `proxy.rs`: sau batch đã trả GRV mà chưa đẩy KCV,
+  proxy rảnh 1 ms thì gửi batch rỗng `kcv = v`; còn lại nhịp rảnh là `HEARTBEAT` 100 ms. Δ ≪ `FUTURE_WAIT` (50 lần), nên storage
+  không gặp `FutureVersion` trên cluster rảnh (test `idle_cluster_single_reader_never_sees_future_version`). Giá: mỗi batch có commit kéo thêm một
+  batch rỗng 3 log sau 1 ms; xét lại nếu số batch rỗng chi phối CPU seed hoặc nếu hạ `FUTURE_WAIT`.
 
 ## Rủi ro chính
 - Chi phí seed tăng mạnh (≈ 13+ process, recovery, đĩa) ⇒ tổng CPU-h M2a lớn (bảng trên). Đo ở phase 00, đo lại 03, 05a, 06a,

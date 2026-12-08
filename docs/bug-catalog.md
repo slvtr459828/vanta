@@ -236,6 +236,29 @@ fault model, swarm và workload của bản đúng giữ nguyên (`vsim golden` 
 
 K7 và K10 chạy trên `kv-bank` (transaction ngủ; ghi mù có marker), còn lại trên `kv-random`. Mỗi bug chỉ đo trên workload chính của bảng phase 06; không đo workload khác (mọi bug đã dưới ngân sách).
 
+### Trước/sau phase 03 (M2a: 3 log, ack 3/3, GRV qua append, đẩy KCV)
+
+"Trước" = bảng trên (M1, `SEED_EPOCH` 11, 10^4 seed). "Sau" = `SEED_EPOCH` 13, fault bật (M1 cộng partition proxy–log, không crash máy), `--liveness-k 3`,
+`vsim run --workload <tên> --seeds 0..N -j 6`: N = 2000 cho 8 bug p cao, 10^4 cho K7, K9, C1 (và K8). Cổng: mọi bug vẫn bị bắt trong ngân sách; `kv-random` sạch 10^4 seed. Nguyên nhân ghi ở cột cuối là suy ra từ
+cơ chế mới, chưa đo riêng từng cái (không có ablation phase 03) trừ chỗ ghi khác. `kv-random` hôm nay ≈ 794 txn/seed (M1 ≈ 1240 có fault): ít txn hơn nên p của bug cần nhiều txn tụt nhẹ một cách tự nhiên.
+
+| Bug | p trước | p sau | seed fail nhỏ nhất trước -> sau | Nguyên nhân đổi |
+|---|---|---|---|---|
+| `kv-noresolver` | 100% | 100% | 0 -> 0 | không đổi |
+| K1 | 100% | 100% | 0 -> 0 | không đổi |
+| K2 | 86,18% | 91,20% | 0 -> 0 | ack chờ 3/3 nên batch ở lại proxy lâu hơn, nhiều commit rơi cùng cửa sổ hơn |
+| K3 | 42,73% | 37,70% | 0 -> 0 | ít txn/seed hơn (794 so với ~1240): ít cặp tranh key cuối hơn |
+| K4 | 66,49% | 100% | 0 -> 0 | storage chỉ giao tới KCV, tụt sau `committed_version` của proxy tối thiểu một batch; storage không chờ `applied >= rv` (K4) đọc thiếu ngay ở GRV đầu tiên, không còn cần fault để tụt |
+| K5 | 44,85% | 41,25% | 1 -> 1 | ít txn/seed hơn; vẫn cần `append` lần đầu lỗi (nay `append` tới 3 log nên xác suất một log lỗi cao hơn, nhưng K5 ack khi gửi nên không đổi triệu chứng) |
+| K6 | 100% | 100% | 0 -> 0 | không đổi; witness (a) thời gian thực. Cụm đột biến K6 cần đẩy KCV cho `rv` lấy từ cache (xem `proxy.rs`) và barrier của harness không đòi pull rỗng, không thì kẹt liveness thay vì lộ đúng lỗi |
+| K7 | 0,35% | 0,37% | 144 -> 94 | không đổi p (cùng cơ chế, ngủ + cửa sổ); seed đầu khác do lịch khác |
+| K9 | 0,55% | 0,24% | 13 -> 440 | storage kéo từ log nào cũng được và đổi log khi RPC lỗi nên cú cắt một log không làm storage tụt; cửa sổ để đọc ngay sau restart hẹp lại |
+| K10 | 52,68% | 59,85% | 1 -> 0 | `Unknown` nhiều hơn: commit chờ 3/3 nên partition proxy–log làm timeout hơn |
+| C1 | 1,58% | 0,94% | 28 -> 221 | cổng "log im > 250 ms" mở ít hơn: storage đổi log khi `pull` lỗi nên cú cắt storage–một-log không còn làm `tip` cũ; chỉ còn cắt đủ lâu cả ba |
+| K8 | 51,53% | 55,37% (safety 0,45%, panic 54,92%) | 1 -> 1 (safety đầu: 9 -> 72) | KHÔNG nằm trong cổng phase 03 (spec loại K8; log server bền có cơ chế khử trùng riêng, đột biến cũ chỉ còn tác dụng trên đường 3 log); số ghi để đối chiếu, nguyên nhân đổi chưa phân tích; test `k8_is_caught_by_the_storage_assert_or_the_witness` đổi seed theo |
+
+K6/D12: dùng chung GRV từ cache nên chung hạ tầng. Mutant mới của phase 03 (D13 ack 2/3, D6 giao quá KCV, D12 GRV không qua append) chỉ được gài cờ và kiểm cờ tắt không đổi digest; chưa đo p (phase sau).
+
 ### Ablation M1
 
 `vsim run --workload <tên> --seeds 0..N -j 8 --disable-fault KIND[,KIND...]` (như M0). N = 500 (p = 100%), 1000 (p 40-90%), 10^4 (K7, K9, C1). Ô là số seed fail trên N, cùng N với cột "Cơ sở". `partition_*` = `partition_sym,partition_asym`.
