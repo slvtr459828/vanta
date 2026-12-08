@@ -287,3 +287,36 @@ Ghi chú:
 - K8: ~2/3 seed fail của K8 là panic của storage (`assert v > applied`, phòng thủ có sẵn của ADR-0015 V4), không phải witness; cả hai đều tính là fail trong bảng. Đường witness (log không tăng nghiêm ngặt) chỉ thấy khi storage không kéo cả hai bản trùng.
 - K9 và C1 chỉ áp cho incarnation sau restart: harness (`spawn_storage`) tắt hai cờ ở lần boot đầu, nên cột `process_crash` = 0 của hai bug trong bảng ablation là hệ quả định nghĩa, không phải đo. Cờ nằm trong `BugFlags` nhưng storage không tự biết "restart"; thêm tham số `restarted` vào `storage::run` sẽ đổi chữ ký công khai chỉ cho hai bug.
 - Thêm 7 cờ vào `BugFlags` (5 -> 12 byte, nằm trong future của mọi vai trò) không đổi digest bản đúng (`vsim golden` ok) nhưng tăng byte alloc của bốn workload kv (số lần alloc không đổi): `golden/allocs.txt` cập nhật cùng commit.
+
+## M2a (dự kiến)
+
+Danh sách bug gài ở M2a (log replicate 3/3, coordinator register, recovery theo thế hệ), chưa gài, chưa đo; số p, median, p95 điền khi
+gài. Nguồn: `plans/261208-m2a-log-replicate-recovery/phase-01-hop-dong-message.md`; hợp đồng message: `docs/m2a-messages.md`.
+Quy ước tên: bug mới `D1..`; bản log server của bug M0 giữ tên gốc kèm tiền tố `L` (`LB4`, `LB5`, `LB11`). Ngân sách như M1: bug đơn
+<= 10^4 seed, bug kết hợp <= 10^5. Cột "Lớp phòng thủ che" là lớp nào của bản đúng làm bug khó lộ, để biết cần lịch chaos nào.
+
+| Bug | Lệch khỏi bản đúng | Điều kiện lộ | Lớp phòng thủ che | Phase |
+|---|---|---|---|---|
+| LB4, LB5, LB11 | như B4/B5/B11 của M0, trên log server | crash process + mất đuôi / sync lỗi / write mồ côi | không (đơn lớp) | 02 |
+| K8 (M1) | retry sau reply mất, nay ở log server (kiểm lại `Append` ack lại, không ghi) | rớt kết nối khiến reply không về | `Append v ≤ end` ack lại | 02 |
+| D4 | **gộp:** bỏ cả hai lớp (`Lock` không qua writer VÀ chỉ kiểm gen lúc nhận, không ngay trước ack). Hai lệch đơn che nhau (một lệch bị lớp kia chặn) nên chỉ mutant kép mới lộ | khoá giữa lúc append đang bay / giữa nhận và ack | `Lock` qua writer; kiểm gen trước ack | 02 |
+| D17 | ghi lại batch trùng (`Append v ≤ end` bị ghi thêm thay vì ack lại) | proxy gửi lại sau mất kết nối | `Append` ack lại không ghi | 02 |
+| D18 | `Retire` xoá segment đang là tiền tố của segment `CoreState` trỏ tới | recovery chồng g → g+1 → g+2 rồi retire | luật Retire bắc cầu | 02 |
+| D1 | `write(g)` nhận khi `g > promised_gen` sai chiều / không nâng `promised_gen` | ứng viên đua + zombie write | đa số 2/3 | 04 |
+| D2 | coordinator hỏng reset về rỗng | bit flip / xé cả hai slot | `Corrupt` khi hai slot hỏng | 04 |
+| D3 | register ghi một slot tại chỗ. **Oracle:** số coordinator vào `Corrupt` mà harness đếm được ≤ số đĩa hỏng thật (một fault đĩa chỉ hỏng được một slot ⇒ `Corrupt` sau một xé là vi phạm). Chọn oracle, không chọn định nghĩa lại "không kiểm incarnation liền trước": cái sau khó lộ vì cần hai fault trùng slot | torn write lúc ghi register | hai slot luân phiên | 04 |
+| D5 | bản ghi khoá không bền (giờ lộ được vì log restart vẫn nhận `Append`) | log restart sau khi bị khoá | kiểm chuỗi `prev` che một phần | 05b |
+| D6 | log giao storage cả phần `> KCV` | recovery bỏ đuôi đã tới storage | không | 05b |
+| D7 | cắt log tại chỗ về `RV` / dùng lại segment gen cũ | master zombie, write mồ côi | segment theo gen | 05b |
+| D8 | `RV` tính cả log nghi ngờ. Cần bit flip vào bản ghi đã ack ⇒ **lịch tường minh** (crash máy lên log, giữ ≥ 1 log không nghi ngờ). Tiêu chí bắt: mất commit đã ack (safety) | bit flip trong segment đã ack | cờ nghi ngờ; ≥ 1 log không nghi ngờ | 05b |
+| D9 | `RV = max(end)` thay `min` (một lệch duy nhất) | log lệch đuôi | `min` + `end ≥ RV` | 05b |
+| D10 | proxy gen mới nhận commit trước khi `write(g+1)` xong. **Lịch tường minh:** `write` tới đúng 1 coordinator + `peek` trúng nó | master chết giữa recovery | đa số register | 05b |
+| D11 | resolver mới không trả `too_old` khi `rv < RV` | txn có `rv` cũ qua recovery | không | 05b |
+| D12 | GRV trả `committed_version` không qua batch append | thế hệ mới commit khi proxy cũ còn sống | R4 | 05b |
+| D13 | proxy ack khi 2/3 | log chậm bị khoá, recovery chọn nó | không | 05b |
+| D14 | chép lịch sử bỏ sót batch cuối | thay log | kiểm `end == RV` sau `Copy` | 05b |
+| D16 | ứng viên không lùi | nhiều ứng viên cùng hết timeout (liveness) | không | 06a |
+
+Đã gỡ khỏi catalog: **D15** (gộp vào D4); **C2** (thành dòng ablation của D8 dưới mất AZ ở phase 06b: không phải bug riêng).
+Catalog M1: K8 chuyển vào log server (phase 02); C1 định nghĩa lại điều kiện lộ dưới R4 (phase 03: GRV qua append thay đổi đường
+partition); K5 (`append` lần đầu lỗi) kiểm lại ngữ nghĩa với 3/3 (phase 03).

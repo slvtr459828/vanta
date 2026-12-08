@@ -1,5 +1,7 @@
 # Stub M2: log server (append theo nhóm, sync rồi mới ack)
 
+> Hợp đồng message M2a (Append, Lock, Fetch, Copy, `gen` trong mọi phản hồi, ngữ nghĩa ack lại/`Gap`/`Conflict`) nằm ở `docs/m2a-messages.md`: đó là nguồn đúng. Stub dưới đây chỉ chứng minh bề mặt `vanta_rt` đủ cho writer task; `Append { payload, ack }` và `encode_ok(lsn)` ở đây là minh hoạ, không phải wire format.
+
 Pseudocode Rust-ish chỉ dùng bề mặt `vanta_rt` của phase 03. Mục đích: chứng minh API đủ, không cần lối thoát
 (không vectored I/O, không fallocate). Hợp đồng: `docs/disk-contract.md`, `docs/net-contract.md`.
 
