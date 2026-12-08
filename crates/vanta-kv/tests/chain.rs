@@ -31,7 +31,7 @@ const P_RS: Port = 9005;
 
 struct Cluster {
     px: MachineId,
-    log: MachineId,
+    logs: [MachineId; 3],
     st: MachineId,
     client: ProcessId,
 }
@@ -44,7 +44,7 @@ impl Cluster {
         (self.st, P_ST)
     }
     fn log_addr(&self) -> (MachineId, Port) {
-        (self.log, P_LOG)
+        (self.logs[0], P_LOG)
     }
 }
 
@@ -58,9 +58,10 @@ where
     Gut: Future<Output = ()> + 'static,
 {
     let m = || create_machine(AzId(0)).expect("root alive");
-    let (seq, rs, px, log, st, cl) = (m(), m(), m(), m(), m(), m());
+    let (seq, rs, px, st, cl) = (m(), m(), m(), m(), m());
+    let logs = [m(), m(), m()];
     let p = |m| spawn_process_on(m).expect("up");
-    let (ps, pr, pp, pl, pt, pc) = (p(seq), p(rs), p(px), p(log), p(st), p(cl));
+    let (ps, pr, pp, pt, pc) = (p(seq), p(rs), p(px), p(st), p(cl));
     spawn_in(ps, async move {
         seq_run(net::listen(P_SEQ).expect("listen")).await
     })
@@ -69,33 +70,38 @@ where
         rs_run(net::listen(P_RS).expect("listen")).await
     })
     .expect("alive");
-    spawn_in(pl, async move {
-        log::run_genesis(net::listen(P_LOG).expect("listen"), BugFlags::default()).await
-    })
-    .expect("alive");
+    for l in logs {
+        spawn_in(p(l), async move {
+            log::run_genesis(net::listen(P_LOG).expect("listen"), BugFlags::default()).await
+        })
+        .expect("alive");
+    }
+    let addrs = logs.map(|l| (l, P_LOG));
     spawn_in(pp, async move {
         proxy::run(
             net::listen(P_PX).expect("listen"),
             (seq, P_SEQ),
             (rs, P_RS),
-            (log, P_LOG),
+            addrs,
             BugFlags::default(),
         )
         .await
+        .expect("proxy thoát vì phản hồi ngoài giao thức");
     })
     .expect("alive");
     spawn_in(pt, async move {
         storage::run(
             net::listen(P_ST).expect("listen"),
-            (log, P_LOG),
+            addrs,
             BugFlags::default(),
         )
         .await
+        .expect("storage thoát vì phản hồi ngoài giao thức");
     })
     .expect("alive");
     Cluster {
         px,
-        log,
+        logs,
         st,
         client: pc,
     }
@@ -128,8 +134,16 @@ async fn on<T: 'static>(pid: ProcessId, f: impl Future<Output = T> + 'static) ->
     rx.await.expect("task finished")
 }
 
-/// Kéo toàn bộ log từ ROOT (RPC `pull` như storage và checker dùng).
+/// Kéo toàn bộ log từ ROOT (RPC `pull` như storage và checker dùng). Log chỉ giao tới KCV, và batch `v` mang `kcv < v`:
+/// một GRV rồi chờ để proxy đẩy KCV (`KCV_PUSH`), nếu không batch commit cuối chưa được giao.
 async fn pull_all(c: &Cluster) -> Vec<Batch> {
+    let (px, st) = (c.px_addr(), c.st_addr());
+    on(c.client, async move {
+        let _ = Client::new(px, st).begin().await.expect("grv đẩy KCV");
+        // Rộng hơn `RPC_TIMEOUT`: test mất reply của sequencer làm batch đẩy KCV phải retry một vòng timeout.
+        sleep(Duration::from_millis(300)).await;
+    })
+    .await;
     let rpc = RpcClient::<LogReq, LogResp>::new(c.log_addr());
     let (mut from, mut all) = (0, Vec::new());
     loop {
@@ -251,9 +265,13 @@ fn commit_read_back_and_duplicate_append_end_to_end() {
                 .await,
             Ok(LogResp::Conflict)
         );
-        assert_eq!(
-            rpc.call(&dup(v2 + 10, v2 + 20, vec![]), RPC_TIMEOUT).await,
-            Ok(LogResp::Gap { end: v2 })
+        // `end` của log có thể vượt batch đã giao (log chỉ giao tới KCV, heartbeat vẫn chạy): chỉ kiểm lỗ hổng bị từ chối.
+        let r = rpc
+            .call(&dup(u64::MAX - 1, u64::MAX, vec![]), RPC_TIMEOUT)
+            .await;
+        assert!(
+            matches!(r, Ok(LogResp::Gap { end }) if end >= v2),
+            "lỗ hổng phải bị từ chối bằng Gap: {r:?}"
         );
         // Heartbeat có thể thêm batch rỗng ở cuối; phần đã có không được đổi.
         assert_eq!(
@@ -333,7 +351,11 @@ fn lost_get_version_reply_is_retried_with_the_same_req_id() {
             }
             let logged: Vec<Version> = all.iter().map(|b| b.0).collect();
             let issued: Vec<Version> = pairs.iter().map(|p| p.v).collect();
-            assert_eq!(logged, issued, "seed {seed}: log lệch các version đã cấp");
+            // Các batch cuối (heartbeat, đẩy KCV) mang `kcv < v` nên chưa được giao: log là tiền tố của các version đã cấp.
+            assert!(
+                issued.starts_with(&logged),
+                "seed {seed}: log lệch các version đã cấp: {logged:?} vs {issued:?}"
+            );
             // Mọi transaction thấy Committed nằm đúng (cv, idx) trong log; mọi cái khác là Unknown.
             for (i, r) in outcomes {
                 let key = format!("k{i}").into_bytes();
@@ -363,16 +385,17 @@ fn partition_between_proxy_and_log_then_heal_appends_the_inflight_batch_once() {
         run(seed, async move {
             let c = boot(sequencer::run);
             let (px, st) = (c.px_addr(), c.st_addr());
-            let (pxm, logm) = (c.px, c.log);
+            let (pxm, logm) = (c.px, c.logs[1]);
             on(c.client, async move {
                 let cl = Client::new(px, st);
                 let mut t = cl.begin().await.expect("grv");
                 t.set(b"before", b"1");
                 t.commit().await.expect("trước partition");
 
+                // GRV cũng đi qua append 3/3 (R4) nên phải lấy TRƯỚC partition.
+                let mut t = cl.begin().await.expect("grv");
                 sim::partition(Domain::Machine(pxm), Domain::Machine(logm), Cut::Both)
                     .expect("root");
-                let mut t = cl.begin().await.expect("grv");
                 t.set(b"inflight", b"2");
                 let r = t.commit().await;
                 assert_eq!(
@@ -388,6 +411,9 @@ fn partition_between_proxy_and_log_then_heal_appends_the_inflight_batch_once() {
                 let mut t = cl.begin().await.expect("grv sau heal");
                 t.set(b"after", b"3");
                 t.commit().await.expect("commit tiếp tục sau heal");
+                // Log chỉ giao tới KCV: một GRV nữa (kéo theo đẩy KCV) để batch `after` được giao.
+                cl.begin().await.expect("grv đẩy KCV");
+                sleep(Duration::from_millis(20)).await;
             })
             .await;
             let all = pull_all(&c).await;
@@ -409,17 +435,17 @@ fn partition_between_proxy_and_log_then_heal_appends_the_inflight_batch_once() {
     }
 }
 
-/// (2b) Core kẹt retry `append` trong partition dài: handler commit hết hạn (`COMMIT_WAIT`) và trả slot, nên GRV không
-/// nghẹt. 5 kết nối x 64 commit > `SERVE_MAX_INFLIGHT` (256): không có hạn thì mọi slot bị giữ mãi và GRV timeout.
+/// (2b) Core kẹt retry `append` trong partition dài: handler commit hết hạn (`COMMIT_WAIT`) và trả slot, nên sau heal GRV
+/// không nghẹt. 5 kết nối x 64 commit > `SERVE_MAX_INFLIGHT` (256): không có hạn thì mọi slot bị giữ mãi và GRV timeout.
 #[test]
-fn stuck_core_does_not_exhaust_proxy_slots_so_grv_still_answers() {
+fn stuck_core_does_not_exhaust_proxy_slots_and_grv_recovers_after_heal() {
     if !SIM_BACKEND {
         return;
     }
     run(11, async move {
         let c = boot(sequencer::run);
         let (px, st) = (c.px_addr(), c.st_addr());
-        let (pxm, logm) = (c.px, c.log);
+        let (pxm, logm) = (c.px, c.logs[1]);
         on(c.client, async move {
             sim::partition(Domain::Machine(pxm), Domain::Machine(logm), Cut::Both).expect("root");
             for _ in 0..5 {
@@ -437,11 +463,12 @@ fn stuck_core_does_not_exhaust_proxy_slots_so_grv_still_answers() {
                     });
                 }
             }
-            // Qua `COMMIT_WAIT` mà partition vẫn còn: mọi handler đã trả slot.
+            // Qua `COMMIT_WAIT` mà partition vẫn còn: mọi handler đã trả slot. GRV đi qua append 3/3 (R4) nên một proxy
+            // không append được thì không trả `rv`: GRV hết hạn, không trả version cũ.
             sleep(COMMIT_WAIT + Duration::from_millis(100)).await;
             let grv = RpcClient::<PxReq, PxResp>::new(px);
             let r = grv.call(&PxReq::Grv, RPC_TIMEOUT).await;
-            assert!(matches!(r, Ok(PxResp::Grv(_))), "GRV nghẹt: {r:?}");
+            assert!(r.is_err(), "proxy không append được mà vẫn trả GRV: {r:?}");
             sim::heal(Domain::Machine(pxm), Domain::Machine(logm)).expect("root");
             sleep(Duration::from_millis(300)).await;
             let cl = Client::new(px, st);
@@ -511,7 +538,7 @@ fn concurrent_read_modify_write_conflicts_end_to_end() {
             let cl = Client::new(px, st);
             let mut a = cl.begin().await.expect("grv");
             let mut b = cl.begin().await.expect("grv");
-            assert_eq!(a.read_version(), b.read_version());
+            assert!(b.read_version() >= a.read_version());
             assert_eq!(a.get(b"k").await, Ok(None));
             assert_eq!(b.get(b"k").await, Ok(None));
             a.set(b"k", b"a");
@@ -655,4 +682,105 @@ fn lost_resolver_reply_is_retried_and_returns_the_same_decisions() {
             }
         });
     }
+}
+
+// ---------------------------------------------------------------- phản hồi ngoài giao thức (lỗi có kiểu, không panic)
+
+/// Ba log giả luôn trả `resp` cho mọi request. Trả về địa chỉ của chúng.
+fn fake_logs(resp: LogResp) -> [(MachineId, Port); 3] {
+    [0, 1, 2].map(|_| {
+        let m = create_machine(AzId(0)).expect("root alive");
+        let pl = spawn_process_on(m).expect("up");
+        let resp = resp.clone();
+        spawn_in(pl, async move {
+            serve(net::listen(P_LOG).expect("listen"), move |_: LogReq| {
+                let resp = resp.clone();
+                async move { resp }
+            })
+            .await;
+        })
+        .expect("alive");
+        (m, P_LOG)
+    })
+}
+
+/// Log từ chối append bằng `WrongGen` (proxy gen cũ sau recovery): proxy thoát bằng `ProxyError::Log`, không panic, và
+/// không trả `rv` nào.
+#[test]
+fn proxy_exits_with_a_typed_error_when_a_log_answers_wrong_gen() {
+    if !SIM_BACKEND {
+        return;
+    }
+    run(7, async {
+        let m = || create_machine(AzId(0)).expect("root alive");
+        let (seq, rs, px, cl) = (m(), m(), m(), m());
+        let p = |m| spawn_process_on(m).expect("up");
+        spawn_in(p(seq), async {
+            sequencer::run(net::listen(P_SEQ).expect("listen")).await
+        })
+        .expect("alive");
+        spawn_in(p(rs), async {
+            resolver::run(
+                net::listen(P_RS).expect("listen"),
+                BugFlags::default(),
+                Rc::default(),
+            )
+            .await;
+        })
+        .expect("alive");
+        let logs = fake_logs(LogResp::WrongGen { generation: 2 });
+        let (tx, rx) = oneshot::channel();
+        spawn_in(p(px), async move {
+            let r = proxy::run(
+                net::listen(P_PX).expect("listen"),
+                (seq, P_SEQ),
+                (rs, P_RS),
+                logs,
+                BugFlags::default(),
+            )
+            .await;
+            let _ = tx.send(r);
+        })
+        .expect("alive");
+        let grv = on(p(cl), async move {
+            RpcClient::<PxReq, PxResp>::new((px, P_PX))
+                .call(&PxReq::Grv, RPC_TIMEOUT)
+                .await
+        })
+        .await;
+        assert!(grv.is_err(), "proxy trả rv dù log từ chối append: {grv:?}");
+        let r = rx.await.expect("proxy phải thoát");
+        assert!(
+            matches!(r, Err(proxy::ProxyError::Log { ref resp, .. }) if matches!(**resp, LogResp::WrongGen { generation: 2 })),
+            "{r:?}"
+        );
+    });
+}
+
+/// Log trả `Locked` cho `pull` (gen mới đã khoá): storage thoát bằng `PullError`, không panic.
+#[test]
+fn storage_exits_with_a_typed_error_when_a_log_answers_locked() {
+    if !SIM_BACKEND {
+        return;
+    }
+    run(8, async {
+        let st = create_machine(AzId(0)).expect("root alive");
+        let logs = fake_logs(LogResp::Locked { locked_gen: 2 });
+        let (tx, rx) = oneshot::channel();
+        spawn_in(spawn_process_on(st).expect("up"), async move {
+            let r = storage::run(
+                net::listen(P_ST).expect("listen"),
+                logs,
+                BugFlags::default(),
+            )
+            .await;
+            let _ = tx.send(r);
+        })
+        .expect("alive");
+        let r = rx.await.expect("storage phải thoát");
+        assert!(
+            matches!(r, Err(storage::PullError(ref resp)) if matches!(**resp, LogResp::Locked { locked_gen: 2 })),
+            "{r:?}"
+        );
+    });
 }

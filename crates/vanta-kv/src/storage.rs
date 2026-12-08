@@ -6,7 +6,7 @@
 //!   sống tại thời điểm áp (kể cả key vừa `Set` trước đó trong cùng version); `Set` sau `ClearRange` thì sống.
 //! - **Đọc** `get(k, rv)`/`get_range(r, rv, limit)`: chờ `applied >= rv` tối đa `FUTURE_WAIT`, quá thì `FutureVersion`
 //!   (ADR-0015 V5); trả phiên bản lớn nhất <= `rv`.
-//! - **Vòng kéo** `pull(applied)` tới log bằng một `RpcClient` riêng: reply của một long-poll giữ một chỗ trong cổng
+//! - **Vòng kéo** `pull(applied)` tới một trong ba log bằng một `RpcClient` riêng: reply của một long-poll giữ một chỗ trong cổng
 //!   `MAX_INFLIGHT`, nên không dùng chung client với RPC khác.
 //!
 //! Bộ nhớ MVCC không bao giờ dọn ở M1 (bị chặn bởi độ dài một run, ADR-0015 trade-off).
@@ -16,7 +16,7 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use vanta_rt::sync::{Either, Notify, select2};
-use vanta_rt::{Addr, Duration, Listener, now, sleep, spawn};
+use vanta_rt::{Addr, Duration, Listener, now, sleep};
 
 use crate::msg::{LogReq, LogResp, StReq, StResp};
 use crate::rpc::{RpcClient, serve};
@@ -161,12 +161,19 @@ impl Store {
     }
 }
 
-/// Vòng kéo log. Không có điểm crash quanh `apply`: nó đồng bộ và state chỉ ở RAM, nên crash trước hay sau đều dẫn tới
-/// cùng một storage rỗng kéo lại từ log.
-async fn pull_loop(store: Rc<Store>, log: Addr) {
-    let rpc = RpcClient::<LogReq, LogResp>::new(log);
+/// Storage dừng vì log trả phản hồi ngoài giao thức của `Pull`: `WrongGen`/`Locked` (log sang gen khác: sau recovery là
+/// chuyện thường, phase 05a xử lý bằng `peek`) hoặc thứ gì khác (bug giao thức).
+#[derive(Debug)]
+pub struct PullError(pub Box<LogResp>);
+
+/// Vòng kéo log: một log bất kỳ trong ba (log nào cũng giao cùng một chuỗi, chỉ tới KCV mà chính nó đã nhận), đổi sang log
+/// kế khi RPC lỗi để một log bị cắt không chặn storage. Không có điểm crash có nhãn trong vòng này: `apply` đồng bộ và state
+/// chỉ ở RAM nên crash trước hay sau đều dẫn tới cùng một storage rỗng kéo lại từ log, còn điểm đầu vòng từng có (M1) nay
+/// 0 hit ở 10^4 seed (cổng `scripts/ci.sh`): task kéo gần như luôn treo trong `pull` RPC, crash ở đó đã được đếm ở `rpc.rs`.
+async fn pull_loop(store: Rc<Store>, logs: [Addr; 3]) -> PullError {
+    let mut cur = 0;
+    let mut rpc = RpcClient::<LogReq, LogResp>::new(logs[cur]);
     loop {
-        crash_point().await;
         let req = LogReq::Pull {
             generation: crate::proxy::GEN,
             from: store.applied(),
@@ -184,21 +191,33 @@ async fn pull_loop(store: Rc<Store>, log: Addr) {
                 store.tip.set(last_version);
                 store.warm.set(true);
             }
-            Ok(other) => panic!("storage: log trả {other:?} cho pull"),
-            Err(_) => sleep(PULL_RETRY).await,
+            // Segment gen mới chưa nhận `Append` đầu: chưa giao gì, thử lại.
+            Ok(LogResp::NotYet) => sleep(PULL_RETRY).await,
+            Ok(other) => return PullError(Box::new(other)),
+            Err(_) => {
+                cur = (cur + 1) % logs.len();
+                rpc = RpcClient::new(logs[cur]);
+                sleep(PULL_RETRY).await;
+            }
         }
     }
 }
 
-/// Kéo log từ `log` và phục vụ đọc trên `listener` cho tới khi process chết.
-pub async fn run(listener: Listener, log: Addr, bugs: BugFlags) {
+/// Kéo log từ `logs` và phục vụ đọc trên `listener` cho tới khi process chết. `Err` khi vòng kéo gặp phản hồi ngoài giao thức
+/// (xem `PullError`).
+pub async fn run(listener: Listener, logs: [Addr; 3], bugs: BugFlags) -> Result<(), PullError> {
     let store = Rc::new(Store::new());
-    let _ = spawn(pull_loop(Rc::clone(&store), log));
-    serve(listener, move |q: StReq| {
+    let serving = serve(listener, {
         let store = Rc::clone(&store);
-        async move { store.handle(q, bugs).await }
-    })
-    .await;
+        move |q: StReq| {
+            let store = Rc::clone(&store);
+            async move { store.handle(q, bugs).await }
+        }
+    });
+    match select2(Box::pin(pull_loop(store, logs)), Box::pin(serving)).await {
+        Either::Left(e) => Err(e),
+        Either::Right(()) => Ok(()),
+    }
 }
 
 #[cfg(test)]

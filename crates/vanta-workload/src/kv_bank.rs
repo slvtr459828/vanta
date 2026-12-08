@@ -217,8 +217,8 @@ impl<const BUG: u8> Workload for KvBank<BUG> {
         _ => "kv-bank-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
-    // Hiệu chỉnh từ `vsim run --workload kv-bank --faults off` (`heal_max` = 298 ms ở 10^4 seed).
-    const HEAL_BASE: Duration = Duration::from_millis(310);
+    // Hiệu chỉnh từ `vsim run --workload kv-bank --faults off` (`heal_max` = 353 ms ở 10^3 seed, phase 03).
+    const HEAL_BASE: Duration = Duration::from_millis(420);
 
     async fn run(ctx: Ctx) -> History {
         let bugs = vanta_kv::BugFlags {

@@ -23,7 +23,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 51] = [
+pub static WORKLOADS: [Entry; 54] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -86,6 +86,11 @@ pub static WORKLOADS: [Entry; 51] = [
     // Bug giữ kín của M1 (phase 06c): cùng một đột biến, đo trên `kv-random` và `kv-bank`. Không golden, không vào CI.
     Entry::of::<kv_random::KvRandom<{ kv_random::H3 }>>(false),
     Entry::of::<kv_bank::KvBank<{ kv_bank::H3 }>>(false),
+    // Mutant M2a phase 03 (chỉ gài cờ, chưa bắt được khi chưa có recovery; đo ở 05b): D13 (ack 2/3), D6 (log giao `> KCV`), D12 (GRV
+    // không qua append). Không golden, không vào CI.
+    Entry::of::<kv_random::KvRandom<{ kv_random::D13 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D6 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D12 }>>(false),
     // Coordinator quorum register chạy riêng (M2a phase 04, gate A2): bản đúng (golden) và ba đột biến D1/D2/D3 (fixture
     // CỐ Ý fail, không golden).
     Entry::of::<coord_register::CoordRegister<{ coord_register::OK }>>(true),

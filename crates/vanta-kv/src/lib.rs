@@ -76,6 +76,13 @@ pub struct BugFlags {
     pub d17: bool,
     /// Log server (D18): `Retire` chỉ giữ `prev_gen` trực tiếp, không bắc cầu: xoá tiền tố của tiền tố.
     pub d18: bool,
+    /// Proxy (D13): ack client khi 2/3 log ack thay vì 3/3. Batch vẫn chờ log thứ ba trước batch kế (chuỗi không thủng); chỉ
+    /// lộ khi recovery chọn RV từ hai log còn lại mà một batch đã ack chỉ nằm trên log chết (phase 05b).
+    pub d13: bool,
+    /// Log (D6): `Pull` giao cả phần `> KCV` (tới `end`). Chỉ lộ khi recovery cắt lịch sử về RV (phase 05b).
+    pub d6: bool,
+    /// Proxy (D12): GRV trả `committed_version` từ cache, không đi qua append 3/3. Chỉ lộ khi có proxy zombie (phase 05b).
+    pub d12: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition

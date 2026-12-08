@@ -370,6 +370,7 @@ fn wire_bytes(bs: &[Batch]) -> usize {
 /// Kế hoạch của một `Pull`: `Err(resp)` là câu trả lời ngay (`NotYet`, `WrongGen`).
 fn pull_plan(
     st: &State,
+    d6: bool,
     generation: Gen,
     from: Version,
     max_bytes: usize,
@@ -382,7 +383,10 @@ fn pull_plan(
         return Err(LogResp::NotYet);
     }
     // Phần riêng của segment: chỉ `<= max KCV` đã nhận. Tiền tố `<= prefix_rv` chỉ sau `Append` đầu.
-    let limit = if seg.started {
+    let limit = if d6 {
+        // D6 (đột biến): giao cả phần chưa chắc chắn (`> KCV`).
+        seg.end()
+    } else if seg.started {
         seg.kcv_max.max(seg.prefix_rv)
     } else {
         seg.kcv_max
@@ -398,7 +402,7 @@ async fn pull(sh: &Shared, generation: Gen, from: Version, max_bytes: usize) -> 
     let mut timer = Box::pin(sleep(PULL_WAIT));
     loop {
         // Dựng kế hoạch rồi đăng ký chờ trong cùng một lượt poll: không có task nào chen vào giữa nên không mất đánh thức.
-        let p = match pull_plan(&sh.st.borrow(), generation, from, max_bytes) {
+        let p = match pull_plan(&sh.st.borrow(), sh.bugs.d6, generation, from, max_bytes) {
             Ok(p) => p,
             Err(r) => return r,
         };

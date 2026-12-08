@@ -71,14 +71,14 @@ const BUGS: [(&str, u64); 11] = [
     ("kv-noresolver", 0),
     ("kv-k1", 0),
     ("kv-k2", 0),
-    ("kv-k3", 3),
+    ("kv-k3", 0),
     ("kv-k4", 0),
     ("kv-k5", 1),
     ("kv-k6", 0),
-    ("kv-k7", 37),
-    ("kv-k9", 322),
-    ("kv-k10", 1),
-    ("kv-c1", 28),
+    ("kv-k7", 94),
+    ("kv-k9", 440),
+    ("kv-k10", 0),
+    ("kv-c1", 221),
 ];
 
 #[test]
@@ -107,8 +107,8 @@ fn each_mutant_is_caught_by_the_witness_and_repro_is_identical() {
     }
 }
 
-/// K8 lộ qua hai đường: storage từ chối batch trùng ở cuối log (panic, ~33% seed) hoặc witness thấy log không tăng nghiêm
-/// ngặt (~18%). Cả hai đều là fail: seed 0 sạch, seed 1 panic, seed 9 là seed safety đầu tiên.
+/// K8 lộ qua hai đường: storage từ chối batch trùng ở cuối log (panic, ~55% seed) hoặc witness thấy log không tăng nghiêm
+/// ngặt (~0,45%). Cả hai đều là fail: seed 0 sạch, seed 1 panic, seed 72 là seed safety đầu tiên.
 #[test]
 fn k8_is_caught_by_the_storage_assert_or_the_witness() {
     if !SIM_BACKEND {
@@ -118,7 +118,7 @@ fn k8_is_caught_by_the_storage_assert_or_the_witness() {
     let msg = try_run("kv-k8", 1).expect_err("seed 1 panics");
     assert!(msg.contains("không lớn hơn applied"), "{msg}");
     assert_eq!(try_run("kv-k8", 1).expect_err("repro"), msg);
-    let (a, b) = (run("kv-k8", 9), run("kv-k8", 9));
+    let (a, b) = (run("kv-k8", 72), run("kv-k8", 72));
     assert!(
         a.verdict.message().contains("not strictly increasing"),
         "{:?}",

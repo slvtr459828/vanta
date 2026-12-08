@@ -15,6 +15,8 @@
 //! - `K6` (`kv-k6`): GRV trả `committed_version` cũ, cache cập nhật trễ (`BugFlags::k6`);
 //! - `K8` (`kv-k8`): log bỏ kiểm `prev_version` và khử trùng (`BugFlags::k8`);
 //! - `K9` (`kv-k9`): storage sau restart phục vụ đọc trước khi kéo lại từ log (`BugFlags::k9`);
+//! - `D13`/`D6`/`D12` (`kv-d13`, `kv-d6`, `kv-d12`): mutant của M2a, chỉ gài cờ ở phase 03 (xem `BugFlags`); chưa bắt được
+//!   khi chưa có recovery.
 //! - `C1` (`kv-c1`): storage sau restart bỏ chờ khi log im lặng, tức cần cả restart storage lẫn cú cắt làm log im (`BugFlags::c1`).
 //!   K7 và K10 nằm ở `kv-bank` (transaction ngủ; marker trùng).
 use vanta_kv::BugFlags;
@@ -44,6 +46,11 @@ pub const K9: u8 = 9;
 pub const C1: u8 = 10;
 /// Bug giữ kín (phase 06c), xem `docs/bug-catalog.md` mục "Bug giữ kín".
 pub const H3: u8 = 11;
+/// Mutant của M2a (phase 03 chỉ gài cờ; chỉ lộ khi có recovery, đo ở phase 05b): D13 (ack 2/3), D6 (log giao `> KCV`), D12
+/// (GRV không qua append).
+pub const D13: u8 = 12;
+pub const D6: u8 = 13;
+pub const D12: u8 = 14;
 
 /// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
 pub struct KvRandom<const BUG: u8>;
@@ -136,12 +143,15 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         K9 => "kv-k9",
         C1 => "kv-c1",
         H3 => "hidden-3",
+        D13 => "kv-d13",
+        D6 => "kv-d6",
+        D12 => "kv-d12",
         _ => "kv-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
-    // Hiệu chỉnh từ `vsim run --workload kv-random --faults off` (heal = mỗi client commit một transaction mới + barrier +
+    // Hiệu chỉnh từ `vsim run --workload kv-random --faults off` (`heal_max` = 437 ms ở 10^3 seed, phase 03; heal = mỗi client commit một transaction mới + barrier +
     // kéo log + storage đuổi kịp).
-    const HEAL_BASE: Duration = Duration::from_millis(240);
+    const HEAL_BASE: Duration = Duration::from_millis(500);
 
     async fn run(ctx: Ctx) -> History {
         let bugs = BugFlags {
@@ -156,6 +166,9 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             k9: BUG == K9,
             c1: BUG == C1,
             h3: BUG == H3,
+            d13: BUG == D13,
+            d6: BUG == D6,
+            d12: BUG == D12,
             ..BugFlags::default()
         };
         run_kv::<Self>(ctx, bugs).await
@@ -177,12 +190,12 @@ mod tests {
     use std::rc::Rc;
 
     use vanta_kv::types::{Batch, Mutation};
-    use vanta_rt::sim::{self, AzId, Cut, Domain, create_machine};
-    use vanta_rt::{Config, MachineId, Runtime, SIM_BACKEND, now, sleep};
+    use vanta_rt::sim::{self, Cut, Domain};
+    use vanta_rt::{Config, Runtime, SIM_BACKEND, now, sleep, spawn_in};
 
     use super::*;
     use crate::history::Outcome;
-    use crate::kv_harness::{CLIENTS, Cluster, heal};
+    use crate::kv_harness::{CLIENTS, Cluster, heal, topology};
     use crate::witness::MARKER;
 
     /// Chạy `f` trong ROOT của một `Runtime` seed `seed` (chỉ có nghĩa ở build `--cfg vanta_sim`).
@@ -194,10 +207,7 @@ mod tests {
     }
 
     fn cluster() -> Rc<Cluster<KvRandom<OK>>> {
-        let machines: Vec<MachineId> = (0..5 + usize::from(CLIENTS))
-            .map(|_| create_machine(AzId(0)).expect("root alive"))
-            .collect();
-        let c = Cluster::boot(&machines, BugFlags::default());
+        let c = Cluster::boot(&topology(), BugFlags::default());
         c.start_clients();
         c
     }
@@ -230,7 +240,7 @@ mod tests {
         for seed in 0..8 {
             let (txns, fin) = run(seed, async move {
                 let c = cluster();
-                let (pxm, logm) = (c.px.0, c.lg.0);
+                let (pxm, logm) = (c.px.0, c.logs[1].0);
                 sleep(Duration::from_millis(100)).await;
                 sim::partition(Domain::Machine(pxm), Domain::Machine(logm), Cut::Both)
                     .expect("root");
@@ -302,6 +312,44 @@ mod tests {
             dead_mid_txn > 0,
             "không seed nào giết client giữa transaction"
         );
+    }
+
+    /// Đẩy KCV (ADR-0017 R4, đính chính 2026-12-08): cụm rảnh, một client đọc liên tiếp (GRV rồi `get`, không nghỉ, không
+    /// fault). Batch GRV `v` chỉ mang `kcv < v` nên không có đẩy KCV thì storage không bao giờ tới `rv` và mọi đọc là
+    /// `FutureVersion` sau `FUTURE_WAIT`.
+    #[test]
+    fn idle_cluster_single_reader_never_sees_future_version() {
+        if !SIM_BACKEND {
+            return;
+        }
+        for seed in 0..5 {
+            let (reads, future_version) = run(seed, async move {
+                let c = Cluster::<KvRandom<OK>>::boot(&topology(), BugFlags::default());
+                let (px, st) = (c.px, c.st);
+                let n: Rc<Cell<(u32, u32)>> = Rc::default();
+                let n2 = Rc::clone(&n);
+                spawn_in(c.clients[0], async move {
+                    let cl = Client::new(px, st);
+                    loop {
+                        let mut t = cl.begin().await.expect("grv");
+                        let (reads, fv) = n2.get();
+                        match t.get(b"k").await {
+                            Ok(_) => n2.set((reads + 1, fv)),
+                            Err(Error::FutureVersion) => n2.set((reads, fv + 1)),
+                            Err(e) => panic!("seed {seed}: đọc lỗi {e:?}"),
+                        }
+                    }
+                })
+                .expect("alive");
+                sleep(Duration::from_secs(3)).await;
+                n.get()
+            });
+            assert!(reads > 100, "seed {seed}: chỉ {reads} lần đọc trong 3 s");
+            assert_eq!(
+                future_version, 0,
+                "seed {seed}: {future_version} FutureVersion"
+            );
+        }
     }
 
     #[test]

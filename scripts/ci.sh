@@ -88,9 +88,10 @@ echo "$KV_OUT" | grep '^crash await points'
 # Cổng chỉ đếm các dòng gọi `crash_point()` lấy từ source (thêm/bớt điểm không phải sửa ci tay): `--min-crash-sites` đếm cả
 # await không nhãn (rpc.rs, sleep thường trong storage.rs) nên không dùng được cho việc này. Mỗi điểm phải >= KV_SITE_MIN hit
 # ở 10^4 seed (số đo sau STEP = 200 us: thấp nhất 33; ngưỡng 10 chừa dư để đổi digest không làm điểm rơi về 0 mà không ai biết),
-# và phải có >= KV_SITES_FLOOR điểm (xoá một điểm thì đỏ; tăng khi thêm điểm có ý nghĩa).
+# và phải có >= KV_SITES_FLOOR điểm (xoá một điểm thì đỏ; tăng khi thêm điểm có ý nghĩa). Phase 03 xoá điểm đầu vòng kéo của storage
+# (0 hit ở 10^4 seed sau khi `pull` thành long-poll trên 3 log) nên 9 -> 8.
 KV_SITE_MIN=10
-KV_SITES_FLOOR=9
+KV_SITES_FLOOR=8
 KV_SITES=$(grep -rn --include='*.rs' 'crash_point()\.await' crates/vanta-kv/src | awk -F: '{print $1 ":" $2}')
 KV_N=$(echo "$KV_SITES" | grep -c .)
 [ "$KV_N" -ge "$KV_SITES_FLOOR" ] || { echo "FAIL: source chỉ có $KV_N điểm crash_point() (< $KV_SITES_FLOOR)"; exit 1; }

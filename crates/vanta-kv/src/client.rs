@@ -37,6 +37,9 @@ pub enum Error {
     NotSent,
     /// `commit` đã bắt đầu gửi mà không có kết quả: có thể đã commit.
     Unknown,
+    /// Proxy/storage trả phản hồi không thuộc giao thức của lời gọi (bug giao thức; sau recovery còn là phản hồi gen khác).
+    /// Với `commit`: transaction có thể đã commit, người gọi phải coi như `Unknown`.
+    Unexpected,
 }
 
 pub struct Client {
@@ -75,7 +78,7 @@ impl Client {
                 bytes: 0,
                 failed: None,
             }),
-            Ok(other) => panic!("proxy trả {other:?} cho GRV"),
+            Ok(_) => Err(Error::Unexpected),
             Err(_) => Err(Error::Reset),
         }
     }
@@ -209,7 +212,7 @@ impl Transaction<'_> {
                 self.add_read_conflict_range(KeyRange::point(key));
                 Ok(v)
             }
-            Ok(other) => panic!("storage trả {other:?} cho get"),
+            Ok(_) => self.fail(Error::Unexpected),
             Err(e) => self.fail(e),
         }
     }
@@ -230,7 +233,7 @@ impl Transaction<'_> {
             };
             match this.storage(req).await? {
                 StResp::Range(rows) => Ok(rows),
-                other => panic!("storage trả {other:?} cho get_range"),
+                _ => Err(Error::Unexpected),
             }
         })
         .await;
@@ -298,7 +301,7 @@ impl Transaction<'_> {
             Ok(PxResp::Committed { cv, idx }) => Ok((cv, idx)),
             Ok(PxResp::Conflict) => Err(Error::Conflict),
             Ok(PxResp::TooOld) => Err(Error::TooOld),
-            Ok(other) => panic!("proxy trả {other:?} cho commit"),
+            Ok(_) => Err(Error::Unexpected),
             Err(RpcError::NotSent) => Err(Error::NotSent),
             Err(RpcError::Unknown) => Err(Error::Unknown),
         }
