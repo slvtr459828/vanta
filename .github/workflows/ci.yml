@@ -1,0 +1,14 @@
+# Chạy toàn bộ scripts/ci.sh trên GitHub (máy local dùng chung). Cổng seed lớn (10^5/10^6) chạy tay qua workflow `soak`.
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install || rustup show
+      - run: cargo install cargo-deny --locked
+      - run: scripts/ci.sh

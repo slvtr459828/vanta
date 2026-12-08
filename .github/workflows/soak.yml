@@ -1,12 +1,21 @@
-# Soak cổng ra (M1: 10^6 seed fault bật mỗi workload gate). Chạy tay: máy local dùng chung không đủ CPU (~50 CPU-giờ).
+# Soak/cổng seed lớn (M1: 10^6 seed fault bật mỗi workload gate; M2a: cổng 10^5/10^6 từng phase). Chạy tay: máy local dùng chung không đủ CPU (~50 CPU-giờ).
 # Sim tất định nên kết quả ở đây là bằng chứng hợp lệ; seed fail thì `vsim repro` ở local. Cờ giống bước tương ứng của ci.sh.
 name: soak
 on:
   workflow_dispatch:
     inputs:
       seeds_per_shard:
-        description: "số seed mỗi shard (10 shard/workload)"
+        description: "số seed mỗi shard"
         default: "100000"
+      workloads:
+        description: "JSON mảng workload"
+        default: '["kv-random", "kv-bank", "kv-write-skew", "kv-register"]'
+      shards:
+        description: "JSON mảng chỉ số shard (seed của shard i: i*N..(i+1)*N)"
+        default: "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]"
+      args:
+        description: "cờ thêm cho vsim run (vd --faults off, --bug D17)"
+        default: "--liveness-k 3"
 permissions:
   contents: read
 jobs:
@@ -27,19 +36,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        workload: [kv-random, kv-bank, kv-write-skew, kv-register]
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        workload: ${{ fromJSON(inputs.workloads) }}
+        shard: ${{ fromJSON(inputs.shards) }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vsim
       - name: soak
+        env:
+          N: ${{ inputs.seeds_per_shard }}
+          SHARD: ${{ matrix.shard }}
+          WORKLOAD: ${{ matrix.workload }}
+          ARGS: ${{ inputs.args }}
         run: |
           chmod +x vsim
-          N=${{ inputs.seeds_per_shard }}
-          A=$(( ${{ matrix.shard }} * N )); B=$(( A + N ))
+          A=$(( SHARD * N )); B=$(( A + N ))
           echo "seeds $A..$B nproc $(nproc)"
-          /usr/bin/time -v ./vsim run --workload ${{ matrix.workload }} --seeds $A..$B --liveness-k 3 2>&1 | tee out.txt
+          # ARGS cố ý không quote: tách thành nhiều cờ.
+          /usr/bin/time -v ./vsim run --workload "$WORKLOAD" --seeds $A..$B $ARGS 2>&1 | tee out.txt
           exit ${PIPESTATUS[0]}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
