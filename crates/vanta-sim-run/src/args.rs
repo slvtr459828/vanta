@@ -16,6 +16,7 @@ const VALUED: &[&str] = &[
     "--disable-fault",
     "--watchdog",
     "--liveness-k",
+    "--preload-bytes",
     "--min-fault-hits",
     "--min-crash-sites",
     "--other-binary",
@@ -86,6 +87,9 @@ impl Flags {
                 return Err("--liveness-k phải >= 1".into());
             }
             o.liveness_k = k;
+        }
+        if let Some(b) = self.num::<u64>("--preload-bytes")? {
+            o.preload_bytes = b;
         }
         if let Some(list) = self.str("--disable-fault") {
             for name in list.split(',') {

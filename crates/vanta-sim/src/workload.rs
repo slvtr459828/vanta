@@ -82,6 +82,8 @@ pub struct Ctx {
     pub fault_window: Duration,
     /// `T`: ngân sách giai đoạn heal.
     pub heal_budget: Duration,
+    /// `--preload-bytes`: dung lượng nạp trước, 0 = không.
+    pub preload_bytes: u64,
     pub(crate) heal_took: Rc<Cell<Option<u64>>>,
 }
 

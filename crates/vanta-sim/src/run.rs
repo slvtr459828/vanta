@@ -19,6 +19,8 @@ pub struct Opts {
     pub trace: bool,
     /// `T = liveness_k * W::HEAL_BASE`.
     pub liveness_k: u64,
+    /// Dung lượng nạp trước (byte) cho workload có hỗ trợ; 0 = không nạp.
+    pub preload_bytes: u64,
     pub poll_budget: u64,
     pub time_budget: Duration,
 }
@@ -30,6 +32,7 @@ impl Default for Opts {
             disable: Vec::new(),
             trace: false,
             liveness_k: 10,
+            preload_bytes: 0,
             poll_budget: 2_000_000,
             time_budget: Duration::from_secs(60),
         }
@@ -84,6 +87,7 @@ pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
         faults,
         fault_window: W::FAULT_WINDOW,
         heal_budget: Duration::from_nanos(W::HEAL_BASE.as_nanos().saturating_mul(opts.liveness_k)),
+        preload_bytes: opts.preload_bytes,
         heal_took: Default::default(),
     };
     let heal_took = ctx.heal_took.clone();

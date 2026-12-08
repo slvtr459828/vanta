@@ -80,6 +80,7 @@ pub fn cmd_determinism(flags: &Flags) -> Result<u8, String> {
         .args(["-j", &(if jobs > 1 { 1 } else { 2 }).to_string()])
         .args(["--faults", flags.str("--faults").unwrap_or("on")])
         .args(["--liveness-k", &flags.opts()?.liveness_k.to_string()])
+        .args(["--preload-bytes", &flags.opts()?.preload_bytes.to_string()])
         .env_clear()
         .env("VSIM_DET_CHILD", "1")
         .env("VSIM_ENV_NOISE", "x".repeat(4093));
