@@ -5,6 +5,8 @@ pub type Key = Vec<u8>;
 pub type Value = Vec<u8>;
 /// 1 version = 1 µs giả lập (ADR-0015 V1). 0 là "trước mọi commit": log và storage khởi đầu ở 0.
 pub type Version = u64;
+/// Thế hệ của cụm: tăng một mỗi lần recovery, bắt đầu từ 1 (`docs/m2a-messages.md`); 0 = "không có" (không tiền tố).
+pub type Gen = u64;
 
 /// Key hệ thống (marker, metadata) nằm dưới tiền tố này, trên mọi key của workload/tenant (ADR-0014 T1).
 pub const SYSTEM_PREFIX: &[u8] = b"\xff";

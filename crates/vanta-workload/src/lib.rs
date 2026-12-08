@@ -14,6 +14,7 @@ pub mod kv_random;
 pub mod kv_register;
 pub mod kv_write_skew;
 pub mod linearizability;
+pub mod log_server;
 pub mod register;
 pub mod smoke;
 mod wire;
@@ -22,7 +23,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 43] = [
+pub static WORKLOADS: [Entry; 51] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -33,6 +34,15 @@ pub static WORKLOADS: [Entry; 43] = [
     Entry::of::<register::Register<{ register::B8 }>>(false),
     Entry::of::<register::Register<{ register::B9 }>>(false),
     Entry::of::<register::Register<{ register::C2 }>>(false),
+    // LogServer (M2a phase 02): bản đúng (golden) và các bug (fixture, CỐ Ý fail).
+    Entry::of::<log_server::LogServer<0>>(true),
+    Entry::of::<log_server::LogServer<1>>(false),
+    Entry::of::<log_server::LogServer<2>>(false),
+    Entry::of::<log_server::LogServer<3>>(false),
+    Entry::of::<log_server::LogServer<4>>(false),
+    Entry::of::<log_server::LogServer<5>>(false),
+    Entry::of::<log_server::LogServer<6>>(false),
+    Entry::of::<log_server::LogServer<7>>(false),
     // DurableLog: bản đúng (golden) và các bug của catalog (fixture, CỐ Ý fail).
     Entry::of::<durablelog::DurableLog<0>>(true),
     Entry::of::<durablelog::DurableLog<1>>(false),

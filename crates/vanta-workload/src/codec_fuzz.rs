@@ -504,31 +504,73 @@ impl Gen for SeqResp {
 impl Gen for LogReq {
     const KINDS: &'static [u16] = LOG_REQ_KINDS;
     fn sample() -> Self {
-        if below(2) == 0 {
-            LogReq::Append {
+        match below(7) {
+            0 => LogReq::Append {
+                generation: word64(),
                 prev: word64(),
                 v: word64(),
+                kcv: word64(),
                 slices: rslices(),
-            }
-        } else {
-            LogReq::Pull {
+            },
+            1 => LogReq::Pull {
+                generation: word64(),
                 from: word64(),
                 max_bytes: word32(),
-            }
+            },
+            2 => LogReq::Lock {
+                generation: word64(),
+                of_gen: word64(),
+            },
+            3 => LogReq::Fetch {
+                of_gen: word64(),
+                from: word64(),
+                to: word64(),
+            },
+            4 => LogReq::InitSegment {
+                generation: word64(),
+                prev_gen: word64(),
+                prefix_rv: word64(),
+            },
+            5 => LogReq::Retire {
+                generation: word64(),
+            },
+            _ => LogReq::Copy {
+                generation: word64(),
+                from: word64(),
+                chunk: (0..below(3)).map(|_| (word64(), rslices())).collect(),
+                last: below(2) == 0,
+            },
         }
     }
 }
 impl Gen for LogResp {
     const KINDS: &'static [u16] = LOG_RESP_KINDS;
     fn sample() -> Self {
-        match below(4) {
-            0 => LogResp::Appended,
-            1 => LogResp::AppendGap { last: word64() },
-            2 => LogResp::AppendDiverged,
-            _ => LogResp::Batches {
+        match below(10) {
+            0 => LogResp::Ack {
+                generation: word64(),
+                v: word64(),
+            },
+            1 => LogResp::Gap { end: word64() },
+            2 => LogResp::Conflict,
+            3 => LogResp::Batches {
+                generation: word64(),
                 last_version: word64(),
                 batches: (0..below(3)).map(|_| (word64(), rslices())).collect(),
             },
+            4 => LogResp::Locked {
+                locked_gen: word64(),
+            },
+            5 => LogResp::WrongGen {
+                generation: word64(),
+            },
+            6 => LogResp::LockedOk {
+                end: word64(),
+                suspicious: below(2) == 0,
+            },
+            7 => LogResp::NotYet,
+            8 => LogResp::Ok,
+            _ => LogResp::OkEnd { end: word64() },
         }
     }
 }

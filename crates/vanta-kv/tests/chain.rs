@@ -70,7 +70,7 @@ where
     })
     .expect("alive");
     spawn_in(pl, async move {
-        log::run(net::listen(P_LOG).expect("listen"), BugFlags::default()).await
+        log::run_genesis(net::listen(P_LOG).expect("listen"), BugFlags::default()).await
     })
     .expect("alive");
     spawn_in(pp, async move {
@@ -134,6 +134,7 @@ async fn pull_all(c: &Cluster) -> Vec<Batch> {
     let (mut from, mut all) = (0, Vec::new());
     loop {
         let req = LogReq::Pull {
+            generation: 1,
             from,
             max_bytes: 1 << 20,
         };
@@ -227,23 +228,32 @@ fn commit_read_back_and_duplicate_append_end_to_end() {
         .await;
         let all = pull_all(&c).await;
         assert_log_chain(&all);
-        // Append trùng (cùng nội dung) được ack; khác nội dung bị từ chối tường minh; lỗ hổng bị từ chối.
+        // Append trùng `(prev, v)` được ack lại; cùng `v` khác `prev` bị từ chối tường minh; lỗ hổng bị từ chối.
         let rpc = RpcClient::<LogReq, LogResp>::new(c.log_addr());
         let (v1, v2) = (all[all.len() - 2].0, all[all.len() - 1].0);
-        let dup = |prev, v, slices| LogReq::Append { prev, v, slices };
+        let dup = |prev, v, slices| LogReq::Append {
+            generation: 1,
+            prev,
+            v,
+            kcv: v,
+            slices,
+        };
         assert_eq!(
             rpc.call(&dup(v1, v2, all[all.len() - 1].1.clone()), RPC_TIMEOUT)
                 .await,
-            Ok(LogResp::Appended)
+            Ok(LogResp::Ack {
+                generation: 1,
+                v: v2
+            })
         );
         assert_eq!(
-            rpc.call(&dup(v1, v2, vec![vec![kv("x", "y")]]), RPC_TIMEOUT)
+            rpc.call(&dup(v1 + 1, v2, vec![vec![kv("x", "y")]]), RPC_TIMEOUT)
                 .await,
-            Ok(LogResp::AppendDiverged)
+            Ok(LogResp::Conflict)
         );
         assert_eq!(
             rpc.call(&dup(v2 + 10, v2 + 20, vec![]), RPC_TIMEOUT).await,
-            Ok(LogResp::AppendGap { last: v2 })
+            Ok(LogResp::Gap { end: v2 })
         );
         // Heartbeat có thể thêm batch rỗng ở cuối; phần đã có không được đổi.
         assert_eq!(

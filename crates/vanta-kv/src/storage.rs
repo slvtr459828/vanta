@@ -168,6 +168,7 @@ async fn pull_loop(store: Rc<Store>, log: Addr) {
     loop {
         crash_point().await;
         let req = LogReq::Pull {
+            generation: crate::proxy::GEN,
             from: store.applied(),
             max_bytes: PULL_BYTES,
         };
@@ -175,6 +176,7 @@ async fn pull_loop(store: Rc<Store>, log: Addr) {
             Ok(LogResp::Batches {
                 batches,
                 last_version,
+                ..
             }) => {
                 for (v, slices) in batches {
                     store.apply(v, &slices);

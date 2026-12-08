@@ -20,7 +20,7 @@ use vanta_rt::{Addr, Duration, Listener, sleep, spawn};
 
 use crate::msg::{LogReq, LogResp, PxReq, PxResp, RsReq, RsResp, SeqReq, SeqResp};
 use crate::rpc::{RpcClient, serve};
-use crate::types::{ConflictTxn, Decision, KeyRange, Mutation, TxnSlice, Version, key_after};
+use crate::types::{ConflictTxn, Decision, Gen, KeyRange, Mutation, TxnSlice, Version, key_after};
 use crate::{BugFlags, RPC_TIMEOUT};
 
 /// Cửa sổ gom batch sau job đầu tiên: đủ ngắn để không thêm độ trễ đáng kể, đủ dài để các client đến cùng lúc chung batch.
@@ -104,12 +104,27 @@ async fn resolve(resolver: &RpcClient<RsReq, RsResp>, req: &RsReq) -> Vec<Decisi
     }
 }
 
+/// Gen duy nhất của M1: chưa có recovery, nên chưa có thế hệ nào khác. Phase 03 thay bằng gen của `CoreState`.
+pub(crate) const GEN: Gen = 1;
+
+/// M1 chưa có recovery: batch đã gửi là cuối cùng, nên `kcv = v` (storage được áp mọi batch đã tới log). Phase 03 thay
+/// bằng KCV thật (batch `v` mang KCV `< v`) kèm batch đẩy KCV.
+fn append_req(prev: Version, v: Version, slices: Vec<TxnSlice>) -> LogReq {
+    LogReq::Append {
+        generation: GEN,
+        prev,
+        v,
+        kcv: v,
+        slices,
+    }
+}
+
 /// Retry mãi cùng `req` tới khi log ack. Log từ chối (lỗ hổng, trái nội dung) là bug giao thức: panic cho seed fail.
 async fn append(log: &RpcClient<LogReq, LogResp>, req: &LogReq) {
     let mut attempt = 0;
     loop {
         match log.call(req, RPC_TIMEOUT).await {
-            Ok(LogResp::Appended) => return,
+            Ok(LogResp::Ack { .. }) => return,
             Ok(other) => panic!("proxy: log từ chối append ({other:?}) cho {req:?}"),
             Err(_) => {
                 sleep(backoff(attempt)).await;
@@ -120,30 +135,23 @@ async fn append(log: &RpcClient<LogReq, LogResp>, req: &LogReq) {
 }
 
 /// K5 (đột biến): MỘT lần gửi, lỗi/timeout thì bỏ nội dung batch. Chuỗi version vẫn phải liền (V1) nên batch bị bỏ được
-/// thay bằng batch rỗng cùng `(prev, v)`; `AppendDiverged` nghĩa là lần gửi đầu thật ra đã tới log (mất reply), giữ nguyên.
+/// thay bằng batch rỗng cùng `(prev, v)`; `Conflict` nghĩa là lần gửi đầu thật ra đã tới log (mất reply), giữ nguyên.
 async fn append_lossy(
     log: &RpcClient<LogReq, LogResp>,
     prev: Version,
     v: Version,
     slices: Vec<TxnSlice>,
 ) {
-    match log
-        .call(&LogReq::Append { prev, v, slices }, RPC_TIMEOUT)
-        .await
-    {
-        Ok(LogResp::Appended) => return,
+    match log.call(&append_req(prev, v, slices), RPC_TIMEOUT).await {
+        Ok(LogResp::Ack { .. }) => return,
         Ok(other) => panic!("proxy: log từ chối append ({other:?}) cho v={v}"),
         Err(_) => {}
     }
     let mut attempt = 0;
     loop {
-        let empty = LogReq::Append {
-            prev,
-            v,
-            slices: Vec::new(),
-        };
+        let empty = append_req(prev, v, Vec::new());
         match log.call(&empty, RPC_TIMEOUT).await {
-            Ok(LogResp::Appended | LogResp::AppendDiverged) => return,
+            Ok(LogResp::Ack { .. } | LogResp::Conflict) => return,
             Ok(other) => panic!("proxy: log từ chối append ({other:?}) cho v={v}"),
             Err(_) => {
                 sleep(backoff(attempt)).await;
@@ -241,7 +249,7 @@ async fn core(
             ack(replies);
             append_lossy(&log, prev, v, slices).await;
         } else {
-            append(&log, &LogReq::Append { prev, v, slices }).await;
+            append(&log, &append_req(prev, v, slices)).await;
             ack(replies);
         }
     }

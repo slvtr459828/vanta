@@ -5,7 +5,8 @@
 //! | RPC | request | response |
 //! |---|---|---|
 //! | sequencer `get_version` | 1 | 2 |
-//! | log `append` / `pull` | 10 / 11 | 12 appended, 13 gap, 14 diverged, 15 batches |
+//! | log `append` / `pull` | 10 / 11 | 12 ack, 13 gap, 14 conflict, 15 batches |
+//! | log `lock` / `fetch` / `init_segment` / `retire` / `copy` | 50 / 51 / 52 / 53 / 54 | 55 locked, 56 wrong_gen, 57 locked_ok, 58 not_yet, 59 ok, 60 ok_end |
 //! | storage `get` / `get_range` | 20 / 21 | 22 value, 23 range, 24 future_version |
 //! | proxy `grv` / `commit` | 30 / 31 | 32 grv, 33 committed, 34 conflict, 35 too_old |
 //! | resolver `resolve` | 40 | 41 resolved, 42 rejected |
@@ -17,7 +18,7 @@ use vanta_io::codec::{DecodeError, Reader, Writer};
 
 use crate::rpc::Message;
 use crate::types::{
-    Batch, ConflictTxn, Decision, Key, KeyRange, Mutation, TxnSlice, Value, Version,
+    Batch, ConflictTxn, Decision, Gen, Key, KeyRange, Mutation, TxnSlice, Value, Version,
 };
 
 type R<'a> = Reader<'a>;
@@ -78,11 +79,11 @@ fn get_slice(r: &mut R<'_>) -> D<TxnSlice> {
     get_list(r, 9, get_mutation)
 }
 
-fn put_slices(w: &mut Writer, s: &[TxnSlice]) {
+pub(crate) fn put_slices(w: &mut Writer, s: &[TxnSlice]) {
     put_len(w, s.len());
     s.iter().for_each(|x| put_slice(w, x));
 }
-fn get_slices(r: &mut R<'_>) -> D<Vec<TxnSlice>> {
+pub(crate) fn get_slices(r: &mut R<'_>) -> D<Vec<TxnSlice>> {
     get_list(r, 4, get_slice)
 }
 
@@ -143,32 +144,104 @@ impl Message for SeqResp {
 
 // ---------------------------------------------------------------- log
 
+/// Request của log server bền (ADR-0017 R1/R3, `docs/m2a-messages.md`). Mọi message mang `gen` (hoặc `of_gen`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogReq {
-    /// Nối batch `v` sau `prev`. Retry cùng `(prev, v, slices)` là hợp lệ (idempotent).
+    /// Nối batch `(gen, prev, v)`. `kcv` là KCV của proxy lúc gửi. Retry cùng danh tính là hợp lệ (ack lại, không ghi).
     Append {
+        generation: Gen,
         prev: Version,
         v: Version,
+        kcv: Version,
         slices: Vec<TxnSlice>,
     },
-    /// Các batch có version > `from`, nguyên vẹn, tối đa khoảng `max_bytes` (luôn ít nhất một batch nếu có). Không có
-    /// gì mới thì server chờ (long-poll) rồi trả rỗng kèm `last_version`.
-    Pull { from: Version, max_bytes: u32 },
+    /// Các batch có version > `from` mà log được phép giao, nguyên vẹn, tối đa khoảng `max_bytes` (luôn ít nhất một
+    /// batch nếu có). Không có gì mới thì server chờ (long-poll) rồi trả rỗng kèm `last_version`.
+    Pull {
+        generation: Gen,
+        from: Version,
+        max_bytes: u32,
+    },
+    /// Master khoá: từ giờ `Append` gen `< gen` bị từ chối. Trả `end` và cờ nghi ngờ của segment `of_gen`.
+    Lock { generation: Gen, of_gen: Gen },
+    /// Đọc `(from, to]` của segment `of_gen` trên log đã khoá, không qua giới hạn KCV, chỉ `<= end`.
+    Fetch {
+        of_gen: Gen,
+        from: Version,
+        to: Version,
+    },
+    /// Tạo segment gen mới: tiền tố là segment `prev_gen` đọc tới `prefix_rv` (`prev_gen = 0`: không tiền tố).
+    InitSegment {
+        generation: Gen,
+        prev_gen: Gen,
+        prefix_rv: Version,
+    },
+    /// Xoá segment gen `< gen` không còn là tiền tố (bắc cầu) của segment gen `>= gen`.
+    Retire { generation: Gen },
+    /// Chép lịch sử vào segment `gen`: `chunk` là các batch liền nhau, batch đầu có `prev == from`. `last` đánh dấu chunk
+    /// cuối: trả `OkEnd{end}` sau khi đã sync.
+    Copy {
+        generation: Gen,
+        from: Version,
+        chunk: Vec<Batch>,
+        last: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogResp {
-    Appended,
-    /// `prev` vượt `last_version` của log: lỗ hổng trong chuỗi, từ chối.
-    AppendGap {
-        last: Version,
+    Ack {
+        generation: Gen,
+        v: Version,
     },
-    /// Batch trái với log (cùng `v` khác nội dung, `v` đã qua mà không có, `prev` sai): bug, không im lặng.
-    AppendDiverged,
+    /// `prev` vượt `end` của segment: lỗ hổng trong chuỗi, từ chối; bên gửi gửi lại từ `end`.
+    Gap {
+        end: Version,
+    },
+    /// Batch trái với log (cùng `v` khác `prev`, `prev < end` mà không phải batch đã có): bug giao thức, không im lặng.
+    Conflict,
     Batches {
+        generation: Gen,
         last_version: Version,
         batches: Vec<Batch>,
     },
+    /// Segment đã bị khoá bởi gen `> gen` của request.
+    Locked {
+        locked_gen: Gen,
+    },
+    /// Log không giữ segment của request; `gen` là gen mới nhất log biết.
+    WrongGen {
+        generation: Gen,
+    },
+    LockedOk {
+        end: Version,
+        suspicious: bool,
+    },
+    /// Segment gen mới chưa nhận `Append` đầu: chưa giao gì (tiền tố `<= RV` chỉ giao sau đó).
+    NotYet,
+    Ok,
+    OkEnd {
+        end: Version,
+    },
+}
+
+fn put_batches(w: &mut Writer, batches: &[Batch]) {
+    put_len(w, batches.len());
+    for (v, slices) in batches {
+        w.u64(*v);
+        put_slices(w, slices);
+    }
+}
+fn get_batches(r: &mut R<'_>) -> D<Vec<Batch>> {
+    get_list(r, 12, |r| Ok((r.u64()?, get_slices(r)?)))
+}
+
+fn get_bool(r: &mut R<'_>) -> D<bool> {
+    match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        t => Err(DecodeError::BadTag(t)),
+    }
 }
 
 impl Message for LogReq {
@@ -176,29 +249,95 @@ impl Message for LogReq {
         match self {
             LogReq::Append { .. } => 10,
             LogReq::Pull { .. } => 11,
+            LogReq::Lock { .. } => 50,
+            LogReq::Fetch { .. } => 51,
+            LogReq::InitSegment { .. } => 52,
+            LogReq::Retire { .. } => 53,
+            LogReq::Copy { .. } => 54,
         }
     }
     fn encode(&self, w: &mut Writer) {
         match self {
-            LogReq::Append { prev, v, slices } => {
-                w.u64(*prev).u64(*v);
+            LogReq::Append {
+                generation,
+                prev,
+                v,
+                kcv,
+                slices,
+            } => {
+                w.u64(*generation).u64(*prev).u64(*v).u64(*kcv);
                 put_slices(w, slices);
             }
-            LogReq::Pull { from, max_bytes } => {
-                w.u64(*from).u32(*max_bytes);
+            LogReq::Pull {
+                generation,
+                from,
+                max_bytes,
+            } => {
+                w.u64(*generation).u64(*from).u32(*max_bytes);
+            }
+            LogReq::Lock { generation, of_gen } => {
+                w.u64(*generation).u64(*of_gen);
+            }
+            LogReq::Fetch { of_gen, from, to } => {
+                w.u64(*of_gen).u64(*from).u64(*to);
+            }
+            LogReq::InitSegment {
+                generation,
+                prev_gen,
+                prefix_rv,
+            } => {
+                w.u64(*generation).u64(*prev_gen).u64(*prefix_rv);
+            }
+            LogReq::Retire { generation } => {
+                w.u64(*generation);
+            }
+            LogReq::Copy {
+                generation,
+                from,
+                chunk,
+                last,
+            } => {
+                w.u64(*generation).u64(*from).u8(u8::from(*last));
+                put_batches(w, chunk);
             }
         }
     }
     fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
         match kind {
             10 => Ok(LogReq::Append {
+                generation: r.u64()?,
                 prev: r.u64()?,
                 v: r.u64()?,
+                kcv: r.u64()?,
                 slices: get_slices(r)?,
             }),
             11 => Ok(LogReq::Pull {
+                generation: r.u64()?,
                 from: r.u64()?,
                 max_bytes: r.u32()?,
+            }),
+            50 => Ok(LogReq::Lock {
+                generation: r.u64()?,
+                of_gen: r.u64()?,
+            }),
+            51 => Ok(LogReq::Fetch {
+                of_gen: r.u64()?,
+                from: r.u64()?,
+                to: r.u64()?,
+            }),
+            52 => Ok(LogReq::InitSegment {
+                generation: r.u64()?,
+                prev_gen: r.u64()?,
+                prefix_rv: r.u64()?,
+            }),
+            53 => Ok(LogReq::Retire {
+                generation: r.u64()?,
+            }),
+            54 => Ok(LogReq::Copy {
+                generation: r.u64()?,
+                from: r.u64()?,
+                last: get_bool(r)?,
+                chunk: get_batches(r)?,
             }),
             k => Err(DecodeError::BadKind(k)),
         }
@@ -208,40 +347,72 @@ impl Message for LogReq {
 impl Message for LogResp {
     fn kind(&self) -> u16 {
         match self {
-            LogResp::Appended => 12,
-            LogResp::AppendGap { .. } => 13,
-            LogResp::AppendDiverged => 14,
+            LogResp::Ack { .. } => 12,
+            LogResp::Gap { .. } => 13,
+            LogResp::Conflict => 14,
             LogResp::Batches { .. } => 15,
+            LogResp::Locked { .. } => 55,
+            LogResp::WrongGen { .. } => 56,
+            LogResp::LockedOk { .. } => 57,
+            LogResp::NotYet => 58,
+            LogResp::Ok => 59,
+            LogResp::OkEnd { .. } => 60,
         }
     }
     fn encode(&self, w: &mut Writer) {
         match self {
-            LogResp::Appended | LogResp::AppendDiverged => {}
-            LogResp::AppendGap { last } => {
-                w.u64(*last);
+            LogResp::Conflict | LogResp::NotYet | LogResp::Ok => {}
+            LogResp::Ack { generation, v } => {
+                w.u64(*generation).u64(*v);
+            }
+            LogResp::Gap { end } | LogResp::OkEnd { end } => {
+                w.u64(*end);
             }
             LogResp::Batches {
+                generation,
                 last_version,
                 batches,
             } => {
-                w.u64(*last_version);
-                put_len(w, batches.len());
-                for (v, slices) in batches {
-                    w.u64(*v);
-                    put_slices(w, slices);
-                }
+                w.u64(*generation).u64(*last_version);
+                put_batches(w, batches);
+            }
+            LogResp::Locked { locked_gen } => {
+                w.u64(*locked_gen);
+            }
+            LogResp::WrongGen { generation } => {
+                w.u64(*generation);
+            }
+            LogResp::LockedOk { end, suspicious } => {
+                w.u64(*end).u8(u8::from(*suspicious));
             }
         }
     }
     fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
         match kind {
-            12 => Ok(LogResp::Appended),
-            13 => Ok(LogResp::AppendGap { last: r.u64()? }),
-            14 => Ok(LogResp::AppendDiverged),
-            15 => Ok(LogResp::Batches {
-                last_version: r.u64()?,
-                batches: get_list(r, 12, |r| Ok((r.u64()?, get_slices(r)?)))?,
+            12 => Ok(LogResp::Ack {
+                generation: r.u64()?,
+                v: r.u64()?,
             }),
+            13 => Ok(LogResp::Gap { end: r.u64()? }),
+            14 => Ok(LogResp::Conflict),
+            15 => Ok(LogResp::Batches {
+                generation: r.u64()?,
+                last_version: r.u64()?,
+                batches: get_batches(r)?,
+            }),
+            55 => Ok(LogResp::Locked {
+                locked_gen: r.u64()?,
+            }),
+            56 => Ok(LogResp::WrongGen {
+                generation: r.u64()?,
+            }),
+            57 => Ok(LogResp::LockedOk {
+                end: r.u64()?,
+                suspicious: get_bool(r)?,
+            }),
+            58 => Ok(LogResp::NotYet),
+            59 => Ok(LogResp::Ok),
+            60 => Ok(LogResp::OkEnd { end: r.u64()? }),
             k => Err(DecodeError::BadKind(k)),
         }
     }
@@ -646,8 +817,8 @@ impl Message for CoordResp {
 /// Mọi kind của từng cặp, cho `codec-fuzz-kv` (gọi decoder của MỌI kind, kể cả kind lạ).
 pub const SEQ_REQ_KINDS: &[u16] = &[1];
 pub const SEQ_RESP_KINDS: &[u16] = &[2];
-pub const LOG_REQ_KINDS: &[u16] = &[10, 11];
-pub const LOG_RESP_KINDS: &[u16] = &[12, 13, 14, 15];
+pub const LOG_REQ_KINDS: &[u16] = &[10, 11, 50, 51, 52, 53, 54];
+pub const LOG_RESP_KINDS: &[u16] = &[12, 13, 14, 15, 55, 56, 57, 58, 59, 60];
 pub const ST_REQ_KINDS: &[u16] = &[20, 21];
 pub const ST_RESP_KINDS: &[u16] = &[22, 23, 24];
 pub const PX_REQ_KINDS: &[u16] = &[30, 31];
@@ -724,47 +895,139 @@ mod tests {
             b,
             "log-append",
             LogReq::Append {
+                generation: 2,
                 prev: 5,
                 v: 9,
+                kcv: 4,
                 slices: slices.clone(),
             },
-            "420000007a6b8fa502000a0008070605040302010500000000000000090000000000000002000000020000000001000000610100000031010100000062010000006400000000",
+            "52000000e8adf5ee02000a000807060504030201020000000000000005000000000000000900000000000000040000000000000002000000020000000001000000610100000031010100000062010000006400000000",
         );
         pin(
             b,
             "log-pull",
             LogReq::Pull {
+                generation: 2,
                 from: 3,
                 max_bytes: 4096,
             },
-            "1c000000d1ed30b702000b000807060504030201030000000000000000100000",
+            "2400000017676a0002000b0008070605040302010200000000000000030000000000000000100000",
         );
         pin(
             b,
-            "log-appended",
-            LogResp::Appended,
-            "100000002233e58602000c000807060504030201",
+            "log-lock",
+            LogReq::Lock {
+                generation: 3,
+                of_gen: 2,
+            },
+            "20000000bd95b13002003200080706050403020103000000000000000200000000000000",
+        );
+        pin(
+            b,
+            "log-fetch",
+            LogReq::Fetch {
+                of_gen: 2,
+                from: 3,
+                to: 9,
+            },
+            "28000000bcbd69a0020033000807060504030201020000000000000003000000000000000900000000000000",
+        );
+        pin(
+            b,
+            "log-init-segment",
+            LogReq::InitSegment {
+                generation: 3,
+                prev_gen: 2,
+                prefix_rv: 9,
+            },
+            "280000000ab70995020034000807060504030201030000000000000002000000000000000900000000000000",
+        );
+        pin(
+            b,
+            "log-retire",
+            LogReq::Retire { generation: 3 },
+            "180000004fb6948f0200350008070605040302010300000000000000",
+        );
+        pin(
+            b,
+            "log-copy",
+            LogReq::Copy {
+                generation: 3,
+                from: 5,
+                chunk: vec![(9, slices.clone()), (10, vec![])],
+                last: true,
+            },
+            "5b00000097f387d80200360008070605040302010300000000000000050000000000000001020000000900000000000000020000000200000000010000006101000000310101000000620100000064000000000a0000000000000000000000",
+        );
+        pin(
+            b,
+            "log-ack",
+            LogResp::Ack {
+                generation: 2,
+                v: 9,
+            },
+            "200000009cd400a802000c00080706050403020102000000000000000900000000000000",
         );
         pin(
             b,
             "log-gap",
-            LogResp::AppendGap { last: 4 },
+            LogResp::Gap { end: 4 },
             "1800000032b3d91002000d0008070605040302010400000000000000",
         );
         pin(
             b,
-            "log-diverged",
-            LogResp::AppendDiverged,
+            "log-conflict",
+            LogResp::Conflict,
             "1000000099b2a51502000e000807060504030201",
         );
         pin(
             b,
             "log-batches",
             LogResp::Batches {
+                generation: 2,
                 last_version: 9,
                 batches: vec![(9, slices.clone()), (10, vec![])],
             },
-            "52000000a1482c4702000f0008070605040302010900000000000000020000000900000000000000020000000200000000010000006101000000310101000000620100000064000000000a0000000000000000000000",
+            "5a0000002295659102000f00080706050403020102000000000000000900000000000000020000000900000000000000020000000200000000010000006101000000310101000000620100000064000000000a0000000000000000000000",
+        );
+        pin(
+            b,
+            "log-locked",
+            LogResp::Locked { locked_gen: 4 },
+            "180000001db71f6b0200370008070605040302010400000000000000",
+        );
+        pin(
+            b,
+            "log-wrong-generation",
+            LogResp::WrongGen { generation: 5 },
+            "18000000b3d574750200380008070605040302010500000000000000",
+        );
+        pin(
+            b,
+            "log-locked-ok",
+            LogResp::LockedOk {
+                end: 9,
+                suspicious: true,
+            },
+            "19000000f959a1de020039000807060504030201090000000000000001",
+        );
+        pin(
+            b,
+            "log-not-yet",
+            LogResp::NotYet,
+            "10000000cbcbfaa502003a000807060504030201",
+        );
+        pin(
+            b,
+            "log-ok",
+            LogResp::Ok,
+            "100000006eb0ac6e02003b000807060504030201",
+        );
+        pin(
+            b,
+            "log-ok-end",
+            LogResp::OkEnd { end: 9 },
+            "18000000a85bf62b02003c0008070605040302010900000000000000",
         );
         pin(
             b,

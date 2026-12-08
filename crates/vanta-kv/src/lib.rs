@@ -41,7 +41,7 @@ pub struct BugFlags {
     /// Resolver không trả `TooOld` khi `rv < v - WINDOW` (K7): transaction quá cửa sổ chỉ bị kiểm xung đột trên phần lịch sử
     /// còn nhớ, nên được chấp nhận nếu không đụng ghi gần đây.
     pub k7: bool,
-    /// Log bỏ kiểm `prev_version` và khử trùng (K8): mọi `append` được nhận ở cuối; retry trùng sau khi reply bị mất (cut
+    /// Log (server bền) bỏ kiểm `prev_version` và khử trùng (K8): mọi `append` được nhận ở cuối; retry trùng sau khi reply bị mất (cut
     /// bất đối xứng, rớt kết nối) nằm lại ở vị trí sai, sau các batch mới hơn.
     pub k8: bool,
     /// Storage sau restart phục vụ đọc trước khi kéo lại từ log (K9): bỏ chờ `applied >= rv` tới khi vòng kéo xong lần đầu.
@@ -63,6 +63,19 @@ pub struct BugFlags {
     pub d2: bool,
     /// Coordinator ghi tại chỗ một slot duy nhất thay vì hai slot luân phiên (D3): một lần xé biến thành mất state.
     pub d3: bool,
+    /// Log server (LB4, B4 của M0): recovery coi dữ liệu đã đọc là bền, không `sync` file trước khi phục vụ.
+    pub lb4: bool,
+    /// Log server (LB5, B5 của M0): `sync` lỗi thì thử lại và coi như xong, thay vì crash process.
+    pub lb5: bool,
+    /// Log server (LB11, B11 của M0): incarnation mới ghi tiếp vào file top (không niêm phong, không file mới).
+    pub lb11: bool,
+    /// Log server (D4, đột biến KÉP): `Lock` xử lý ngay tại handler (không xếp sau nhóm append đang bay) VÀ bỏ kiểm
+    /// `gen >= locked_gen` ngay trước ack. Hai lệch đơn che nhau nên chỉ mutant kép mới lộ.
+    pub d4: bool,
+    /// Log server (D17): `Append v <= end` đúng danh tính bị ghi thêm một record trùng thay vì ack lại.
+    pub d17: bool,
+    /// Log server (D18): `Retire` chỉ giữ `prev_gen` trực tiếp, không bắc cầu: xoá tiền tố của tiền tố.
+    pub d18: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition

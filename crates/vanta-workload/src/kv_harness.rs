@@ -215,7 +215,7 @@ impl<S: Scenario> Cluster<S> {
         })
         .expect("alive");
         spawn_in(pl, async move {
-            log::run(net::listen(P_LOG).expect("listen"), bugs).await
+            log::run_genesis(net::listen(P_LOG).expect("listen"), bugs).await
         })
         .expect("alive");
         let ex = Rc::clone(&expires);
@@ -364,6 +364,7 @@ async fn barrier(px: Addr, st: Addr, log_addr: Addr) -> (Version, Vec<Batch>, u6
     let (mut from, mut all) = (0, Vec::new());
     loop {
         let req = LogReq::Pull {
+            generation: 1,
             from,
             max_bytes: 1 << 20,
         };
@@ -371,6 +372,7 @@ async fn barrier(px: Addr, st: Addr, log_addr: Addr) -> (Version, Vec<Batch>, u6
             Ok(LogResp::Batches {
                 last_version,
                 batches,
+                ..
             }) => {
                 if let Some(b) = batches.last() {
                     from = b.0;
@@ -476,8 +478,13 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
 
     // M1 không crash máy (docs/fault-model.md): `Driver` dùng `Targets.machines` cho cả crash máy lẫn partition, nên
     // tắt `MachineCrash`, giữ mọi machine làm đích partition và chỉ đưa process client/storage vào đích crash.
+    // `SyncError` cũng tắt: log đã bền nên `sync` lỗi làm log tự crash (đúng, `docs/disk-contract.md`), mà harness M1 chỉ
+    // dựng lại client và storage. Đường crash/sync lỗi của log do workload `log-server` kiểm.
     let mut ctx = ctx;
-    swarm::disable(&mut ctx.faults, &[FaultKind::MachineCrash]);
+    swarm::disable(
+        &mut ctx.faults,
+        &[FaultKind::MachineCrash, FaultKind::SyncError],
+    );
     let end = now() + ctx.fault_window;
     let [_, px, lg, st, rs] = [
         machines[0],
