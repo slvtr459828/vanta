@@ -40,6 +40,19 @@ for k in machine_crash process_crash latency_tail conn_drop partition_sym partit
 done
 step "durablelog: 10^4 seed sạch, fault on, coverage gate (N=100 mọi fault kind, >=10 điểm crash)"
 "$VSIM" run --workload durablelog --seeds 0..10000 --min-fault-hits 100 --min-crash-sites 10
+# coord-register (M2a phase 04, gate A2): quorum register của ba coordinator + 2..4 ứng viên đua + peeker; crash process/máy,
+# xé, bit flip, zombie write, sync lỗi, partition. Cùng cách với `register`: >= 100 hit ở 10^4 cho mọi loại fault mà workload chạm
+# (không có `meta_lost`: file tạo một lần và `sync_dir` ngay). `--liveness-k` mặc định: HEAL_BASE đã phủ lần khởi động lại chờ
+# zombie 60 ms. D1/D2/D3 được `crates/vanta-workload/tests/coord_register.rs` kiểm (seed fail đầu tiên đã đo, repro khớp digest).
+step "coord-register: 10^4 seed bản đúng, fault on, coverage gate (oracle trạng thái bền a-d + liveness solo)"
+CR_OUT=$("$VSIM" run --workload coord-register --seeds 0..10000 --min-crash-sites 10) || { echo "$CR_OUT"; exit 1; }
+echo "$CR_OUT" | sed -n '1,3p'
+for k in machine_crash process_crash subset_loss torn_write sync_error bit_flip zombie_write latency_tail conn_drop partition_sym partition_asym heal partition_blocked silent_peer_death rechunk; do
+  echo "$CR_OUT" | awk -v k="$k" '$1==k && $2>=100 {ok=1} END {exit !ok}' || { echo "FAIL: coord-register chạm $k < 100 lần"; exit 1; }
+done
+echo "$CR_OUT" | awk '$1=="boots_corrupt" && $2>=100 {ok=1} END {exit !ok}' || { echo "FAIL: coord-register có < 100 lần Corrupt boot (inject không chạm)"; exit 1; }
+step "coord-register: 10^3 seed fault off (lần chạy sạch, hiệu chỉnh heal)"
+"$VSIM" run --workload coord-register --seeds 0..1000 --faults off >/dev/null
 step "codec-fuzz: 10^4 seed (ADR-0013 D2: decode là hàm toàn phần, panic hoặc treo = đỏ)"
 "$VSIM" run --workload codec-fuzz --seeds 0..10000
 step "codec-fuzz-kv: 10^4 seed (mọi message của đường transaction M1: decode toàn phần, roundtrip, cắt cụt, byte thừa)"
