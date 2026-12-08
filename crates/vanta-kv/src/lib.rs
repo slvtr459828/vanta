@@ -6,6 +6,7 @@ pub mod client;
 pub mod coord;
 pub mod core_state;
 pub mod log;
+pub mod master;
 pub mod msg;
 pub mod proxy;
 pub mod resolver;
@@ -13,6 +14,7 @@ pub mod rpc;
 pub mod sequencer;
 pub mod storage;
 pub mod types;
+pub mod worker;
 
 use vanta_rt::Duration;
 use vanta_rt::exec::Sleep;

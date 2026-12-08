@@ -1,0 +1,215 @@
+//! Worker: một process mỗi máy AZ1-3, dựng vai trò khi master (hoặc harness, cho master đầu tiên) gửi `Recruit`.
+//!
+//! - Mỗi `(role, gen)` là một process riêng, cổng `role_port(gen, role)` và tên file do chính vai trò quyết (log dùng
+//!   `log-{gen}-...` trên đĩa của máy, nên MỘT máy chỉ chạy một log sống: `Recruit(Log)` giết log cũ của máy trước,
+//!   rồi log mới tự phục hồi từ đĩa như một log khởi động lại).
+//! - `Recruit` idempotent theo `(role, gen)` khi process còn sống (master retry sau reply mất).
+//! - Worker không tự dựng lại vai trò: máy khởi động lại thì harness dựng lại worker, master mới tuyển lại vai trò.
+//! - [`Roster`] là sổ vai trò (`gen, role -> addr, pid`) worker ghi, harness đọc để chọn đích fault và biết vai trò nào
+//!   chết. Trạng thái "đang tuyển" không có: `Recruit` spawn đồng bộ trong handler nên không có khoảng giữa để quan sát.
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use vanta_rt::sim::spawn_process_on;
+use vanta_rt::{
+    Addr, Listener, MachineId, Port, ProcessId, crash_self, kill, net, process_alive, spawn_in,
+};
+
+use crate::BugFlags;
+use crate::log;
+use crate::master::{self, Probe};
+use crate::msg::{LogResp, Role, WorkerReq, WorkerResp};
+use crate::proxy::{self, ProxyError};
+use crate::resolver::{Resolver, serve_resolver};
+use crate::rpc::serve;
+use crate::storage::{self, Source};
+use crate::types::Gen;
+
+/// Cổng của worker trên mỗi máy.
+pub const WORKER_PORT: Port = 9000;
+/// Cổng vai trò = `PORT_BASE + gen * 8 + role`. Gen vượt `MAX_GEN` thì cổng tràn `u16`.
+const PORT_BASE: Port = 10_000;
+pub const MAX_GEN: Gen = 6_000;
+
+pub fn role_port(generation: Gen, role: Role) -> Port {
+    assert!(
+        generation < MAX_GEN,
+        "generation {generation} vượt MAX_GEN: cổng vai trò tràn u16"
+    );
+    PORT_BASE + Port::try_from(generation).expect("generation < MAX_GEN") * 8 + role as Port
+}
+
+/// Một dòng của sổ vai trò.
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    pub generation: Gen,
+    pub role: Role,
+    pub addr: Addr,
+    pub pid: ProcessId,
+}
+
+/// Sổ vai trò: `Row` theo thứ tự tuyển (gen tăng dần). Dữ liệu thuần, worker ghi, harness đọc.
+pub type Roster = Rc<RefCell<Vec<Row>>>;
+
+/// Những gì mọi vai trò dùng chung (một `Rc` trong cả sim, như `expires` của resolver).
+pub struct Env {
+    pub bugs: BugFlags,
+    pub expires: Rc<Cell<u32>>,
+    pub roster: Roster,
+    pub probe: Rc<Probe>,
+    pub coords: [Addr; 3],
+    /// Mọi worker xếp theo AZ (3 mỗi AZ): `master::Params::workers`.
+    pub workers: Vec<Addr>,
+}
+
+impl Env {
+    /// Process sống của vai trò tại `addr`.
+    pub fn alive_at(&self, addr: Addr) -> bool {
+        self.roster
+            .borrow()
+            .iter()
+            .any(|r| r.addr == addr && process_alive(r.pid))
+    }
+}
+
+/// Phục vụ `Recruit` trên `listener` cho tới khi process worker chết.
+pub async fn run(listener: Listener, machine: MachineId, env: Rc<Env>) {
+    serve(listener, move |q: WorkerReq| {
+        let env = Rc::clone(&env);
+        async move {
+            let WorkerReq::Recruit {
+                role,
+                generation,
+                arg,
+                addrs,
+            } = q;
+            recruit(&env, machine, role, generation, arg, addrs).await
+        }
+    })
+    .await;
+}
+
+async fn recruit(
+    env: &Rc<Env>,
+    machine: MachineId,
+    role: Role,
+    generation: Gen,
+    arg: u64,
+    addrs: Vec<Addr>,
+) -> WorkerResp {
+    let addr = (machine, role_port(generation, role));
+    if env.alive_at(addr) {
+        return WorkerResp::Recruited { addr };
+    }
+    if role == Role::Log {
+        // Một log sống mỗi máy (chung đĩa). Log cũ ở đây không còn thuộc `CoreState` nào master đang dựng.
+        let stale: Vec<ProcessId> = env
+            .roster
+            .borrow()
+            .iter()
+            .filter(|r| r.role == Role::Log && r.addr.0 == machine && process_alive(r.pid))
+            .map(|r| r.pid)
+            .collect();
+        for pid in stale {
+            let _ = kill(pid);
+        }
+    }
+    let Ok(pid) = spawn_process_on(machine) else {
+        // Máy tắt: không trả lời, bên gọi timeout và thử máy khác.
+        return std::future::pending().await;
+    };
+    env.roster.borrow_mut().push(Row {
+        generation,
+        role,
+        addr,
+        pid,
+    });
+    spawn_role(env, pid, addr, role, generation, arg, addrs, false);
+    WorkerResp::Recruited { addr }
+}
+
+/// Chạy vai trò trong process `pid`. `restarted`: incarnation sau crash (harness dựng lại storage tại chỗ; K9/C1 chỉ áp ở đó).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mỗi tham số là một trường của Recruit; gom vào struct chỉ để đặt tên"
+)]
+pub fn spawn_role(
+    env: &Rc<Env>,
+    pid: ProcessId,
+    addr: Addr,
+    role: Role,
+    generation: Gen,
+    arg: u64,
+    addrs: Vec<Addr>,
+    restarted: bool,
+) {
+    let env = Rc::clone(env);
+    spawn_in(
+        pid,
+        role_main(env, addr, role, generation, arg, addrs, restarted),
+    )
+    .expect("process mới còn sống");
+}
+
+async fn role_main(
+    env: Rc<Env>,
+    addr: Addr,
+    role: Role,
+    generation: Gen,
+    arg: u64,
+    addrs: Vec<Addr>,
+    restarted: bool,
+) {
+    let bugs = env.bugs;
+    if role == Role::Master {
+        let p = master::Params {
+            generation,
+            die_at: u8::try_from(arg).expect("die_at <= 8"),
+            coords: env.coords,
+            workers: env.workers.clone(),
+            me: addr,
+        };
+        let why = master::run(p, Rc::clone(&env.probe)).await;
+        master::exit(&env.probe, generation, why).await;
+        return;
+    }
+    let Ok(listener) = net::listen(addr.1) else {
+        return;
+    };
+    match role {
+        Role::Master => {}
+        Role::Log => log::run(listener, bugs).await,
+        Role::Resolver => {
+            serve_resolver(listener, Resolver::from(bugs, arg), Rc::clone(&env.expires)).await
+        }
+        Role::Proxy => {
+            let p = proxy::Params {
+                generation,
+                seq: addrs[0],
+                resolver: addrs[1],
+                logs: [addrs[2], addrs[3], addrs[4]],
+                open: false,
+            };
+            match proxy::run(listener, p, bugs).await {
+                Ok(()) => {}
+                // Log đã sang gen khác (recovery): proxy hết quyền, chết như mọi vai trò bị thay.
+                Err(ProxyError::Log { resp, .. })
+                    if matches!(*resp, LogResp::Locked { .. } | LogResp::WrongGen { .. }) =>
+                {
+                    let _ = crash_self("proxy bị fence").await;
+                }
+                Err(e) => panic!("proxy generation {generation} thoát: {e:?}"),
+            }
+        }
+        Role::Storage => {
+            let bugs = BugFlags {
+                k9: bugs.k9 && restarted,
+                c1: bugs.c1 && restarted,
+                ..bugs
+            };
+            if let Err(e) = storage::run(listener, Source::Coord(env.coords), bugs).await {
+                panic!("storage thoát: {e:?}");
+            }
+        }
+    }
+}
