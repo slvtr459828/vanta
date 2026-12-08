@@ -67,8 +67,10 @@ async fn recover_once(bugs: BugFlags) -> IoResult<Option<State>> {
     let mut segs = BTreeMap::new();
     // Mỗi file trong chuỗi kèm offset cuối của phần đã quét (header + record hợp lệ).
     let mut to_sync: Vec<(Rc<File>, u64)> = Vec::new();
+    // File có header sai, kèm độ dài trước lúc đọc: không vào chuỗi nên không `sync`, nhưng vẫn phải kiểm độ dài không đổi.
+    let mut bad_hdr: Vec<(Rc<File>, u64)> = Vec::new();
     for (generation, fs) in files {
-        if let Some(seg) = recover_gen(generation, &fs, bugs, &mut to_sync).await? {
+        if let Some(seg) = recover_gen(generation, &fs, bugs, &mut to_sync, &mut bad_hdr).await? {
             segs.insert(generation, seg);
         }
     }
@@ -81,6 +83,13 @@ async fn recover_once(bugs: BugFlags) -> IoResult<Option<State>> {
     if !bugs.lb4 {
         for (f, end) in &to_sync {
             if f.len()? < *end {
+                return Ok(None);
+            }
+        }
+        // Header sai vì file đổi kích thước giữa lúc đọc (write chưa bền của incarnation đã chết bị `sync` lỗi vứt, hay
+        // đáp xuống muộn) là đọc dở, không phải xé/lật bit: đặt cờ nghi ngờ oan. Đọc lại từ đầu.
+        for (f, len) in &bad_hdr {
+            if f.len()? != *len {
                 return Ok(None);
             }
         }
@@ -97,17 +106,22 @@ async fn recover_gen(
     fs: &BTreeMap<u64, String>,
     bugs: BugFlags,
     to_sync: &mut Vec<(Rc<File>, u64)>,
+    bad_hdr: &mut Vec<(Rc<File>, u64)>,
 ) -> IoResult<Option<Seg>> {
     let mut hdrs: BTreeMap<u64, (Rc<File>, Hdr)> = BTreeMap::new();
     let mut susp = false;
     for (inc, name) in fs {
         let f = Rc::new(disk::open(name, false)?);
+        let len0 = f.len()?;
         match read_header(&f).await? {
             HdrState::Valid(h) if h.generation == generation && h.inc == *inc => {
                 hdrs.insert(*inc, (f, h));
             }
             // Header có byte mà không hợp lệ: xé hoặc lật bit. File này không vào chuỗi nhưng không được quên.
-            HdrState::Valid(_) | HdrState::Bad => susp = true,
+            HdrState::Valid(_) | HdrState::Bad => {
+                bad_hdr.push((f, len0));
+                susp = true;
+            }
             // Header chưa từng tới đĩa: chưa có record nào được ack trong file này.
             HdrState::Absent => {}
         }
