@@ -9,6 +9,7 @@
 //! | storage `get` / `get_range` | 20 / 21 | 22 value, 23 range, 24 future_version |
 //! | proxy `grv` / `commit` | 30 / 31 | 32 grv, 33 committed, 34 conflict, 35 too_old |
 //! | resolver `resolve` | 40 | 41 resolved, 42 rejected |
+//! | coordinator `read` / `write` / `peek` | 70 / 71 / 72 | 73 value (read, peek), 74 ok, 75 rejected, 76 corrupt |
 //!
 //! Mọi danh sách khai báo số phần tử và được so với số byte còn lại TRƯỚC khi cấp phát (`get_list`). Golden fixture ở
 //! `tests` khoá từng byte; đổi byte của message đã có = tăng `FORMAT_EPOCH` + sửa bảng.
@@ -534,6 +535,114 @@ impl Message for RsResp {
     }
 }
 
+// ---------------------------------------------------------------- coordinator
+
+/// Gen của quorum register (ADR-0017). Kiểu dùng chung với `coord::Gen`.
+type CGen = u64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoordReq {
+    Read {
+        g: CGen,
+    },
+    /// `value` không quá `coord::MAX_VALUE`; decode từ chối lớn hơn (một slot đĩa chứa vừa).
+    Write {
+        g: CGen,
+        value: Vec<u8>,
+    },
+    Peek,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoordResp {
+    /// Đáp `Read` và `Peek`: `value_gen = 0` + `value` rỗng khi chưa có giá trị.
+    Value {
+        value_gen: CGen,
+        value: Vec<u8>,
+    },
+    Ok,
+    Rejected {
+        promised_gen: CGen,
+    },
+    Corrupt,
+}
+
+impl Message for CoordReq {
+    fn kind(&self) -> u16 {
+        match self {
+            CoordReq::Read { .. } => 70,
+            CoordReq::Write { .. } => 71,
+            CoordReq::Peek => 72,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            CoordReq::Read { g } => {
+                w.u64(*g);
+            }
+            CoordReq::Write { g, value } => {
+                w.u64(*g).bytes(value);
+            }
+            CoordReq::Peek => {}
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            70 => Ok(CoordReq::Read { g: r.u64()? }),
+            71 => Ok(CoordReq::Write {
+                g: r.u64()?,
+                value: get_value(r)?,
+            }),
+            72 => Ok(CoordReq::Peek),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+fn get_value(r: &mut R<'_>) -> D<Vec<u8>> {
+    let b = r.bytes()?;
+    if b.len() > crate::coord::MAX_VALUE {
+        return Err(DecodeError::Truncated);
+    }
+    Ok(b.to_vec())
+}
+
+impl Message for CoordResp {
+    fn kind(&self) -> u16 {
+        match self {
+            CoordResp::Value { .. } => 73,
+            CoordResp::Ok => 74,
+            CoordResp::Rejected { .. } => 75,
+            CoordResp::Corrupt => 76,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            CoordResp::Value { value_gen, value } => {
+                w.u64(*value_gen).bytes(value);
+            }
+            CoordResp::Rejected { promised_gen } => {
+                w.u64(*promised_gen);
+            }
+            CoordResp::Ok | CoordResp::Corrupt => {}
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            73 => Ok(CoordResp::Value {
+                value_gen: r.u64()?,
+                value: get_value(r)?,
+            }),
+            74 => Ok(CoordResp::Ok),
+            75 => Ok(CoordResp::Rejected {
+                promised_gen: r.u64()?,
+            }),
+            76 => Ok(CoordResp::Corrupt),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
 /// Mọi kind của từng cặp, cho `codec-fuzz-kv` (gọi decoder của MỌI kind, kể cả kind lạ).
 pub const SEQ_REQ_KINDS: &[u16] = &[1];
 pub const SEQ_RESP_KINDS: &[u16] = &[2];
@@ -545,6 +654,8 @@ pub const PX_REQ_KINDS: &[u16] = &[30, 31];
 pub const PX_RESP_KINDS: &[u16] = &[32, 33, 34, 35];
 pub const RS_REQ_KINDS: &[u16] = &[40];
 pub const RS_RESP_KINDS: &[u16] = &[41, 42];
+pub const COORD_REQ_KINDS: &[u16] = &[70, 71, 72];
+pub const COORD_RESP_KINDS: &[u16] = &[73, 74, 75, 76];
 
 #[cfg(test)]
 mod tests {
@@ -779,6 +890,63 @@ mod tests {
             RsResp::Rejected,
             "10000000d71d4f2802002a000807060504030201",
         );
+        pin(
+            b,
+            "coord-read",
+            CoordReq::Read { g: 7 },
+            "18000000ad321a750200460008070605040302010700000000000000",
+        );
+        pin(
+            b,
+            "coord-write",
+            CoordReq::Write {
+                g: 7,
+                value: b"v".to_vec(),
+            },
+            "1d0000009b5a7b5302004700080706050403020107000000000000000100000076",
+        );
+        pin(
+            b,
+            "coord-peek",
+            CoordReq::Peek,
+            "1000000037f38798020048000807060504030201",
+        );
+        pin(
+            b,
+            "coord-value",
+            CoordResp::Value {
+                value_gen: 5,
+                value: b"xy".to_vec(),
+            },
+            "1e00000048aefb6b0200490008070605040302010500000000000000020000007879",
+        );
+        pin(
+            b,
+            "coord-value-empty",
+            CoordResp::Value {
+                value_gen: 0,
+                value: vec![],
+            },
+            "1c000000a4b3126e020049000807060504030201000000000000000000000000",
+        );
+        pin(
+            b,
+            "coord-ok",
+            CoordResp::Ok,
+            "100000008c72c70b02004a000807060504030201",
+        );
+        pin(
+            b,
+            "coord-rejected",
+            CoordResp::Rejected { promised_gen: 9 },
+            "180000008b55c1cd02004b0008070605040302010900000000000000",
+        );
+        pin(
+            b,
+            "coord-corrupt",
+            CoordResp::Corrupt,
+            "10000000b086eabb02004c000807060504030201",
+        );
         assert!(
             bad.is_empty(),
             "golden đổi/chưa có: nếu cố ý, tăng FORMAT_EPOCH và chép vào bảng:\n{}",
@@ -844,6 +1012,18 @@ mod tests {
             StResp::decode(22, &mut Reader::new(&[2])),
             Err(DecodeError::BadTag(2))
         );
+    }
+
+    #[test]
+    fn coord_value_over_max_is_rejected() {
+        let mut w = Writer::new();
+        CoordReq::Write {
+            g: 1,
+            value: vec![0; crate::coord::MAX_VALUE + 1],
+        }
+        .encode(&mut w);
+        let b = w.finish();
+        assert!(CoordReq::decode(71, &mut Reader::new(&b)).is_err());
     }
 
     #[test]

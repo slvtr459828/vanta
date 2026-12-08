@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod coord;
 pub mod log;
 pub mod msg;
 pub mod proxy;
@@ -55,6 +56,13 @@ pub struct BugFlags {
     pub c1: bool,
     /// Đột biến giữ kín (phase 06c). Không mô tả ở đây; xem `docs/bug-catalog.md` mục "Bug giữ kín" cho số đo.
     pub h3: bool,
+    /// Coordinator nhận `write(g)` khi `g >= value_gen` thay vì `g >= promised_gen` và không nâng `promised_gen` (D1): write
+    /// của master zombie sau một `read(g')` lớn hơn vẫn đè giá trị.
+    pub d1: bool,
+    /// Coordinator `Corrupt` khi khởi động reset về rỗng thay vì từ chối (D2): quên lời hứa đã trả lời.
+    pub d2: bool,
+    /// Coordinator ghi tại chỗ một slot duy nhất thay vì hai slot luân phiên (D3): một lần xé biến thành mất state.
+    pub d3: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition
