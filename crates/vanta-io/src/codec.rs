@@ -7,7 +7,7 @@
 //! epoch lạ trả `Err`, không đoán.
 use std::fmt;
 
-pub const FORMAT_EPOCH: u16 = 1;
+pub const FORMAT_EPOCH: u16 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
