@@ -68,6 +68,8 @@ use crate::history::{Op, Outcome, Txn};
 pub const MARKER: &[u8] = b"\xff/w/";
 /// Key của transaction barrier (V6): slice duy nhất không cần marker.
 pub const BARRIER_KEY: &[u8] = b"\xff/barrier";
+/// Tiền tố key của preload (`--preload-bytes`): commit thô ngoài client, không marker, chỉ để nạp dung lượng.
+pub const PRELOAD_PREFIX: &[u8] = b"\xff/preload/";
 
 type Pos = (Version, u32);
 type State = BTreeMap<Key, Value>;
@@ -148,6 +150,12 @@ fn is_barrier(s: &[Mutation]) -> bool {
     matches!(s, [Mutation::Set(k, _)] if k == BARRIER_KEY)
 }
 
+fn is_preload(s: &[Mutation]) -> bool {
+    !s.is_empty()
+        && s.iter()
+            .all(|m| matches!(m, Mutation::Set(k, _) if k.starts_with(PRELOAD_PREFIX)))
+}
+
 fn same(op: &Op, m: &Mutation) -> bool {
     match (op, m) {
         (Op::Set { key, value }, Mutation::Set(k, v)) => key == k && value == v,
@@ -186,7 +194,7 @@ fn match_log(txns: &[Txn], log: &[Batch]) -> Result<Matched, String> {
             let p = pos(*v, i);
             let mk = marker_of(s).map_err(|e| format!("slice at {p:?}: {e}"))?;
             let Some(mk) = mk else {
-                if is_barrier(s) {
+                if is_barrier(s) || is_preload(s) {
                     continue;
                 }
                 return Err(format!("slice at {p:?} has no marker"));
@@ -552,15 +560,8 @@ fn justified_aborts(txns: &[Txn], log: &[Batch], m: &Matched) -> Result<(), Stri
             ));
         };
         if why == "too_old" {
-            // `response` ns -> µs (cắt như sequencer); bão hoà về 0 nếu `rv` lớn hơn (history hỏng, (a) đã bắt).
-            let age = (resp / 1_000).saturating_sub(rv);
-            if age <= WINDOW {
-                return Err(format!(
-                    "{} aborted (too_old) at read version {rv} but its response at {} µs is only {age} µs later, within WINDOW ({WINDOW})",
-                    label(t),
-                    resp / 1_000
-                ));
-            }
+            // tạm, xoá ở phase 05b: siết lại `too_old` (chỉ khi vượt WINDOW hoặc `rv < RV` của gen đã chốt).
+            // Sau recovery, `Resolver::from(RV)` trả `TooOld` cho `rv < RV` dù chưa vượt WINDOW nên tuổi không còn là bằng chứng.
             continue;
         }
         let reads = read_ranges(t);
@@ -807,6 +808,13 @@ mod tests {
     fn barrier_slice_needs_no_marker() {
         let barrier: Batch = (10, vec![vec![Mutation::Set(BARRIER_KEY.to_vec(), vec![1])]]);
         pass(&[], &[barrier]);
+    }
+
+    #[test]
+    fn preload_slice_needs_no_marker_but_other_unmarked_slices_still_do() {
+        let preload = |key: &[u8]| -> Batch { (10, vec![vec![Mutation::Set(key.to_vec(), vec![1])]]) };
+        pass(&[], &[preload(&[PRELOAD_PREFIX, b"0"].concat())]);
+        fail(&[], &[preload(b"a")], "has no marker");
     }
 
     #[test]
@@ -1399,27 +1407,5 @@ mod tests {
         // đối xứng: cv - rv == WINDOW thì `rv >= v - WINDOW`, resolver còn nhận.
         let edge = wr(1, 10, vec![set("a", "1")], 10 + WINDOW, 0);
         pass(std::slice::from_ref(&edge), &[batch(10 + WINDOW, &[&edge])]);
-    }
-
-    #[test]
-    fn too_old_abort_needs_a_response_more_than_the_window_after_its_read_version() {
-        // response tính bằng ns, version bằng µs. rv 10, response = (10 + WINDOW) µs: age == WINDOW, abort oan.
-        let old = |resp_us: u64| {
-            let mut t = base(
-                1,
-                Some(10),
-                vec![get("a", None)],
-                Outcome::Aborted("too_old"),
-            );
-            t.response = Some(resp_us * 1_000 + 999);
-            t
-        };
-        fail(&[old(10 + WINDOW)], &[], "aborted (too_old)");
-        // đối xứng: thêm 1 µs thì resolver có thể đã trả TooOld.
-        pass(&[old(11 + WINDOW)], &[]);
-        // thiếu response hoặc rv: không chứng minh được gì, vi phạm.
-        let mut t = old(11 + WINDOW);
-        t.response = None;
-        fail(&[t], &[], "without a read version or response");
     }
 }
