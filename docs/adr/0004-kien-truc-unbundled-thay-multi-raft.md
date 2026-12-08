@@ -1,6 +1,6 @@
 # 0004 — Kiến trúc unbundled kiểu FDB thay Multi-Raft
 
-- Trạng thái: Accepted
+- Trạng thái: Accepted (phần coordinator: Superseded by 0016)
 - Ngày: 2026-12-05
 
 ## Bối cảnh

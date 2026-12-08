@@ -1,6 +1,6 @@
 # 0015 — Đường commit M1: chuỗi version, GRV trong proxy, thứ tự tuần tự
 
-- Trạng thái: Accepted
+- Trạng thái: Accepted (V1 giữa các thế hệ, V3: Superseded by 0017)
 - Ngày: 2026-12-05
 
 ## Bối cảnh

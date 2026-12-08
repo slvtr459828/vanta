@@ -10,9 +10,10 @@ Nguồn: `plans/reports/brainstorm-261205-vanta-distributed-db.md`, `docs/adr/`.
 |---|---|---|---|
 | M0 | Runtime tất định + simulator | 12–15 tuần | — |
 | M1 | Đường transaction, không replicate, không recovery | 18–22 tuần | M0 |
-| M2 | Phân tán + recovery theo epoch | 14–20 tuần | M1 |
-| M3 | Storage engine + phân phối dữ liệu | 20–30 tuần | M2 |
-| M4 | Tầng relational + SQL hẹp + pgwire | 16–24 tuần | M3 (lấy M2 làm nền tối thiểu) |
+| M2a | Log replicate + coordinator + recovery theo thế hệ | 19–24 tuần | M1 |
+| M3 | Storage engine + phân phối dữ liệu | 20–30 tuần | M2a |
+| M2b | Nhiều proxy, nhiều resolver theo key range | 4–6 tuần | M3, và một nút thắt đo được |
+| M4 | Tầng relational + SQL hẹp + pgwire | 16–24 tuần | M3 (lấy M2a làm nền tối thiểu) |
 | M5 | Hardening vận hành | liên tục | M4 |
 
 ---
@@ -47,20 +48,44 @@ Plan chi tiết: `plans/261205-m1-duong-transaction/plan.md`. Ngữ cảnh đã 
 - **Format log (ADR-0014 L1):** bản ghi `(version, mutation theo key)`, bên đọc kéo từ version bất kỳ; cắt log theo bên đọc chậm nhất (M1 không cắt, ADR-0015).
 - **KHÔNG làm:** replicate, persist, recovery, SQL, nhiều proxy/resolver/storage, crash các vai trò lõi của đường commit.
 
-## M2 — Phân tán + recovery theo epoch
-- Log tier replicate đồng bộ qua 3 AZ, không trả ack trước khi đủ bản sao.
-- Coordinator: một nhóm Raft nhỏ giữ cấu hình và epoch.
-- Recovery: khoá (lock) thế hệ cũ, chọn điểm version phục hồi, dựng thế hệ mới.
-- Nhiều commit proxy, nhiều resolver phân vùng theo key range. GRV phải xác nhận thế hệ còn sống để giữ strict serializability qua recovery.
-- **Fault mới (mỗi fault đi kèm một bug chứng minh):** pause process (spec đã chốt ở M0, bug: lease hết hạn trong lúc pause), băng thông giới hạn.
-- **Cổng ra:** 10⁷ seed sạch với partition, crash, mất AZ. Commit đã ack không bao giờ mất. Sau khi mất 1 AZ, ghi phục hồi trong dưới 5 giây (thời gian giả lập).
-- **KHÔNG làm:** storage bền vững, split/move shard.
+## M2a — Log replicate + coordinator + recovery theo thế hệ
+Ngữ cảnh đã chốt: `plans/reports/brainstorm-261208-m2-phan-tan-recovery.md` (gồm Red Team Review và Validation Log). Quyết định: ADR-0016 (coordinator, C1–C5), ADR-0017 (R1–R6).
+
+- Log tier: 3 log server, bền trên `Disk`, ack commit khi đủ 3/3, giao cho storage theo `KCV`, mỗi gen một segment (R1).
+- Coordinator: quorum register theo generation, tập tĩnh 3, có `peek` (ADR-0016). Không Raft.
+- Recovery: sequencer kiêm master; khoá đi qua writer và ghi bền, `RV = min(end)` trên log không nghi ngờ, chép lịch sử `≤ RV` sang log thay thế, ghi `CoreState` mới (R2, R3). Phát hiện lỗi theo R5.
+- GRV đi qua append bằng batch rỗng (R4). Một proxy, một resolver.
+- **Worker trên mỗi máy:** master gửi `recruit(role, gen)`, worker dựng vai trò. Harness giữ sổ vai trò theo thế hệ; chaos chọn đích từ sổ này.
+
+**Các bước, mỗi bước một cổng riêng** (N là số seed sạch mỗi workload gate, chốt ở phase 0, sàn N ≥ 10⁶):
+- **Phase 0 — vertical slice:** một log bền + replicate tĩnh tối thiểu, đo seed/s để chốt N. Quyết `SEED_EPOCH` có tăng không. `FORMAT_EPOCH` tăng thì sinh lại toàn bộ golden fixture.
+- **A0 — một log bền trên `Disk`:** segment theo gen, `recover()` quét CRC, cờ nghi ngờ, bản ghi khoá bền. Cổng: catalog bug B4/B5/B11 bị bắt; N seed sạch với torn write, bit flip, crash log.
+- **A1 — replicate 3/3 tĩnh, chưa recovery:** ack 3/3, `KCV`, batch rỗng cho GRV, worker và sổ vai trò, đổi panic của M1 (proxy, client) thành lỗi có kiểu, harness ở AZ riêng, port và tên file theo vai trò + gen. Bug zombie dựng bằng message trễ dài. Cổng: N seed sạch, chưa crash vai trò lõi.
+- **A2 — register chạy riêng:** C1–C5 với workload register riêng (nhiều ứng viên đua, coordinator crash, đĩa hỏng). Cổng: N seed sạch, catalog gồm "write thiếu điều kiện phase 2" và "reset khi hỏng".
+- **A3 — recovery do harness kích:** R3 đủ 8 bước, `Sequencer::from(last)`, `Resolver::from(last)`, checker R6 (`(gen, RV)` trong history). Cổng: N seed sạch với crash mọi vai trò lõi, catalog gồm khoá không tuần tự, khoá không bền, storage thấy version > RV, cắt log từ zombie, `RV` tính cả log nghi ngờ.
+- **A4 — master tự động:** R5, crash máy, mất AZ, partition theo AZ, cổng thời gian phục hồi. Pause process thật (`FaultKind::Pause`, sửa executor và digest) là **tuỳ chọn**: làm nếu còn ngân sách, không thì dời sang M3. Cổng: như cổng ra M2a bên dưới.
+
+- **Fault mới (mỗi fault đi kèm một bug chứng minh):** crash sequencer/proxy/resolver/log/coordinator, crash máy, mất AZ, partition theo AZ; pause tuỳ chọn (A4).
+- **Cổng ra M2a:**
+  - N seed sạch mỗi workload gate với partition, crash, mất AZ. Commit đã ack không bao giờ mất.
+  - **Thời gian phục hồi:** đo trong sim, từ lúc tiêm fault tới commit ack đầu tiên của thế hệ mới, ở profile trễ đã khai báo, lịch sử ≤ 64 MiB. p99 < 5 s giả lập. Có workload lịch sử dài riêng để chạm giới hạn này. Ngân sách chia theo bước: phát hiện (`T_fd`), khoá, chép, ghi register; báo số đo từng bước.
+  - Determinism như M1; golden fixture và fuzz codec xanh với `FORMAT_EPOCH` mới.
+- **Ước lượng:** 19–24 tuần, dựng từ danh sách việc của phase 0 và A0–A4, đã cộng 25% dự phòng. Plan chi tiết chốt lại con số.
+- **KHÔNG làm:** storage bền vững, split/move shard, nhiều proxy/resolver (→ M2b), băng thông giới hạn (→ M3), đọc xuyên thế hệ, đổi tập coordinator lúc chạy, khôi phục coordinator có đĩa hỏng (→ M5), chép lịch sử chạy nền.
+
+## M2b — Nhiều proxy, nhiều resolver
+Đặt sau M3, và chỉ làm khi benchmark chỉ ra một proxy hoặc một resolver là nút thắt. Không nằm trên đường găng.
+- N commit proxy, chuỗi `(prev, v)` xuyên proxy; ADR-0015 V2 thành một batch đang bay mỗi proxy.
+- N resolver chia theo key range; false conflict theo ADR-0006.
+- GRV gom `committed_version` từ mọi proxy, cộng xác nhận thế hệ (R4).
+- **Cổng ra:** như M2a, cộng workload có tranh chấp xuyên vùng resolver.
+- **KHÔNG làm:** như M2a.
 
 ## M3 — Storage engine + phân phối dữ liệu
 - **Engine:** versioned B+tree, page copy-on-write, checksum từng page, prefix compression, MVCC lưu bền. Engine không có WAL: log tier đóng vai WAL. Chạy trên trait `Disk`, kể cả trong sim.
 - **Phân phối dữ liệu:** shard theo range, mỗi shard có một team replica trải qua các AZ. Shard tự split và move theo kích thước và tải. Replica bị corrupt thì sửa từ replica khác. Có scrub chạy nền.
 - **Snapshot chỉ đọc kéo dài** dựa trên MVCC lưu bền.
-- **Fault mới (mỗi fault đi kèm một bug chứng minh):** misdirected write, latent sector error, đĩa đầy.
+- **Fault mới (mỗi fault đi kèm một bug chứng minh):** misdirected write, latent sector error, đĩa đầy, băng thông giới hạn (dời từ M2).
 - **Kiểm độ bền trên đĩa thật:** dm-log-writes hoặc dm-flakey (replay mọi điểm crash), hoặc cắt điện VM. Bổ sung cho sim, không thay thế sim.
 - **Cổng ra:** 10⁷ seed sạch với torn write, bit flip, misdirected write, và lỗi fsync. Không có page hỏng nào lọt tới client. Kiểm trên đĩa thật đạt.
 - **KHÔNG làm:** nén dữ liệu, tiering.

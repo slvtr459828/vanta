@@ -10,7 +10,7 @@ Template: [`0000-template.md`](0000-template.md)
 | [0001](0001-deterministic-simulation-tu-ngay-0.md) | Deterministic simulation từ ngày 0 | Accepted |
 | [0002](0002-runtime-tu-viet-khong-tokio.md) | Runtime tự viết, không Tokio ở lõi; backend chọn bằng `cfg` | Accepted |
 | [0003](0003-thread-per-core-moi-core-mot-process.md) | Thread-per-core: mỗi core là một process logic, giao tiếp qua Net | Accepted |
-| [0004](0004-kien-truc-unbundled-thay-multi-raft.md) | Kiến trúc unbundled kiểu FDB thay Multi-Raft | Accepted |
+| [0004](0004-kien-truc-unbundled-thay-multi-raft.md) | Kiến trúc unbundled kiểu FDB thay Multi-Raft | Accepted (coordinator → 0016) |
 | [0005](0005-commit-la-append-nguyen-tu-khong-2pc.md) | Commit = append nguyên tử vào log tier, không 2PC | Accepted |
 | [0006](0006-strict-serializable-qua-resolver.md) | Strict serializable qua resolver kiểm tra range conflict | Accepted |
 | [0007](0007-mot-region-sequencer-lam-tso.md) | 1 region, sequencer làm nguồn version | Accepted |
@@ -21,4 +21,6 @@ Template: [`0000-template.md`](0000-template.md)
 | [0012](0012-gia-dinh-phan-cung-luu-tru.md) | Giả định phần cứng lưu trữ: FLUSH/FUA, nguyên tử 512B, ext4/xfs, x86_64 | Accepted |
 | [0013](0013-kien-truc-trung-lap-va-duong-du-lieu.md) | Kiến trúc trung lập nền tảng và đường dữ liệu ngắn (A1–A6, D1–D3, K1) | Accepted |
 | [0014](0014-tenant-lien-mach-log-nhieu-ben-doc.md) | Tenant là một khoảng key liền, log cho nhiều bên đọc (T1, L1) | Accepted |
-| [0015](0015-duong-commit-m1-chuoi-version-grv.md) | Đường commit M1: chuỗi version, GRV trong proxy, thứ tự tuần tự (V1–V6) | Accepted |
+| [0015](0015-duong-commit-m1-chuoi-version-grv.md) | Đường commit M1: chuỗi version, GRV trong proxy, thứ tự tuần tự (V1–V6) | Accepted (V1 giữa thế hệ, V3 → 0017) |
+| [0016](0016-coordinator-la-quorum-register.md) | Coordinator là quorum register theo generation, không Raft | Accepted |
+| [0017](0017-replicate-log-3-3-va-recovery-theo-the-he.md) | Log replicate 3/3, sequencer kiêm master, recovery chép lịch sử (R1–R4) | Accepted |

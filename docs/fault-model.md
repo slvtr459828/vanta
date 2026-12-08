@@ -25,7 +25,7 @@ viết ở phase 07, chưa có ở thời điểm phase 05 xong).
 Nguồn của cột Bug: ablation trong `bug-catalog.md` (nguyên nhân THẬT, đo bằng `--disable-fault`), không phải dự đoán lúc thiết kế: B4 cần process crash (để recovery đọc đuôi pending) cộng machine crash hoặc `sync` lỗi của incarnation cũ, không cần `SubsetLoss`/`TornWrite`; B7 do partition (crash không cần); B8 do mọi cái chết im lặng; C1 cần `TornWrite` + `SubsetLoss` + crash.
 
 **Hoãn (không hiện thực, không có chỗ trong `FaultConfig`)**: misdirected write, latent sector error, đĩa đầy (-> M3);
-băng thông giới hạn (-> M2); pause process (-> M2, spec bên dưới).
+băng thông giới hạn (-> M3); pause process (-> M2a bước A4, tuỳ chọn; không kịp thì M3; spec bên dưới).
 
 ## Hai loại fault, một công tắc
 
