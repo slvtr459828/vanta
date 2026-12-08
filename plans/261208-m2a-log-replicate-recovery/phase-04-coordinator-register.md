@@ -5,7 +5,7 @@
   register của M0).
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 1.5w
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 1.5w
 - Coordinator là vai trò mới, kiểm riêng trước khi recovery dựa vào nó.
 
 ## Architecture
@@ -55,3 +55,9 @@
 - Membership change, khôi phục coordinator hỏng (M5).
 - Backoff ứng viên (phase 06a, R5).
 - Dùng WGL cho coord-register.
+
+## Kết quả cổng A2 (2026-12-08)
+- `coord-register` 10⁵ seed fault bật sạch: GitHub Actions `soak` run 48041814620 (10 shard × 10⁴, `--min-crash-sites 10`), commit `79dd9d1`.
+- 10⁴ seed (CI mỗi push) và `--faults off` 10³ sạch; D1 p = 85,93%, D2 p = 22,13%, D3 p = 0,27% ở 10⁴ (số đo ở `docs/bug-catalog.md`).
+- Lỗ hổng C4 (rot slot mới nhất đã ack ⇒ lùi lời hứa, seed 4534) đóng bằng ghi cả hai slot tuần tự; ADR-0016 có mục Đính chính.
+- `FORMAT_EPOCH` 1 → 2 và `SEED_EPOCH` 11 → 12 đã tăng ở commit `288f879`; phase 02 hoà vào đó, không tăng lại.
