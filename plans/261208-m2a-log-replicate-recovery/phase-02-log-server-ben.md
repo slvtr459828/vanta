@@ -6,7 +6,7 @@
   incarnation, sync sau khi đọc lúc recovery: bản đúng của B4/B11).
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 3w (+0.5w: viết mới, chỉ mục, tiền tố nhiều tầng)
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 3w (+0.5w: viết mới, chỉ mục, tiền tố nhiều tầng)
 - Thay `crates/vanta-kv/src/log.rs` (RAM) bằng log server bền. Chạy một mình qua workload `log-server` (harness đóng vai
   proxy và master), chưa nối vào đường commit.
 - <!-- Red Team: log server là VIẾT MỚI, không dựa durablelog - 2026-12-08 -->
@@ -84,3 +84,13 @@
 - Copy nhầm cấu trúc `durablelog` (incarnation) chồng lên gen làm rối: nếu bảng hai tầng phình, giữ một tầng
   `log-<gen>-<inc>` và để `prefix_rv` trong header. Quyết trong phase, ghi lý do.
 - Chuỗi tiền tố nhiều tầng + Retire bắc cầu là chỗ dễ sai: D18 và checker "mọi `v ≤ prefix_rv` đọc được" là lưới an toàn.
+
+## Kết quả cổng A0 (2026-12-08)
+- `log-server` 10⁵ seed fault bật sạch: GitHub Actions `soak` run 48076728732 (10 shard × 10⁴, `--min-crash-sites 10`), commit `377b653`.
+  Vòng 1 (run 48068223691) đỏ 9/10⁵: cờ nghi ngờ oan khi `sync` lỗi của incarnation chết vứt header giữa lúc `recover()` đọc
+  (oracle đúng, server sai); sửa ở `377b653`.
+- 7 mutant bắt ≤ 10⁴ (p ở `docs/bug-catalog.md`); D4 gộp p ≈ 92% nên không cần 10⁵. Workload M1 chạy trên log mới (1 log) 10⁴ sạch qua CI.
+- Epoch hoà với phase 04: `FORMAT_EPOCH` = 2, `SEED_EPOCH` = 12, không tăng thêm.
+- Còn mở (không chặn cổng): harness M1 tạm tắt `MachineCrash`/`SyncError` tới 05a (log bền tự dừng khi sync lỗi, M1 chưa dựng
+  lại log); checker bỏ qua hỏng sau `Lock` (xét ở 05b); LB5/LB11 bắt chủ yếu qua panic server; số catalog M1 còn ở epoch 11,
+  cần đo lại; M1 ms/seed +21% trên log bền (165,6 → 200,3, máy tải).
