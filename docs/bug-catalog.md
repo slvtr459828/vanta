@@ -317,6 +317,28 @@ Quy ước tên: bug mới `D1..`; bản log server của bug M0 giữ tên gố
 | D14 | chép lịch sử bỏ sót batch cuối | thay log | kiểm `end == RV` sau `Copy` | 05b |
 | D16 | ứng viên không lùi | nhiều ứng viên cùng hết timeout (liveness) | không | 06a |
 
+### Số đo phase 02 (log server bền, workload `log-server*`, 10^4 seed, fault bật)
+
+Bản đúng: 10^4 seed sạch, `--faults off` 10^3 sạch. Tỷ lệ seed có log nghi ngờ: ~9% (893/10^4). `p` = tỉ lệ seed đỏ; "seed nhỏ nhất" là seed đỏ đầu tiên. Cột "panic" là seed
+mà mutant làm chính log server panic (assert độ dài record khi đọc ảnh đĩa mà ack/index đã sai), đếm là bị bắt nhưng không phải oracle của checker.
+
+| Bug | p (10^4) | safety / liveness / panic | seed nhỏ nhất | Oracle đã chặn |
+|---|---|---|---|---|
+| LB4 | 2.50% | 246 / 4 / 0 | 3 (safety) | `Gap end < ack đã nhận`, nghi ngờ không có fault đĩa |
+| LB5 | 32.8% (safety 1.4%) | 139 / 0 / 3137 | 16 (panic), 23 (safety) | `Gap end < ack`, `Copy` cuối `end != RV` |
+| LB11 | 0.95% | 48 / 0 / 47 | 144 (safety) | `Gap end < ack (log không nghi ngờ)` |
+| K8 | 99.96% | 9996 / 0 / 0 | 0 | probe `prev` thấp hơn `end` / lỗ hổng được ack, `v` không tăng |
+| D4 (gộp) | 92.6% | 9255 / 0 / 0 | 0 | ack `> end` của `Lock` (log không nghi ngờ) |
+| D17 | 99.35% | 9935 / 0 / 0 | 0 | `Gap end < ack đã nhận` (batch trùng bị ghi thêm đẩy `end`) |
+| D18 | 43.4% | 4338 / 0 / 0 | 0 | `WrongGen` ở `Pull`/`Fetch` khi segment chưa `Retire` |
+
+D4 bắt được ngay trong ngân sách 10^4 (không cần 10^5). Chưa đo riêng từng nửa của D4 (chỉ mutant kép được cài): lý do gộp là kết luận
+từ thiết kế (hai lớp che nhau), không phải số đo.
+
+Hai lỗi của chính checker/log tìm thấy khi hiệu chỉnh, ghi để phase sau không lặp lại: (1) `sync` lỗi của incarnation đã chết có thể hoàn tất giữa lúc
+recovery đọc và lúc `sync` của recovery (fsyncgate): `recover()` phải kiểm size sau `sync` rồi quét lại; (2) size khai báo của file có thể vượt phần
+đọc được (write đang bay): coi là hết file, không phải đuôi hỏng.
+
 Đã gỡ khỏi catalog: **D15** (gộp vào D4); **C2** (thành dòng ablation của D8 dưới mất AZ ở phase 06b: không phải bug riêng).
 Catalog M1: K8 chuyển vào log server (phase 02); C1 định nghĩa lại điều kiện lộ dưới R4 (phase 03: GRV qua append thay đổi đường
 partition); K5 (`append` lần đầu lỗi) kiểm lại ngữ nghĩa với 3/3 (phase 03).

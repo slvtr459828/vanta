@@ -1,5 +1,13 @@
 # Stub M2: log server (append theo nhóm, sync rồi mới ack)
 
+> **Cập nhật phase 02 (cổng A0).** Bản thật nằm ở `crates/vanta-kv/src/log/`. Khác stub: (1) segment theo `gen`, file
+> `log-<gen>-<inc>`, mỗi incarnation một file mới (không ghi tiếp vào file cũ, không `set_len`); `recover()` không cắt, chỉ đặt cờ
+> nghi ngờ; (2) một writer task sở hữu MỌI thay đổi (`Append` gom nhóm, `Lock`, `InitSegment`, `Copy`, `Retire`), `Lock` là file rỗng
+> `lock-<gen>` + `sync_dir`, kiểm `gen >= locked_gen` ngay trước ack; (3) `Fetch` đọc một segment tới `min(to, end)` theo chunk 256 KiB;
+> (4) tiền tố nhiều tầng: `{prev_gen, prefix_rv}` trong header, `Pull`/`Fetch` đọc đệ quy qua `prev_gen`, `Retire` giữ bao đóng bắc cầu;
+> (5) `Pull` trả `NotYet` cho segment có lịch sử chưa nhận `Append` nào, và chỉ giao `<= max(KCV, prefix_rv)`; (6) trễ theo byte
+> (`THROUGHPUT` 128 MiB/s) ở handler. Pseudocode dưới là stub phase 03, giữ để tham chiếu bề mặt API.
+>
 > Hợp đồng message M2a (Append, Lock, Fetch, Copy, `gen` trong mọi phản hồi, ngữ nghĩa ack lại/`Gap`/`Conflict`) nằm ở `docs/m2a-messages.md`: đó là nguồn đúng. Stub dưới đây chỉ chứng minh bề mặt `vanta_rt` đủ cho writer task; `Append { payload, ack }` và `encode_ok(lsn)` ở đây là minh hoạ, không phải wire format.
 
 Pseudocode Rust-ish chỉ dùng bề mặt `vanta_rt` của phase 03. Mục đích: chứng minh API đủ, không cần lối thoát
@@ -45,24 +53,11 @@ async fn log_writer(file: File, mut rx: mpsc::Receiver<Append>, mut tail: u64) {
     }
 }
 
-// Khởi động/phục hồi: đọc tuần tự bằng read_at khối lớn; bản ghi cuối có thể bị xé ở ranh giới 512B ⇒ CRC sai
-// ⇒ cắt log ở đó (set_len), rồi sync trước khi nhận ghi mới.
-async fn recover(file: &File) -> u64 {
-    let len = file.len().unwrap();
-    let mut valid_end = 0;
-    let mut off = 0;
-    while off < len {
-        let (r, buf) = file.read_at(IoBuf::zeroed(1 << 20), off).await;
-        let n = r.unwrap();
-        let (consumed, ok) = scan_records(&buf[..n]);   // dừng ở bản ghi đầu tiên sai CRC/len
-        valid_end = off + consumed as u64;
-        if !ok { break }
-        off += n as u64;
-    }
-    file.set_len(valid_end).unwrap();   // đồng bộ; bền vững sau sync kế tiếp
-    file.sync().await.unwrap();
-    valid_end
-}
+// Khởi động/phục hồi (M2a phase 02): KHÔNG CẮT. Dựng chuỗi theo bảng niêm phong trong header của file top mỗi gen; byte sai
+// (CRC, `prev` đứt, thiếu record so với bảng, header hỏng) chỉ đặt cờ NGHI NGỜ (lưu bền trong header file kế) và dừng chuỗi
+// tại đó, vì log không phân biệt được bản ghi xé với bit rot (ADR-0017 R1). Sau quét: sync mọi file trong chuỗi (dữ liệu
+// recovery đọc có thể chưa bền), rồi kiểm size còn đủ phần đã quét (sync lỗi của incarnation đã chết hoàn tất muộn thì quét lại).
+async fn recover() -> State { /* xem crates/vanta-kv/src/log/recover.rs */ }
 
 // Mở/xoay segment: tên chỉ bền vững sau sync_dir.
 fn open_segment(n: u64) -> File {
@@ -92,8 +87,8 @@ async fn handle_conn(c: Conn, tx: mpsc::Sender<Append>) {
 ```
 
 ## Kết luận kiểm API
-- Diễn đạt được đủ: gom nhóm bằng `IoBuf` liền mạch, ghi nối dài, `sync` làm barrier trước `ack`, phục hồi bằng
-  `read_at` + `set_len`, xoay segment bằng `open`+`sync_dir`, truyền yêu cầu bằng kênh/`Conn`.
+- Diễn đạt được đủ: gom nhóm bằng `IoBuf` liền mạch, ghi nối dài, `sync` làm barrier trước `ack`, phục hồi (không cắt) bằng
+  `read_at` + `sync`, xoay segment bằng `open`+`sync_dir`, truyền yêu cầu bằng kênh/`Conn`.
 - Không cần vectored I/O (gom bằng một lần copy) và không cần fallocate (file chỉ nối dài; hợp đồng đã nói size chỉ
   bền vững sau sync nên mỗi nhóm đã sync luôn).
 - Phát hiện: (1) `yield_now`/`crash_self` ở trên là chỗ giả định: `yield_now` có sẵn, `crash_self` đã có từ phase 04
