@@ -28,7 +28,7 @@ Validation Log), `../../docs/adr/0016-coordinator-la-quorum-register.md` (C1–C
 | 0 | Spike lát dọc đo ms/seed và RSS (code bỏ đi) | phase 0 | Done | 3d | [phase-00](./phase-00-spike-chi-phi-seed.md) |
 | 1 | Hợp đồng message toàn M2a, `CoreState`, epoch, catalog dự kiến | — | Done | 3d | [phase-01](./phase-01-hop-dong-message.md) |
 | 2 | Log server bền trên `Disk` (viết mới) | A0 | Done | 3w | [phase-02](./phase-02-log-server-ben.md) |
-| 3 | Replicate 3/3 tĩnh, GRV qua append, đẩy KCV | A1 | Impl xong, chờ cổng 10⁵ (GitHub) | 2.5w | [phase-03](./phase-03-replicate-tinh-worker.md) |
+| 3 | Replicate 3/3 tĩnh, GRV qua append, đẩy KCV | A1 | Done | 2.5w | [phase-03](./phase-03-replicate-tinh-worker.md) |
 | 4 | Coordinator register chạy riêng | A2 | Done | 1.5w | [phase-04](./phase-04-coordinator-register.md) |
 | 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Pending | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
 | 5b | Checker R6 và catalog recovery | A3 | Pending | 1.5w | [phase-05b](./phase-05b-checker-catalog-recovery.md) |
