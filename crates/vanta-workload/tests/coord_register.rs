@@ -28,7 +28,7 @@ fn correct_coord_register_is_clean() {
 const BUGS: [(&str, u64, &str); 3] = [
     ("coord-register-d1", 0, "(b1)"),
     ("coord-register-d2", 7, "(c)"),
-    ("coord-register-d3", 187, "never bit-flipped"),
+    ("coord-register-d3", 573, "never bit-flipped"),
 ];
 
 #[test]

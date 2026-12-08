@@ -28,11 +28,6 @@
 //!   slot, và xé chỉ chạm lần ghi đang bay (slot kia vẫn đúng), nên chỉ có bit rot mới đưa bản đúng tới `Corrupt`; D3
 //!   (một slot) thì một lần xé là đủ.
 //!
-//! # Giới hạn của thiết kế được đo ở đây (xem báo cáo phase 04)
-//! Slot mới nhất bị bit rot SAU khi trả lời trong khi slot kia là lần ghi liền trước, không phân biệt được với lần ghi bị
-//! xé chưa trả lời: coordinator lùi về trạng thái cũ (ADR-0016 C4 chỉ có hai ca `Corrupt`). Với một coordinator như vậy
-//! và một coordinator chậm, `read` kế tiếp có thể bỏ lỡ giá trị đã chosen. Giống DurableLog (`flip_from`), (a) và (b1)
-//! được miễn trong seed có file coordinator bị bit flip; (b2), (c), (d) và oracle D3 vẫn kiểm.
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -734,34 +729,31 @@ fn check_history(h: &History) -> Verdict {
         }
     }
 
-    // (a), (b1): miễn khi file coordinator bị bit flip (giới hạn đã biết, xem đầu file).
-    if !h.flipped.iter().any(|f| *f) {
-        if let Some((g, vs)) = chosen.iter().find(|(_, vs)| vs.len() > 1) {
+    // (a), (b1): kiểm cả khi file coordinator bị bit flip (hai slot, ADR-0016 đính chính 2026-12-08).
+    if let Some((g, vs)) = chosen.iter().find(|(_, vs)| vs.len() > 1) {
+        return bad(format!(
+            "gen {g} has {} distinct chosen values (a)",
+            vs.len()
+        ));
+    }
+    for e in &h.cand {
+        let CEv::ReadOk { g, vg, dig, .. } = e else {
+            continue;
+        };
+        let Some((cg, _)) = chosen.range(..*g).next_back() else {
+            continue;
+        };
+        if vg < cg {
             return bad(format!(
-                "gen {g} has {} distinct chosen values (a)",
-                vs.len()
+                "read({g}) returned value_gen {vg} but gen {cg} was already chosen (b1)"
             ));
         }
-        for e in &h.cand {
-            let CEv::ReadOk { g, vg, dig, .. } = e else {
-                continue;
-            };
-            let Some((cg, vs)) = chosen.range(..*g).next_back() else {
-                continue;
-            };
-            if vg < cg {
-                return bad(format!(
-                    "read({g}) returned value_gen {vg} but gen {cg} was already chosen (b1)"
-                ));
-            }
-            if let Some(vs) = chosen.get(vg)
-                && !vs.iter().any(|v| digest(v) == *dig)
-            {
-                return bad(format!(
-                    "read({g}) returned a value at gen {vg} that differs from the chosen one (b1)"
-                ));
-            }
-            let _ = vs;
+        if let Some(vs) = chosen.get(vg)
+            && !vs.iter().any(|v| digest(v) == *dig)
+        {
+            return bad(format!(
+                "read({g}) returned a value at gen {vg} that differs from the chosen one (b1)"
+            ));
         }
     }
 

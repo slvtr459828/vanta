@@ -7,26 +7,25 @@
 //!
 //! Quyết định đa số nằm ở [`Client`]. Giá trị luôn được sync xuống đĩa TRƯỚC khi trả lời.
 //!
-//! # Layout đĩa (ADR-0016 C3, C4)
-//! Một file `coord`, hai slot cố định `SLOT` byte (slot `inc & 1`), mỗi lần ghi đè slot KIA (slot của `incarnation`
-//! mới = slot không chứa trạng thái hiện tại) rồi `sync`. `incarnation` tăng một mỗi lần ghi:
+//! # Layout đĩa (ADR-0016 C3, C4, đính chính 2026-12-08)
+//! Một file `coord`, hai slot cố định `SLOT` byte, cùng chứa MỘT trạng thái. Mỗi cập nhật ghi slot 0, `sync`, ghi slot 1,
+//! `sync`, rồi mới trả lời: tại mọi thời điểm slot đã `sync` xong gần nhất mang trạng thái đã trả lời, nên một fault đĩa
+//! (xé, bit rot) chỉ hỏng được một slot. `incarnation` tăng một mỗi lần ghi, chỉ để chọn giữa hai slot khi lệch:
 //! ```text
 //! slot = [magic u32][len u32][incarnation u64][promised u64][value_gen u64][crc32c u32][đệm u32][value len byte][đệm 0]
 //!        crc32c phủ 32 byte đầu và value. Ghi chỉ phần tròn sector (512 B) của slot.
 //! ```
-//! Slot chưa từng ghi là toàn số 0 (`Empty`); slot có byte khác 0 mà sai magic/crc là `Bad`. Lần khởi động đầu "định
-//! dạng": ghi slot 0 `incarnation = 0` (một sector, nguyên tử nên không xé được) rồi `sync` TRƯỚC khi nhận kết nối.
-//! Khi khởi động ([`classify`], hàm thuần, test không cần sim):
-//! - cả hai `Valid`: trạng thái là slot có `incarnation` lớn nhất;
-//! - một `Valid` (inc `m`), slot kia `Empty`/`Bad`: nhận slot `Valid` nếu `incarnation` đọc thô của slot kia liền kề
-//!   (`m ± 1`, `Empty` đọc là 0), tức nó là lần ghi bị xé (hoặc cũ hơn) chứ không phải slot mất; ngược lại `Corrupt`;
-//! - cả hai không `Valid`: `Corrupt`, trừ khi chưa từng ghi gì (slot 1 `Empty`, slot 0 `Empty` hoặc `Bad` với inc 0).
+//! Slot chưa từng ghi là toàn số 0 (`Empty`); slot có byte khác 0 mà sai magic/crc là `Bad`. Khi khởi động
+//! ([`classify`], hàm thuần, test không cần sim):
+//! - cả hai `Valid`: lấy `incarnation` lớn hơn. Hai slot lệch chỉ khi crash giữa hai lần ghi: lần ghi đó chưa được trả
+//!   lời, nên nhận bản mới (đã bền ở slot 0) hay lùi về bản cũ (slot 1) đều không mâu thuẫn với lời nào đã hứa;
+//! - đúng một `Valid`: dùng nó (slot kia bị xé, rot hoặc chưa ghi);
+//! - cả hai `Empty`: `Fresh` (chưa từng ghi gì); mọi ca còn lại (không slot nào `Valid`): `Corrupt`.
+//!
+//! Sau khi chọn trạng thái, khởi động GHI LẠI cả hai slot từ nó (ghi, `sync`, từng slot) TRƯỚC khi nhận kết nối: fault kế
+//! tiếp trên slot còn lại không làm mất trạng thái. Lần khởi động đầu "định dạng" cũng là ghi này (`incarnation 0`).
 //!
 //! `Corrupt` ⇒ từ chối mọi thao tác, KHÔNG reset về rỗng (reset là quên một lời hứa). Khôi phục là việc của M5.
-//!
-//! # Giới hạn đã biết của layout (xem báo cáo phase 04)
-//! Slot mới nhất bị bit rot SAU khi đã trả lời, trong khi slot kia là lần ghi liền trước, không phân biệt được với lần
-//! ghi bị xé chưa trả lời: coordinator lùi về trạng thái cũ. ADR-0016 C4 chỉ định nghĩa hai ca `Corrupt` ở trên.
 //!
 //! # Zombie write
 //! Process chết giữa lúc ghi (crash process, đĩa nguyên): write đang bay vẫn đáp xuống, có thể SAU khi process mới đã
@@ -78,11 +77,8 @@ pub struct State {
 pub enum Slot {
     /// Toàn số 0: chưa từng ghi.
     Empty,
-    /// Có byte khác 0 nhưng sai magic/crc/độ dài. `raw_inc` là 8 byte đọc thô ở offset 8 (không tin được, chỉ để xét
-    /// "liền kề").
-    Bad {
-        raw_inc: u64,
-    },
+    /// Có byte khác 0 nhưng sai magic/crc/độ dài.
+    Bad,
     Valid(State),
 }
 
@@ -93,11 +89,6 @@ pub enum Boot {
     Ready(State),
     /// Từ chối mọi thao tác (ADR-0016 C4).
     Corrupt,
-}
-
-/// Slot của `incarnation` `inc`. `single`: D3, ghi tại chỗ vào slot 0.
-fn slot_of(inc: u64, single: bool) -> usize {
-    if single { 0 } else { usize::from(inc & 1 == 1) }
 }
 
 /// Byte cần ghi cho `s` (tròn sector). `s.value` không quá `MAX_VALUE`.
@@ -131,9 +122,7 @@ pub fn decode_slot(b: &[u8]) -> Slot {
     if b.iter().all(|x| *x == 0) {
         return Slot::Empty;
     }
-    let bad = Slot::Bad {
-        raw_inc: u64_at(b, 8),
-    };
+    let bad = Slot::Bad;
     if u32::from_le_bytes(b[0..4].try_into().expect("4 byte")) != MAGIC {
         return bad;
     }
@@ -161,27 +150,13 @@ pub fn classify(image: &[u8], single: bool) -> Boot {
         return match s0 {
             Slot::Empty => Boot::Fresh,
             Slot::Valid(s) => Boot::Ready(s),
-            Slot::Bad { .. } => Boot::Corrupt,
+            Slot::Bad => Boot::Corrupt,
         };
     }
-    let s1 = decode_slot(&image[SLOT..]);
-    match (s0, s1) {
+    match (s0, decode_slot(&image[SLOT..])) {
         (Slot::Empty, Slot::Empty) => Boot::Fresh,
         (Slot::Valid(a), Slot::Valid(b)) => Boot::Ready(if a.inc > b.inc { a } else { b }),
-        (Slot::Valid(x), other) | (other, Slot::Valid(x)) => {
-            let raw = match other {
-                Slot::Bad { raw_inc } => raw_inc,
-                _ => 0,
-            };
-            // Slot kia liền kề (lần ghi bị xé hoặc cũ hơn), hoặc vừa định dạng (`inc 0`, slot kia chưa ghi).
-            if raw.abs_diff(x.inc) == 1 || (x.inc == 0 && raw == 0) {
-                Boot::Ready(x)
-            } else {
-                Boot::Corrupt
-            }
-        }
-        // Định dạng bị hỏng khi chưa trả lời gì: không mất lời hứa nào.
-        (Slot::Bad { raw_inc: 0 }, Slot::Empty) => Boot::Fresh,
+        (Slot::Valid(x), _) | (_, Slot::Valid(x)) => Boot::Ready(x),
         _ => Boot::Corrupt,
     }
 }
@@ -258,11 +233,17 @@ async fn durable_image(f: &File) -> Result<Vec<u8>, IoError> {
     }
 }
 
+/// Ghi `s` xuống slot 0, `sync`, rồi slot 1, `sync` (D3: chỉ slot 0). Trả khi cả hai đã bền.
 async fn write_state(file: &File, s: &State, single: bool) -> Result<(), IoError> {
-    let off = (slot_of(s.inc, single) * SLOT) as u64;
-    let (r, _) = file.write_at(IoBuf::from_slice(&encode_slot(s)), off).await;
-    r?;
-    sync_or_die(file).await
+    let bytes = encode_slot(s);
+    for slot in 0..if single { 1 } else { 2 } {
+        let (r, _) = file
+            .write_at(IoBuf::from_slice(&bytes), (slot * SLOT) as u64)
+            .await;
+        r?;
+        sync_or_die(file).await?;
+    }
+    Ok(())
 }
 
 async fn boot(id: u8, bugs: BugFlags, ev: Events) -> Result<Core, IoError> {
@@ -277,29 +258,20 @@ async fn boot(id: u8, bugs: BugFlags, ev: Events) -> Result<Core, IoError> {
     let image = durable_image(&file).await?;
     let (kind, state) = match classify(&image, bugs.d3) {
         Boot::Ready(s) => (BootKind::Ready, Some(s)),
-        Boot::Fresh => (BootKind::Fresh, None),
-        Boot::Corrupt => (BootKind::Corrupt, None),
+        Boot::Fresh => (BootKind::Fresh, Some(State::default())),
+        // D2 (đột biến): coordinator hỏng reset về rỗng và phục vụ như mới.
+        Boot::Corrupt => (BootKind::Corrupt, bugs.d2.then(State::default)),
     };
     ev.borrow_mut().push(Event::Boot {
         coord: id,
         boot: kind,
     });
-    let mut corrupt = false;
-    let state = match (kind, state) {
-        (BootKind::Ready, Some(s)) => s,
-        // D2 (đột biến): coordinator hỏng reset về rỗng, xoá cả hai slot rồi phục vụ như mới.
-        (BootKind::Corrupt, _) if bugs.d2 => {
-            let (r, _) = file.write_at(IoBuf::zeroed(2 * SLOT), 0).await;
-            r?;
-            sync_or_die(&file).await?;
-            format(&file, bugs.d3).await?
-        }
-        (BootKind::Corrupt, _) => {
-            corrupt = true;
-            State::default()
-        }
-        _ => format(&file, bugs.d3).await?,
-    };
+    // Định dạng (Fresh) và sửa slot hỏng/lệch (Ready) là cùng một việc: ghi lại cả hai slot từ trạng thái đã chọn.
+    let corrupt = state.is_none();
+    let state = state.unwrap_or_default();
+    if !corrupt {
+        write_state(&file, &state, bugs.d3).await?;
+    }
     Ok(Core {
         id,
         file,
@@ -310,19 +282,12 @@ async fn boot(id: u8, bugs: BugFlags, ev: Events) -> Result<Core, IoError> {
     })
 }
 
-/// Định dạng: slot 0 `incarnation = 0`, trạng thái rỗng, `sync` trước khi nhận kết nối.
-async fn format(file: &File, single: bool) -> Result<State, IoError> {
-    let s = State::default();
-    write_state(file, &s, single).await?;
-    Ok(s)
-}
-
 impl Core {
     fn push(&self, e: Event) {
         self.ev.borrow_mut().push(e);
     }
 
-    /// Ghi `next` xuống slot của nó, `sync`, rồi mới đưa vào bộ nhớ và đẩy `Ack`.
+    /// Ghi `next` xuống cả hai slot (mỗi slot `sync`), rồi mới đưa vào bộ nhớ và đẩy `Ack`.
     async fn commit(&self, next: State, op: Ack) -> Result<(), IoError> {
         self.push(Event::Writing { coord: self.id });
         write_state(&self.file, &next, self.bugs.d3).await?;
@@ -556,19 +521,19 @@ mod tests {
         }
     }
 
-    /// Ảnh sau khi `states` lần lượt được ghi (và sync) từ ảnh rỗng.
+    /// Ảnh sau khi `states` lần lượt được ghi (cả hai slot, theo thứ tự slot 0 rồi slot 1) từ ảnh rỗng.
     fn image_after(states: &[State]) -> Vec<u8> {
         let mut img = vec![0u8; 2 * SLOT];
         for s in states {
-            put(&mut img, s);
+            put(&mut img, 0, s);
+            put(&mut img, 1, s);
         }
         img
     }
 
-    fn put(img: &mut [u8], s: &State) {
-        let off = slot_of(s.inc, false) * SLOT;
+    fn put(img: &mut [u8], slot: usize, s: &State) {
         let b = encode_slot(s);
-        img[off..off + b.len()].copy_from_slice(&b);
+        img[slot * SLOT..slot * SLOT + b.len()].copy_from_slice(&b);
     }
 
     /// Chuỗi ghi: 0 (định dạng), rồi các trạng thái có value dài ngắn khác nhau (nhiều sector để xé được).
@@ -600,100 +565,122 @@ mod tests {
     }
 
     #[test]
-    fn fresh_formatted_and_first_writes() {
-        let z = vec![0u8; 2 * SLOT];
-        assert_eq!(classify(&z, false), Boot::Fresh);
+    fn fresh_and_formatted() {
+        assert_eq!(classify(&vec![0u8; 2 * SLOT], false), Boot::Fresh);
         let c = chain();
-        assert_eq!(
-            classify(&image_after(&c[..1]), false),
-            Boot::Ready(c[0].clone())
-        );
-        assert_eq!(
-            classify(&image_after(&c[..2]), false),
-            Boot::Ready(c[1].clone())
-        );
-        assert_eq!(
-            classify(&image_after(&c[..3]), false),
-            Boot::Ready(c[2].clone())
-        );
+        for k in 0..c.len() {
+            assert_eq!(
+                classify(&image_after(&c[..=k]), false),
+                Boot::Ready(c[k].clone())
+            );
+        }
+        // Crash giữa hai lần ghi của định dạng: chỉ slot 0 có.
+        let mut img = vec![0u8; 2 * SLOT];
+        put(&mut img, 0, &c[0]);
+        assert_eq!(classify(&img, false), Boot::Ready(c[0].clone()));
     }
 
-    /// Mọi cách xé một lần ghi (mỗi sector của lần ghi mới sống hoặc mất độc lập) ở mọi vị trí trong chuỗi: luôn ra
-    /// đúng trạng thái đã trả lời cuối cùng hoặc trạng thái đang ghi, không bao giờ `Corrupt`, không trạng thái khác.
+    /// Xé ở mọi bước của một lần ghi (mỗi sector của slot đang ghi sống hoặc mất độc lập), ở mọi vị trí trong chuỗi:
+    /// - slot 0 đang ghi (slot 1 còn bản cũ): ra bản cũ hoặc bản mới (chưa ack), không bao giờ `Corrupt`, không bản khác;
+    /// - slot 0 đã xong, slot 1 đang ghi: luôn ra bản mới (slot 0 đã bền).
     #[test]
-    fn any_torn_write_gives_last_acked_or_the_inflight_state() {
+    fn any_torn_write_at_either_step_is_safe() {
         let c = chain();
         for k in 0..c.len() - 1 {
             let old = image_after(&c[..=k]);
             let next = &c[k + 1];
             let bytes = encode_slot(next);
             let sectors = bytes.len() / SECTOR;
-            let off = slot_of(next.inc, false) * SLOT;
-            for mask in 0u32..(1 << sectors) {
-                let mut img = old.clone();
-                for s in 0..sectors {
-                    if mask >> s & 1 == 1 {
-                        img[off + s * SECTOR..off + (s + 1) * SECTOR]
-                            .copy_from_slice(&bytes[s * SECTOR..(s + 1) * SECTOR]);
+            for step in 0..2 {
+                let mut base = old.clone();
+                if step == 1 {
+                    put(&mut base, 0, next);
+                }
+                for mask in 0u32..(1 << sectors) {
+                    let mut img = base.clone();
+                    let off = step * SLOT;
+                    for s in 0..sectors {
+                        if mask >> s & 1 == 1 {
+                            img[off + s * SECTOR..off + (s + 1) * SECTOR]
+                                .copy_from_slice(&bytes[s * SECTOR..(s + 1) * SECTOR]);
+                        }
+                    }
+                    match classify(&img, false) {
+                        Boot::Ready(s) if step == 1 => {
+                            assert_eq!(s, *next, "k={k} step=1 mask={mask:b}")
+                        }
+                        Boot::Ready(s) => assert!(
+                            s == c[k] || s == *next,
+                            "k={k} step=0 mask={mask:b}: trạng thái lạ inc {}",
+                            s.inc
+                        ),
+                        other => {
+                            panic!("k={k} step={step} mask={mask:b}: một lần xé cho {other:?}")
+                        }
                     }
                 }
-                match classify(&img, false) {
-                    Boot::Ready(s) => assert!(
-                        s == c[k] || s == *next,
-                        "k={k} mask={mask:b}: ra trạng thái lạ inc {}",
-                        s.inc
-                    ),
-                    other => panic!("k={k} mask={mask:b}: một lần xé cho {other:?}"),
+            }
+        }
+    }
+
+    /// Lỗ hổng C4 (seed 4534) đã đóng: một slot bất kỳ (kể cả slot mới nhất đã ack) bị rot ở byte bất kỳ hay bị đè rác
+    /// toàn phần, slot kia nguyên: vẫn ra đúng trạng thái đã trả lời. Gồm cả `incarnation`, crc, và ca slot bị xoá về 0.
+    #[test]
+    fn rot_of_any_single_acked_slot_keeps_the_acked_state() {
+        let c = chain();
+        for k in 0..c.len() {
+            let img = image_after(&c[..=k]);
+            let len = encode_slot(&c[k]).len();
+            for slot in 0..2 {
+                let base = slot * SLOT;
+                for byte in (0..len).step_by(7) {
+                    let mut bad = img.clone();
+                    bad[base + byte] ^= 0x10;
+                    assert_eq!(
+                        classify(&bad, false),
+                        Boot::Ready(c[k].clone()),
+                        "k={k} slot={slot} byte={byte}"
+                    );
+                }
+                for pat in [0x00u8, 0xFF, 0xA5] {
+                    let mut bad = img.clone();
+                    bad[base..base + SLOT].fill(pat);
+                    assert_eq!(
+                        classify(&bad, false),
+                        Boot::Ready(c[k].clone()),
+                        "k={k} slot={slot} pat={pat:#x}"
+                    );
                 }
             }
         }
     }
 
-    /// Hỏng slot KHÔNG phải slot mới nhất (cũ hơn, hoặc lần ghi đang bay): vẫn ra đúng trạng thái đã trả lời.
+    /// Sau khi khởi động sửa lại cả hai slot từ trạng thái đã chọn, một fault kế tiếp trên slot còn lại không làm mất
+    /// trạng thái (không sửa thì slot nguyên duy nhất là điểm hỏng đơn).
     #[test]
-    fn damage_to_the_older_slot_keeps_the_acked_state() {
+    fn repair_after_boot_survives_a_second_fault() {
         let c = chain();
-        for k in 1..c.len() {
-            let cur = &c[k];
-            let mut img = image_after(&c[..=k]);
-            let other = slot_of(cur.inc + 1, false) * SLOT;
-            for pat in [0x00u8, 0xFF, 0xA5] {
-                let mut bad = img.clone();
-                bad[other..other + SLOT].fill(pat);
-                // Giữ `incarnation` thô liền kề như một slot bị rot ở chỗ khác (kịch bản one-fault).
-                bad[other + 8..other + 16].copy_from_slice(&(cur.inc - 1).to_le_bytes());
-                assert_eq!(
-                    classify(&bad, false),
-                    Boot::Ready(cur.clone()),
-                    "k={k} pat={pat:#x}"
-                );
-            }
-            // Slot kia lật một bit ở byte bất kỳ của phần đã ghi (rot của slot cũ).
-            let old_len = encode_slot(&c[k - 1]).len();
-            for byte in (0..old_len).step_by(37) {
-                img[other + byte] ^= 0x10;
-                if let Boot::Corrupt = classify(&img, false) {
-                    // Chỉ được `Corrupt` khi incarnation thô của slot kia bị lật tới chỗ không liền kề.
-                    assert!((8..16).contains(&byte), "k={k} byte={byte}");
-                }
-                img[other + byte] ^= 0x10;
-            }
+        let k = 4;
+        let mut img = image_after(&c[..=k]);
+        img[10] ^= 0x01; // slot 0 rot
+        let Boot::Ready(s) = classify(&img, false) else {
+            panic!("một slot rot phải Ready")
+        };
+        let mut repaired = vec![0u8; 2 * SLOT];
+        put(&mut repaired, 0, &s);
+        put(&mut repaired, 1, &s);
+        for slot in 0..2 {
+            let mut bad = repaired.clone();
+            bad[slot * SLOT + 10] ^= 0x01;
+            assert_eq!(
+                classify(&bad, false),
+                Boot::Ready(c[k].clone()),
+                "slot={slot}"
+            );
         }
     }
 
-    /// Giới hạn đã biết của C4 (ghi lại, không phải mong muốn): bit rot ở slot MỚI NHẤT đã ack, slot kia là lần ghi liền
-    /// trước, giống hệt một lần ghi bị xé chưa ack, nên coordinator lùi về trạng thái cũ thay vì `Corrupt`. Test này
-    /// đổi chiều khi layout phân biệt được hai ca (ví dụ slot cũ mang thêm crc của slot mới).
-    #[test]
-    fn known_hole_rot_of_the_newest_acked_slot_reverts_silently() {
-        let c = chain();
-        let mut img = image_after(&c[..5]);
-        let newest = slot_of(c[4].inc, false) * SLOT;
-        img[newest + 100] ^= 0x01;
-        assert_eq!(classify(&img, false), Boot::Ready(c[3].clone()));
-    }
-
-    /// Hai slot cùng hỏng ⇒ `Corrupt` (không reset về rỗng); riêng ca chưa từng ghi gì thì `Fresh`.
+    /// Cả hai slot hỏng ⇒ `Corrupt` (không reset về rỗng); riêng ca chưa từng ghi gì thì `Fresh`.
     #[test]
     fn both_slots_damaged_is_corrupt_never_empty() {
         let c = chain();
@@ -703,32 +690,14 @@ mod tests {
             let want = if pat == 0 { Boot::Fresh } else { Boot::Corrupt };
             assert_eq!(classify(&img, false), want, "pat={pat:#x}");
         }
-        // Một slot hợp lệ cũ, slot kia rác với incarnation không liền kề: Corrupt (C4).
-        let mut img = image_after(&c[..5]);
-        let other = slot_of(c[4].inc + 1, false) * SLOT;
-        img[other..other + SLOT].fill(0xEE);
-        img[other + 8..other + 16].copy_from_slice(&1000u64.to_le_bytes());
+        // Một slot rác, slot kia trống: Corrupt (không có slot hợp lệ nào, không phải chưa từng ghi).
+        let mut img = vec![0u8; 2 * SLOT];
+        img[..SLOT].fill(0xEE);
         assert_eq!(classify(&img, false), Boot::Corrupt);
-        // Slot hợp lệ inc >= 2 mà slot kia trống (mất hẳn): Corrupt, không nhận như lần ghi đầu.
+        // Một slot hợp lệ, slot kia trống: dùng slot hợp lệ.
         let mut img = image_after(&c[..5]);
-        img[other..other + SLOT].fill(0);
-        assert_eq!(classify(&img, false), Boot::Corrupt);
-    }
-
-    /// Định dạng bị xé hoặc mất: chưa ai được trả lời nên về `Fresh`; lần ghi đầu bị xé thì còn slot 0.
-    #[test]
-    fn unformatted_or_torn_first_write() {
-        let c = chain();
-        let formatted = image_after(&c[..1]);
-        let mut img = formatted.clone();
-        // Lần ghi đầu (inc 1, một sector vì value rỗng) mất hẳn hoặc đáp xuống.
-        assert_eq!(classify(&img, false), Boot::Ready(c[0].clone()));
-        put(&mut img, &c[1]);
-        assert_eq!(classify(&img, false), Boot::Ready(c[1].clone()));
-        // Slot 0 rot sau định dạng, slot 1 trống: chưa trả lời gì nên về Fresh.
-        let mut img = formatted;
-        img[16] ^= 0xFF; // phá crc, giữ raw_inc = 0
-        assert_eq!(classify(&img, false), Boot::Fresh);
+        img[SLOT..].fill(0);
+        assert_eq!(classify(&img, false), Boot::Ready(c[4].clone()));
     }
 
     #[test]
@@ -737,8 +706,7 @@ mod tests {
         let single = |states: &[State]| {
             let mut img = vec![0u8; 2 * SLOT];
             for s in states {
-                let b = encode_slot(s);
-                img[..b.len()].copy_from_slice(&b);
+                put(&mut img, 0, s);
             }
             img
         };
