@@ -171,7 +171,17 @@ Công bố cho M1 (ADR-0015, `docs/roadmap.md`). Mỗi vai trò là một proces
 - Heal: mỗi slot client commit một transaction mới, rồi barrier + kéo log, rồi storage đuổi kịp `committed_version`; quá ngân sách
   là `LivenessViolation` kèm bước kẹt.
 
-**Không:**
+**M2a phase 05a (`kv_fleet.rs`, `kv_harness.rs`) thay phần trên cho cụm có recovery:**
+- Vai trò lõi do master recovery R3 dựng theo `Recruit`; đích crash lấy từ `CoreState` đã chốt (master, proxy, resolver, log) cộng
+  coordinator, storage và client. Tối đa một crash vai trò lõi treo cùng lúc (tạm; luật fault budget đầy đủ ở phase 06b). `Driver`
+  không còn đích process (vai trò đổi máy theo gen), chỉ còn partition trên mọi machine trừ machine 0; crash process do task `crasher`
+  theo cùng cadence `crash_process_every`.
+- Crash có chủ đích "master chết khi vào bước k" (k = 1..8, nhãn `crash_step_k`) và đếm zombie master (`zombie_master`): in qua `Workload::stats`.
+- `SyncError` bật: coordinator và log tự crash khi `sync` lỗi. Coordinator được dựng lại ngay; log của `CoreState` chốt được dựng lại tại
+  chỗ từ đĩa sau một độ trễ ngẫu nhiên; log của gen chưa chốt do master tuyển lại. `MachineCrash` vẫn tắt (06b).
+- `--faults off` thay lịch kích ngẫu nhiên bằng đúng một lần kích master giữa cửa sổ fault (hiệu chỉnh `T`).
+
+**Không (M1, đã đổi một phần ở trên):**
 - crash sequencer, commit proxy, resolver, log;
 - crash máy (`crash_machine`, `SilentPeerDeath`) và mất AZ;
 - fault đĩa (cụm M1 không dùng `Disk`).

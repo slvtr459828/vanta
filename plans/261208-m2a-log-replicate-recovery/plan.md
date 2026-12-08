@@ -30,7 +30,7 @@ Validation Log), `../../docs/adr/0016-coordinator-la-quorum-register.md` (C1–C
 | 2 | Log server bền trên `Disk` (viết mới) | A0 | Done | 3w | [phase-02](./phase-02-log-server-ben.md) |
 | 3 | Replicate 3/3 tĩnh, GRV qua append, đẩy KCV | A1 | Done | 2.5w | [phase-03](./phase-03-replicate-tinh-worker.md) |
 | 4 | Coordinator register chạy riêng | A2 | Done | 1.5w | [phase-04](./phase-04-coordinator-register.md) |
-| 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Pending | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
+| 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Done (cổng A3 local, 10³ seed) | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
 | 5b | Checker R6 và catalog recovery | A3 | Pending | 1.5w | [phase-05b](./phase-05b-checker-catalog-recovery.md) |
 | 6a | Master tự động, R5, `LogStuck` (cổng chỉ crash process) | A4 | Pending | 1.5w | [phase-06a](./phase-06a-master-tu-dong.md) |
 | 6b | Crash máy, mất AZ, fault budget, cổng thời gian (pause tuỳ chọn) | A4 | Pending | 2w | [phase-06b](./phase-06b-crash-may-mat-az.md) |
@@ -183,6 +183,8 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
   không tăng ở đó; dòng `SEED_EPOCH` của phase 01 chốt theo đây.
   <!-- Updated: phase 03 - SEED_EPOCH đã tăng 11 → 12 ở `288f879` (phase 02/04), nhưng phase 03 đổi topology làm đổi digest mọi `kv-*` nên tăng thêm 12 → 13; 06b thành 13 → 14 -->
   **Thực tế (phase 03):** `SEED_EPOCH` 12 → 13 (commit phase 03), 06b sẽ là 13 → 14.
+  **Thực tế (phase 05a):** 13 → 14 (worker, master recovery, client dò gen đổi lịch và RNG của mọi `kv-*`; `codec-fuzz-kv` đổi vì thêm
+  message 38/39/80/81); 06b sẽ là 14 → 15.
 - **Đo lại ms/seed sau phase 03 (`kv-random`, 300 seed, `user+sys`/300, trung vị 5 lần xen kẽ với build M1 trên main, máy tải cao, load avg ~13-22):**
   M1 155 ms, M2a phase 03 245 ms (tỉ lệ 1,58×; từng cặp 1,33-2,2×). Số tuyệt đối đo trên máy đang tải gấp đôi hôm đo phase 00 (M1
   hôm đó 75,5 ms), nên chỉ tỉ lệ đáng tin: 1,58 × 75,5 ≈ 119 ms, dưới ngưỡng 200 (và dưới 130,7 của spike). txn/seed ≈ 794 (100 seed).
@@ -191,6 +193,21 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
   proxy rảnh 1 ms thì gửi batch rỗng `kcv = v`; còn lại nhịp rảnh là `HEARTBEAT` 100 ms. Δ ≪ `FUTURE_WAIT` (50 lần), nên storage
   không gặp `FutureVersion` trên cluster rảnh (test `idle_cluster_single_reader_never_sees_future_version`). Giá: mỗi batch có commit kéo thêm một
   batch rỗng 3 log sau 1 ms; xét lại nếu số batch rỗng chi phối CPU seed hoặc nếu hạ `FUTURE_WAIT`.
+
+- **Hiệu chỉnh recovery và `T` (phase 05a; `--faults off`, lịch kích cố định = một lần kích master giữa cửa sổ fault, `-j 2`):**
+  - **Mỗi recovery không lỗi mất 15–35 ms** (genesis ≈ 20 ms): 0/600 recovery vượt 50 ms trên 300 seed mỗi workload. Cận trên recovery theo bước
+    (cố định, `STEP_TIMEOUT` trong `master.rs`): **bước 1–8 = 1000, 1000, 50, 4000, 1000, 1000, 50, 1000 ms**. Bước 3 và 7 chỉ tính toán/mở
+    listener nên 50 ms; bước 4 có chép lịch sử (64 MiB ở 128 MiB/s ≈ 0,5 s, trần 4 s); còn lại gồm một vòng RPC qua `RPC_TIMEOUT` 120 ms cộng retry.
+  - **Δ_rec (`REC_WATCHDOG`) = 1500 ms** (harness): một gen không `Opened` sau chừng này thì kích gen kế (master cũ không bị giết, thành zombie).
+    Lớn hơn 40× recovery không lỗi, và nhỏ hơn timeout bước 4 nên một recovery kẹt ở bước 4 bị kích chồng trước khi tự hết hạn.
+  - **`HEAL_BASE` giữ như M1 (500 / 420 / 660 / 540 ms cho `kv-random` / `kv-bank` / `kv-write-skew` / `kv-register`) và `k` = 3** (cờ `--liveness-k 3` của CI): `heal_max`
+    `--faults off`, 10³ seed: 458 / 365 / 564 / 589 ms (`kv-register` vượt `HEAL_BASE` 9%, các workload còn lại dưới; đều dưới `T`); lỗi bật, 10³ seed mỗi workload: `heal_max` 785 / 800 / 857 / 767 ms so với `T` = 1500 / 1260 / 1980 / 1620 ms (dư ≥ 1,6×). Công thức `T = k × HEAL_BASE`
+    thay công thức `T_fd + …` của kế hoạch gốc vì chưa có failure detector ở M2a (06a thêm; xét lại `T` lúc đó).
+  - Kích của harness (cửa sổ fault): kích ngẫu nhiên 1/250 mỗi nhịp 5 ms khi khoẻ, kích chồng 1/60 mỗi nhịp khi đang recovery, master chết khi vào bước k (k đều trên 1–8) ở 40% gen. Mỗi 10³ seed `kv-random` ≈ 23,5 gen mở/seed.
+- **Log process chết không tự về (05a).** Cả ba log của gen chốt chết (`SyncError`, crash) thì `Lock` không bao giờ có trả lời và recovery kẹt vĩnh viễn: 9/100 seed kẹt ở heal trước khi sửa.
+  Harness dựng lại tại chỗ (từ đĩa, độ trễ 0–200 ms) mọi log của `CoreState` chốt đã chết; log thay thế của gen chưa chốt do master tuyển lại (`call_new`). `Probe` (master → harness) là
+  nguồn đích crash động, không phải `peek` register: cùng thông tin, ghi ngay sau khi `write` thành công.
+- **Đo ms/seed sau phase 05a:** kv-random 300 seed, `-j 2`, user+sys, trung vị 5 lượt xen kẽ với binary M1 (6d757fa): M1 **56,1 ms/seed** (16,82 s), M2a **178,4 ms/seed** (53,53 s), tỉ lệ **3,18×**. 75,5 ms × 3,18 = 240 ms ≥ 200 ms: **chạm điều kiện DỪNG của gate A3**. Nguyên nhân thấy được: `polls/seed` 59.944 → 212.181 (3,5×), ~23,5 gen mở/seed (kick + recovery 8 bước + chép lịch sử + dựng lại log chết). Chưa tối ưu; chờ quyết định.
 
 ## Rủi ro chính
 - Chi phí seed tăng mạnh (≈ 13+ process, recovery, đĩa) ⇒ tổng CPU-h M2a lớn (bảng trên). Đo ở phase 00, đo lại 03, 05a, 06a,
