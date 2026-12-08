@@ -46,6 +46,8 @@ pub const STEP_TIMEOUT: [Duration; 8] = [
 /// không cần thiết, nhưng log chết không làm treo bước 2).
 const LOCK_GRACE: Duration = Duration::from_millis(30);
 const RETRY: Duration = Duration::from_millis(10);
+/// Số lần thử tối đa tới một log thay thế trước khi tuyển lại.
+const NEW_LOG_TRIES: u32 = 4;
 const TIMEOUT: [&str; 8] = [
     "timeout step 1",
     "timeout step 2",
@@ -309,6 +311,18 @@ async fn call(rpc: &RpcClient<LogReq, LogResp>, req: &LogReq) -> LogResp {
     }
 }
 
+/// Như `call` nhưng bỏ cuộc (`None`) sau `NEW_LOG_TRIES` lần lỗi: log thay thế vừa tuyển có thể đã chết (lỗi `sync`, crash)
+/// trước khi trả lời; chờ mãi thì treo tới hết timeout bước 4, nên master tuyển lại (worker dựng process mới ở cùng địa chỉ).
+async fn call_new(rpc: &RpcClient<LogReq, LogResp>, req: &LogReq) -> Option<LogResp> {
+    for _ in 0..NEW_LOG_TRIES {
+        if let Ok(r) = rpc.call(req, RPC_TIMEOUT).await {
+            return Some(r);
+        }
+        sleep(RETRY).await;
+    }
+    None
+}
+
 /// Chép lịch sử `(0, rv]` của gen `of_gen` từ `donors` vào segment `g` của log `dst`. `Copy` cuối trả `OkEnd{end}`.
 async fn copy_history(
     dst: &RpcClient<LogReq, LogResp>,
@@ -316,7 +330,7 @@ async fn copy_history(
     g: Gen,
     of_gen: Gen,
     rv: Version,
-) -> Result<(), Stop> {
+) -> Result<bool, Stop> {
     let mut from = 0;
     let mut d = 0;
     loop {
@@ -335,6 +349,8 @@ async fn copy_history(
                 .await
             {
                 Ok(LogResp::Batches { batches, .. }) => batches,
+                // Gen cao hơn đã dựng segment (và có thể đã `Retire` `of_gen`): master này là zombie.
+                Ok(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
                 Ok(other) => panic!("master: donor trả {other:?} cho Fetch"),
                 Err(_) => {
                     d += 1;
@@ -352,14 +368,18 @@ async fn copy_history(
             chunk: batches,
             last,
         };
-        match call(dst, &req).await {
-            LogResp::Ok if !last => from = last_v,
-            LogResp::OkEnd { end } if last => {
+        match call_new(dst, &req).await {
+            None => return Ok(false),
+            Some(LogResp::Ok) if !last => from = last_v,
+            Some(LogResp::OkEnd { end }) if last => {
                 assert_eq!(end, rv, "log thay thế chép xong mà end khác RV");
-                return Ok(());
+                return Ok(true);
             }
-            LogResp::Locked { .. } => return Err(Stop::Fenced),
-            other => panic!("master: log trả {other:?} cho Copy"),
+            // Log chết giữa chừng và mất đuôi chưa sync: chép lại từ chỗ nó còn.
+            Some(LogResp::Gap { end }) => from = end,
+            Some(LogResp::Locked { .. }) => return Err(Stop::Fenced),
+            Some(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
+            Some(other) => panic!("master: log trả {other:?} cho Copy"),
         }
     }
 }
@@ -388,6 +408,7 @@ async fn step4(
             match call(&rpc, &req).await {
                 LogResp::Ok => logs.push(a),
                 LogResp::Locked { .. } => return Err(Stop::Fenced),
+                LogResp::WrongGen { generation } if generation > g => return Err(Stop::Fenced),
                 other => panic!("master: log trả {other:?} cho InitSegment"),
             }
         }
@@ -411,13 +432,15 @@ async fn step4(
             prev_gen: 0,
             prefix_rv: 0,
         };
-        match call(&rpc, &req).await {
-            LogResp::Ok => {}
-            LogResp::Locked { .. } => return Err(Stop::Fenced),
-            other => panic!("master: log mới trả {other:?} cho InitSegment"),
+        match call_new(&rpc, &req).await {
+            None => continue,
+            Some(LogResp::Ok) => {}
+            Some(LogResp::Locked { .. }) => return Err(Stop::Fenced),
+            Some(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
+            Some(other) => panic!("master: log mới trả {other:?} cho InitSegment"),
         }
-        if old.is_some() {
-            copy_history(&rpc, &donors, g, old_gen, rv).await?;
+        if old.is_some() && !copy_history(&rpc, &donors, g, old_gen, rv).await? {
+            continue;
         }
         logs.push(a);
     }

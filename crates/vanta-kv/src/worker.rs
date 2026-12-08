@@ -102,16 +102,20 @@ async fn recruit(
         return WorkerResp::Recruited { addr };
     }
     if role == Role::Log {
-        // Một log sống mỗi máy (chung đĩa). Log cũ ở đây không còn thuộc `CoreState` nào master đang dựng.
-        let stale: Vec<ProcessId> = env
+        // Một log sống mỗi máy (chung đĩa). Log của gen THẤP hơn không còn thuộc `CoreState` nào master đang dựng nên bị thay;
+        // log của gen cao hơn (master mới hơn đã tuyển ở đây) thì master cũ này không được giết: nó phải thử máy khác.
+        let live: Vec<Row> = env
             .roster
             .borrow()
             .iter()
             .filter(|r| r.role == Role::Log && r.addr.0 == machine && process_alive(r.pid))
-            .map(|r| r.pid)
+            .copied()
             .collect();
-        for pid in stale {
-            let _ = kill(pid);
+        if live.iter().any(|r| r.generation >= generation) {
+            return std::future::pending().await;
+        }
+        for r in live {
+            let _ = kill(r.pid);
         }
     }
     let Ok(pid) = spawn_process_on(machine) else {
