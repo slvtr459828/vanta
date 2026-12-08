@@ -53,6 +53,22 @@ done
 echo "$CR_OUT" | awk '$1=="boots_corrupt" && $2>=100 {ok=1} END {exit !ok}' || { echo "FAIL: coord-register có < 100 lần Corrupt boot (inject không chạm)"; exit 1; }
 step "coord-register: 10^3 seed fault off (lần chạy sạch, hiệu chỉnh heal)"
 "$VSIM" run --workload coord-register --seeds 0..1000 --faults off >/dev/null
+# log-server (M2a phase 02, cổng A0): log bền chạy một mình. Scenario chạy ở ROOT (không bị partition/crash) nên
+# `partition_blocked` luôn 0 và `--min-fault-hits` (áp cho cả 16 loại) không dùng được: tự kiểm >= 100 lần chạm cho các
+# loại nó chạm được (`partition_*`, `heal` không có người nghe). Điểm await có crash >= 10.
+step "log-server: 10^4 seed sạch, fault on (coverage gate)"
+LS_OUT=$("$VSIM" run --workload log-server --seeds 0..10000 --min-crash-sites 10) || { echo "$LS_OUT"; exit 1; }
+echo "$LS_OUT" | sed -n '1,3p'
+for k in machine_crash subset_loss torn_write meta_lost sync_error bit_flip zombie_write process_crash latency_tail conn_drop silent_peer_death rechunk; do
+  echo "$LS_OUT" | awk -v k="$k" '$1==k && $2>=100 {ok=1} END {exit !ok}' || { echo "FAIL: log-server chạm $k < 100 lần"; exit 1; }
+done
+step "log-server: 10^3 seed, fault off (lần chạy sạch, hiệu chỉnh heal)"
+"$VSIM" run --workload log-server --seeds 0..1000 --faults off >/dev/null
+# Mỗi bug phải bị bắt: p thấp nhất đo được là LB11 ~1.2% (docs/bug-catalog.md), nên 2000 seed gần như chắc chắn có fail.
+for B in lb4 lb5 lb11 k8 d4 d17 d18; do
+  step "log-server-$B: phải đỏ trong 2000 seed"
+  if "$VSIM" run --workload "log-server-$B" --seeds 0..2000 >/dev/null 2>&1; then echo "FAIL: log-server-$B không bị bắt"; exit 1; fi
+done
 step "codec-fuzz: 10^4 seed (ADR-0013 D2: decode là hàm toàn phần, panic hoặc treo = đỏ)"
 "$VSIM" run --workload codec-fuzz --seeds 0..10000
 step "codec-fuzz-kv: 10^4 seed (mọi message của đường transaction M1: decode toàn phần, roundtrip, cắt cụt, byte thừa)"
