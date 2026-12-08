@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod coord;
+pub mod core_state;
 pub mod log;
 pub mod msg;
 pub mod proxy;

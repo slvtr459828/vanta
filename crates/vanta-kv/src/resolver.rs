@@ -149,6 +149,9 @@ pub struct Resolver {
     map: StepMap,
     /// Version của batch cuối đã xử lý (0 = chưa có).
     last: Version,
+    /// Sàn của `oldest`: RV của gen. Step map của resolver mới rỗng nên không biết ghi nào trong `(rv, RV]`: transaction
+    /// đọc ở `rv < RV` phải bị `TooOld`.
+    floor: Version,
     cached: Option<Cached>,
     expire_at: usize,
     /// Số lần `expire` chạy với `oldest > 0`, tức có thể xoá bậc cũ (workload báo coverage của nhánh này).
@@ -158,9 +161,15 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new(bugs: BugFlags) -> Self {
+        Self::from(bugs, 0)
+    }
+
+    /// Resolver của gen mới: batch đầu có `prev = rv`, và `rv < RV` là `TooOld` (R3 bước 5).
+    pub fn from(bugs: BugFlags, rv: Version) -> Self {
         Resolver {
             map: StepMap::new(),
-            last: 0,
+            last: rv,
+            floor: rv,
             cached: None,
             expire_at: EXPIRE_MIN,
             expires: 0,
@@ -193,13 +202,14 @@ impl Resolver {
             return None;
         }
         let oldest = v.saturating_sub(WINDOW);
+        let floor = oldest.max(self.floor);
         // K2 (đột biến): write của transaction đứng trước chỉ vào step map sau khi cả batch đã quyết.
         let mut deferred: Vec<&KeyRange> = Vec::new();
         let decisions: Vec<Decision> = txns
             .iter()
             .map(|t| {
                 // K7 (đột biến): không bao giờ trả `TooOld`.
-                if t.rv < oldest && !self.bugs.k7 {
+                if t.rv < floor && !self.bugs.k7 {
                     Decision::TooOld
                 // K1 (đột biến): bỏ kiểm read range.
                 } else if !self.bugs.k1 && t.reads.iter().any(|r| self.map.conflicts(r, t.rv)) {
@@ -234,7 +244,12 @@ impl Resolver {
 
 /// Phục vụ `resolve` trên `listener` cho tới khi process chết. `expires` luôn bằng số lần `expire` có `oldest > 0` đã chạy.
 pub async fn run(listener: Listener, bugs: BugFlags, expires: Rc<Cell<u32>>) {
-    let r = Rc::new(RefCell::new(Resolver::new(bugs)));
+    serve_resolver(listener, Resolver::new(bugs), expires).await;
+}
+
+/// Như `run`, với trạng thái cho trước (`Resolver::from` ở worker).
+pub async fn serve_resolver(listener: Listener, r: Resolver, expires: Rc<Cell<u32>>) {
+    let r = Rc::new(RefCell::new(r));
     serve(listener, move |q: RsReq| {
         let (r, expires) = (Rc::clone(&r), Rc::clone(&expires));
         async move {

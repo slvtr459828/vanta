@@ -16,12 +16,13 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use vanta_rt::sync::{Either, Notify, select2};
-use vanta_rt::{Addr, Duration, Listener, now, sleep};
+use vanta_rt::{Addr, Duration, Listener, now, sleep, spawn};
 
+use crate::core_state::CoreState;
 use crate::msg::{LogReq, LogResp, StReq, StResp};
-use crate::rpc::{RpcClient, serve};
-use crate::types::{Key, KeyRange, Mutation, TxnSlice, Value, Version};
-use crate::{BugFlags, RPC_TIMEOUT, crash_point};
+use crate::rpc::{RpcClient, RpcError, serve};
+use crate::types::{Gen, Key, KeyRange, Mutation, TxnSlice, Value, Version};
+use crate::{BugFlags, RPC_TIMEOUT, coord, crash_point};
 
 /// Thời gian tối đa một đọc chờ `applied >= rv`. Nhỏ hơn `RPC_TIMEOUT` để `FutureVersion` về kịp client.
 pub const FUTURE_WAIT: Duration = Duration::from_millis(50);
@@ -161,51 +162,126 @@ impl Store {
     }
 }
 
-/// Storage dừng vì log trả phản hồi ngoài giao thức của `Pull`: `WrongGen`/`Locked` (log sang gen khác: sau recovery là
-/// chuyện thường, phase 05a xử lý bằng `peek`) hoặc thứ gì khác (bug giao thức).
+/// Storage dừng vì log trả phản hồi ngoài giao thức của `Pull` (chỉ ở `Source::Fixed`, nơi gen không bao giờ đổi).
 #[derive(Debug)]
 pub struct PullError(pub Box<LogResp>);
+
+/// Nơi storage biết nên kéo log nào.
+pub enum Source {
+    /// Gen và log cố định (test M1, không có recovery): phản hồi lạ của log là bug giao thức (`PullError`).
+    Fixed { generation: Gen, logs: [Addr; 3] },
+    /// Đọc `CoreState` từ coordinator (`peek`); chuyển sang gen mới khi log của gen đó chịu giao (R3, `Pull` không
+    /// `NotYet`/`WrongGen`/`Locked`). Gen cũ còn giao được tới KCV cuối của nó trong lúc chờ.
+    Coord([Addr; 3]),
+}
+
+/// Chu kỳ `peek` của storage ở `Source::Coord`.
+const DISCOVER: Duration = Duration::from_millis(50);
+
+/// Log đang kéo: (gen, ba log, chỉ số log đang dùng, RPC tới log đó).
+type Pulling = (Gen, [Addr; 3], usize, RpcClient<LogReq, LogResp>);
+
+type Target = Rc<RefCell<Option<(Gen, [Addr; 3])>>>;
+
+/// Task dò gen mới nhất: `peek` mỗi `DISCOVER`, chỉ ghi nhận gen lớn hơn. Lỗi `peek` hay giá trị chưa có là chuyện thường.
+async fn discover(coords: [Addr; 3], target: Target) {
+    let cc = coord::Client::new(coords);
+    loop {
+        if let Ok(r) = cc.peek().await
+            && r.value_gen > 0
+            && let Ok(core) = CoreState::decode(&r.value)
+            && target.borrow().is_none_or(|(g, _)| core.generation > g)
+        {
+            *target.borrow_mut() = Some((core.generation, core.logs));
+        }
+        sleep(DISCOVER).await;
+    }
+}
+
+async fn pull_once(
+    rpc: &RpcClient<LogReq, LogResp>,
+    generation: Gen,
+    from: Version,
+) -> Result<LogResp, RpcError> {
+    let req = LogReq::Pull {
+        generation,
+        from,
+        max_bytes: PULL_BYTES,
+    };
+    rpc.call(&req, RPC_TIMEOUT).await
+}
+
+fn take_batches(store: &Store, resp: LogResp) {
+    if let LogResp::Batches {
+        batches,
+        last_version,
+        ..
+    } = resp
+    {
+        for (v, slices) in batches {
+            store.apply(v, &slices);
+        }
+        store.tip.set(last_version);
+        store.warm.set(true);
+    }
+}
 
 /// Vòng kéo log: một log bất kỳ trong ba (log nào cũng giao cùng một chuỗi, chỉ tới KCV mà chính nó đã nhận), đổi sang log
 /// kế khi RPC lỗi để một log bị cắt không chặn storage. Không có điểm crash có nhãn trong vòng này: `apply` đồng bộ và state
 /// chỉ ở RAM nên crash trước hay sau đều dẫn tới cùng một storage rỗng kéo lại từ log, còn điểm đầu vòng từng có (M1) nay
 /// 0 hit ở 10^4 seed (cổng `scripts/ci.sh`): task kéo gần như luôn treo trong `pull` RPC, crash ở đó đã được đếm ở `rpc.rs`.
-async fn pull_loop(store: Rc<Store>, logs: [Addr; 3]) -> PullError {
-    let mut cur = 0;
-    let mut rpc = RpcClient::<LogReq, LogResp>::new(logs[cur]);
+///
+/// `target` là gen mới nhất đã biết. Gen lớn hơn gen đang kéo thì thử `Pull` ở đó trước: chỉ khi nhận `Batches` mới chuyển
+/// (gen mới chưa có `Append` đầu thì tiền tố `<= RV` chưa giao; storage không rollback, chỉ tiến theo log đã chịu giao).
+async fn pull_loop(store: Rc<Store>, target: Target, strict: bool) -> PullError {
+    let mut cur: Option<Pulling> = None;
     loop {
-        let req = LogReq::Pull {
-            generation: crate::proxy::GEN,
-            from: store.applied(),
-            max_bytes: PULL_BYTES,
-        };
-        match rpc.call(&req, RPC_TIMEOUT).await {
-            Ok(LogResp::Batches {
-                batches,
-                last_version,
-                ..
-            }) => {
-                for (v, slices) in batches {
-                    store.apply(v, &slices);
+        let want = *target.borrow();
+        if let Some((g, logs)) = want
+            && cur.as_ref().is_none_or(|c| g > c.0)
+        {
+            for (i, a) in logs.iter().enumerate() {
+                let probe = RpcClient::<LogReq, LogResp>::new(*a);
+                match pull_once(&probe, g, store.applied()).await {
+                    Ok(r @ LogResp::Batches { .. }) => {
+                        take_batches(&store, r);
+                        cur = Some((g, logs, i, probe));
+                        break;
+                    }
+                    Ok(LogResp::NotYet) => break,
+                    Ok(other) if strict => return PullError(Box::new(other)),
+                    Ok(LogResp::WrongGen { .. } | LogResp::Locked { .. }) => break,
+                    Err(_) => {}
+                    Ok(other) => return PullError(Box::new(other)),
                 }
-                store.tip.set(last_version);
-                store.warm.set(true);
             }
+            if cur.as_ref().is_some_and(|c| c.0 == g) {
+                continue;
+            }
+        }
+        let Some((g, logs, idx, rpc)) = cur.as_mut() else {
+            sleep(PULL_RETRY).await;
+            continue;
+        };
+        match pull_once(rpc, *g, store.applied()).await {
+            Ok(r @ LogResp::Batches { .. }) => take_batches(&store, r),
             // Segment gen mới chưa nhận `Append` đầu: chưa giao gì, thử lại.
             Ok(LogResp::NotYet) => sleep(PULL_RETRY).await,
-            Ok(other) => return PullError(Box::new(other)),
+            Ok(other) if strict => return PullError(Box::new(other)),
+            // Log đã sang gen khác: chờ `target` cho gen mới.
+            Ok(_) => sleep(PULL_RETRY).await,
             Err(_) => {
-                cur = (cur + 1) % logs.len();
-                rpc = RpcClient::new(logs[cur]);
+                *idx = (*idx + 1) % logs.len();
+                *rpc = RpcClient::new(logs[*idx]);
                 sleep(PULL_RETRY).await;
             }
         }
     }
 }
 
-/// Kéo log từ `logs` và phục vụ đọc trên `listener` cho tới khi process chết. `Err` khi vòng kéo gặp phản hồi ngoài giao thức
+/// Kéo log theo `source` và phục vụ đọc trên `listener` cho tới khi process chết. `Err` khi vòng kéo gặp phản hồi ngoài giao thức
 /// (xem `PullError`).
-pub async fn run(listener: Listener, logs: [Addr; 3], bugs: BugFlags) -> Result<(), PullError> {
+pub async fn run(listener: Listener, source: Source, bugs: BugFlags) -> Result<(), PullError> {
     let store = Rc::new(Store::new());
     let serving = serve(listener, {
         let store = Rc::clone(&store);
@@ -214,7 +290,22 @@ pub async fn run(listener: Listener, logs: [Addr; 3], bugs: BugFlags) -> Result<
             async move { store.handle(q, bugs).await }
         }
     });
-    match select2(Box::pin(pull_loop(store, logs)), Box::pin(serving)).await {
+    let (target, strict) = match source {
+        Source::Fixed { generation, logs } => {
+            (Rc::new(RefCell::new(Some((generation, logs)))), true)
+        }
+        Source::Coord(coords) => {
+            let t: Target = Rc::new(RefCell::new(None));
+            let _ = spawn(discover(coords, Rc::clone(&t)));
+            (t, false)
+        }
+    };
+    match select2(
+        Box::pin(pull_loop(store, target, strict)),
+        Box::pin(serving),
+    )
+    .await
+    {
         Either::Left(e) => Err(e),
         Either::Right(()) => Ok(()),
     }

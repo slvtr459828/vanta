@@ -30,6 +30,14 @@ impl Sequencer {
         Self::default()
     }
 
+    /// Sequencer của gen mới: chuỗi version tiếp ngay sau RV (batch đầu có `prev = rv`, R3 bước 7).
+    pub fn from(rv: Version) -> Self {
+        Sequencer {
+            last: Cell::new(rv),
+            memo: Cell::new(None),
+        }
+    }
+
     /// `now_us`: giờ cục bộ của sequencer, µs. Hàm thuần theo trạng thái nên test được không cần runtime.
     pub fn get_version(&self, req_id: u64, now_us: u64) -> SeqResp {
         if let Some((id, prev, v)) = self.memo.get()
@@ -47,7 +55,12 @@ impl Sequencer {
 
 /// Phục vụ `get_version` trên `listener` cho tới khi process chết.
 pub async fn run(listener: Listener) {
-    let seq = Rc::new(Sequencer::new());
+    serve_seq(listener, Sequencer::new()).await;
+}
+
+/// Như `run`, với trạng thái cho trước (`Sequencer::from(rv)` ở master).
+pub async fn serve_seq(listener: Listener, seq: Sequencer) {
+    let seq = Rc::new(seq);
     serve(listener, move |q: SeqReq| {
         let seq = Rc::clone(&seq);
         async move { seq.get_version(q.req_id, now().as_nanos() / 1_000) }

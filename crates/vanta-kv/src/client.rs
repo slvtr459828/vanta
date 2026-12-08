@@ -7,14 +7,17 @@
 //! - Lỗi đọc (`FutureVersion`, mất kết nối) làm hỏng cả transaction: mọi thao tác sau và `commit` trả lại lỗi đó, không gửi gì.
 //! - `commit` không tự retry. Outcome (V5): `Committed`; lý do tường minh của proxy (`Conflict`, `TooOld`); `NotSent`
 //!   (RPC chắc chắn chưa gửi byte nào, nên chắc chắn chưa có hiệu lực); còn lại sau khi đã bắt đầu gửi là `Unknown`.
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use vanta_rt::Addr;
 
+use crate::core_state::CoreState;
 use crate::msg::{PxReq, PxResp, StReq, StResp};
 use crate::rpc::{RpcClient, RpcError};
 use crate::types::{Key, KeyRange, Mutation, TxnSlice, Value, Version, key_after};
-use crate::{BugFlags, RPC_TIMEOUT, crash_point};
+use crate::{BugFlags, RPC_TIMEOUT, coord, crash_point};
 
 /// Trần kích thước một transaction (write set + conflict range, byte xấp xỉ): giữ batch nhỏ hơn trần frame 4 MiB.
 pub const MAX_TXN_BYTES: usize = 16 * 1024;
@@ -42,9 +45,28 @@ pub enum Error {
     Unexpected,
 }
 
-pub struct Client {
+/// Đường tới proxy và storage của một gen (một `RpcClient` mỗi bên).
+struct Route {
+    addrs: (Addr, Addr),
     px: RpcClient<PxReq, PxResp>,
     st: RpcClient<StReq, StResp>,
+}
+
+impl Route {
+    fn new(proxy: Addr, storage: Addr) -> Rc<Self> {
+        Rc::new(Route {
+            addrs: (proxy, storage),
+            px: RpcClient::new(proxy),
+            st: RpcClient::new(storage),
+        })
+    }
+}
+
+pub struct Client {
+    route: RefCell<Option<Rc<Route>>>,
+    /// Có `coords` thì địa chỉ proxy/storage lấy từ `CoreState` (`peek`); lỗi RPC đánh dấu `stale` để `begin` kế tiếp dò lại.
+    coords: Option<coord::Client>,
+    stale: Cell<bool>,
     bugs: BugFlags,
 }
 
@@ -52,8 +74,19 @@ impl Client {
     /// Phải gọi trong process của client (hai `RpcClient` spawn task quản lý kết nối vào process gọi).
     pub fn new(proxy: Addr, storage: Addr) -> Self {
         Client {
-            px: RpcClient::new(proxy),
-            st: RpcClient::new(storage),
+            route: RefCell::new(Some(Route::new(proxy, storage))),
+            coords: None,
+            stale: Cell::new(false),
+            bugs: BugFlags::default(),
+        }
+    }
+
+    /// Client tìm proxy/storage qua `CoreState` ở 3 coordinator (R3: proxy chết hoặc sang gen khác thì dò lại).
+    pub fn discovering(coords: [Addr; 3]) -> Self {
+        Client {
+            route: RefCell::new(None),
+            coords: Some(coord::Client::new(coords)),
+            stale: Cell::new(false),
             bugs: BugFlags::default(),
         }
     }
@@ -64,13 +97,36 @@ impl Client {
         self
     }
 
+    /// Đường hiện hành; dò lại `CoreState` khi chưa có hoặc vừa có lỗi. Không dò được mà chưa có đường thì `Reset`.
+    async fn route(&self) -> Result<Rc<Route>, Error> {
+        if let Some(cc) = &self.coords
+            && (self.stale.get() || self.route.borrow().is_none())
+            && let Ok(r) = cc.peek().await
+            && r.value_gen > 0
+            && let Ok(core) = CoreState::decode(&r.value)
+        {
+            let same = self
+                .route
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.addrs == (core.proxy, core.storage));
+            if !same {
+                *self.route.borrow_mut() = Some(Route::new(core.proxy, core.storage));
+            }
+            self.stale.set(false);
+        }
+        self.route.borrow().clone().ok_or(Error::Reset)
+    }
+
     pub async fn begin(&self) -> Result<Transaction<'_>, Error> {
         crash_point().await;
-        let res = self.px.call(&PxReq::Grv, RPC_TIMEOUT).await;
+        let route = self.route().await?;
+        let res = route.px.call(&PxReq::Grv, RPC_TIMEOUT).await;
         crash_point().await;
         match res {
             Ok(PxResp::Grv(rv)) => Ok(Transaction {
                 client: self,
+                route,
                 rv,
                 reads: Vec::new(),
                 writes: Vec::new(),
@@ -78,14 +134,21 @@ impl Client {
                 bytes: 0,
                 failed: None,
             }),
-            Ok(_) => Err(Error::Unexpected),
-            Err(_) => Err(Error::Reset),
+            Ok(_) => {
+                self.stale.set(true);
+                Err(Error::Unexpected)
+            }
+            Err(_) => {
+                self.stale.set(true);
+                Err(Error::Reset)
+            }
         }
     }
 }
 
 pub struct Transaction<'a> {
     client: &'a Client,
+    route: Rc<Route>,
     rv: Version,
     reads: Vec<KeyRange>,
     writes: TxnSlice,
@@ -189,12 +252,15 @@ impl Transaction<'_> {
 
     async fn storage(&self, req: StReq) -> Result<StResp, Error> {
         crash_point().await;
-        let res = self.client.st.call(&req, RPC_TIMEOUT).await;
+        let res = self.route.st.call(&req, RPC_TIMEOUT).await;
         crash_point().await;
         match res {
             Ok(StResp::FutureVersion) => Err(Error::FutureVersion),
             Ok(r) => Ok(r),
-            Err(RpcError::NotSent | RpcError::Unknown) => Err(Error::Reset),
+            Err(RpcError::NotSent | RpcError::Unknown) => {
+                self.client.stale.set(true);
+                Err(Error::Reset)
+            }
         }
     }
 
@@ -291,19 +357,28 @@ impl Transaction<'_> {
             wranges: self.wranges,
         };
         crash_point().await;
-        let mut res = self.client.px.call(&req, RPC_TIMEOUT).await;
+        let mut res = self.route.px.call(&req, RPC_TIMEOUT).await;
         // K10 (đột biến): retry commit một lần sau `Unknown` dù lần đầu có thể đã vào log.
         if self.client.bugs.k10 && matches!(res, Err(RpcError::Unknown)) {
-            res = self.client.px.call(&req, RPC_TIMEOUT).await;
+            res = self.route.px.call(&req, RPC_TIMEOUT).await;
         }
         crash_point().await;
         match res {
             Ok(PxResp::Committed { cv, idx }) => Ok((cv, idx)),
             Ok(PxResp::Conflict) => Err(Error::Conflict),
             Ok(PxResp::TooOld) => Err(Error::TooOld),
-            Ok(_) => Err(Error::Unexpected),
-            Err(RpcError::NotSent) => Err(Error::NotSent),
-            Err(RpcError::Unknown) => Err(Error::Unknown),
+            Ok(_) => {
+                self.client.stale.set(true);
+                Err(Error::Unexpected)
+            }
+            Err(RpcError::NotSent) => {
+                self.client.stale.set(true);
+                Err(Error::NotSent)
+            }
+            Err(RpcError::Unknown) => {
+                self.client.stale.set(true);
+                Err(Error::Unknown)
+            }
         }
     }
 }

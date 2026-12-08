@@ -8,14 +8,18 @@
 //! | log `append` / `pull` | 10 / 11 | 12 ack, 13 gap, 14 conflict, 15 batches |
 //! | log `lock` / `fetch` / `init_segment` / `retire` / `copy` | 50 / 51 / 52 / 53 / 54 | 55 locked, 56 wrong_gen, 57 locked_ok, 58 not_yet, 59 ok, 60 ok_end |
 //! | storage `get` / `get_range` | 20 / 21 | 22 value, 23 range, 24 future_version |
-//! | proxy `grv` / `commit` | 30 / 31 | 32 grv, 33 committed, 34 conflict, 35 too_old |
+//! | proxy `grv` / `commit` / `open` | 30 / 31 / 38 | 32 grv, 33 committed, 34 conflict, 35 too_old, 39 opened |
 //! | resolver `resolve` | 40 | 41 resolved, 42 rejected |
 //! | coordinator `read` / `write` / `peek` | 70 / 71 / 72 | 73 value (read, peek), 74 ok, 75 rejected, 76 corrupt |
+//! | worker `recruit` | 80 | 81 recruited |
 //!
 //! Mọi danh sách khai báo số phần tử và được so với số byte còn lại TRƯỚC khi cấp phát (`get_list`). Golden fixture ở
 //! `tests` khoá từng byte; đổi byte của message đã có = tăng `FORMAT_EPOCH` + sửa bảng.
 use vanta_io::codec::{DecodeError, Reader, Writer};
 
+use vanta_rt::Addr;
+
+use crate::core_state::{get_addr, put_addr};
 use crate::rpc::Message;
 use crate::types::{
     Batch, ConflictTxn, Decision, Gen, Key, KeyRange, Mutation, TxnSlice, Value, Version,
@@ -522,6 +526,8 @@ impl Message for StResp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PxReq {
     Grv,
+    /// Master báo "mở" (R3 bước 8): từ đây proxy mới chạy `core`. Idempotent.
+    Open,
     /// `reads` và `wranges` là conflict range tường minh (đi tới resolver); `writes` theo thứ tự ghi.
     Commit {
         rv: Version,
@@ -541,6 +547,7 @@ pub enum PxResp {
     /// Decision của resolver: transaction không vào log (V5: chắc chắn chưa commit).
     Conflict,
     TooOld,
+    Opened,
 }
 
 impl Message for PxReq {
@@ -548,6 +555,7 @@ impl Message for PxReq {
         match self {
             PxReq::Grv => 30,
             PxReq::Commit { .. } => 31,
+            PxReq::Open => 38,
         }
     }
     fn encode(&self, w: &mut Writer) {
@@ -567,6 +575,7 @@ impl Message for PxReq {
     fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
         match kind {
             30 => Ok(PxReq::Grv),
+            38 => Ok(PxReq::Open),
             31 => Ok(PxReq::Commit {
                 rv: r.u64()?,
                 reads: get_ranges(r)?,
@@ -585,6 +594,7 @@ impl Message for PxResp {
             PxResp::Committed { .. } => 33,
             PxResp::Conflict => 34,
             PxResp::TooOld => 35,
+            PxResp::Opened => 39,
         }
     }
     fn encode(&self, w: &mut Writer) {
@@ -595,7 +605,7 @@ impl Message for PxResp {
             PxResp::Committed { cv, idx } => {
                 w.u64(*cv).u32(*idx);
             }
-            PxResp::Conflict | PxResp::TooOld => {}
+            PxResp::Conflict | PxResp::TooOld | PxResp::Opened => {}
         }
     }
     fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
@@ -607,6 +617,7 @@ impl Message for PxResp {
             }),
             34 => Ok(PxResp::Conflict),
             35 => Ok(PxResp::TooOld),
+            39 => Ok(PxResp::Opened),
             k => Err(DecodeError::BadKind(k)),
         }
     }
@@ -814,6 +825,97 @@ impl Message for CoordResp {
     }
 }
 
+// ---------------------------------------------------------------- worker
+
+/// Vai trò một worker dựng được. `u8` trên dây.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    /// Master kiêm sequencer của gen.
+    Master = 0,
+    Proxy = 1,
+    Resolver = 2,
+    Log = 3,
+    Storage = 4,
+}
+
+impl Role {
+    pub const ALL: [Role; 5] = [
+        Role::Master,
+        Role::Proxy,
+        Role::Resolver,
+        Role::Log,
+        Role::Storage,
+    ];
+
+    fn from_u8(t: u8) -> D<Role> {
+        Role::ALL
+            .get(usize::from(t))
+            .copied()
+            .ok_or(DecodeError::BadTag(t))
+    }
+}
+
+/// `Recruit`: dựng `role` của `generation` thành một process riêng. `arg` và `addrs` là tham số theo vai trò (xem
+/// `worker.rs`); worker chỉ chuyển tiếp, không hiểu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerReq {
+    Recruit {
+        role: Role,
+        generation: Gen,
+        arg: u64,
+        addrs: Vec<Addr>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerResp {
+    Recruited { addr: Addr },
+}
+
+impl Message for WorkerReq {
+    fn kind(&self) -> u16 {
+        80
+    }
+    fn encode(&self, w: &mut Writer) {
+        let WorkerReq::Recruit {
+            role,
+            generation,
+            arg,
+            addrs,
+        } = self;
+        w.u8(*role as u8).u64(*generation).u64(*arg);
+        put_len(w, addrs.len());
+        addrs.iter().for_each(|a| put_addr(w, *a));
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            80 => Ok(WorkerReq::Recruit {
+                role: Role::from_u8(r.u8()?)?,
+                generation: r.u64()?,
+                arg: r.u64()?,
+                addrs: get_list(r, 6, get_addr)?,
+            }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+impl Message for WorkerResp {
+    fn kind(&self) -> u16 {
+        81
+    }
+    fn encode(&self, w: &mut Writer) {
+        let WorkerResp::Recruited { addr } = self;
+        put_addr(w, *addr);
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            81 => Ok(WorkerResp::Recruited { addr: get_addr(r)? }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
 /// Mọi kind của từng cặp, cho `codec-fuzz-kv` (gọi decoder của MỌI kind, kể cả kind lạ).
 pub const SEQ_REQ_KINDS: &[u16] = &[1];
 pub const SEQ_RESP_KINDS: &[u16] = &[2];
@@ -821,12 +923,14 @@ pub const LOG_REQ_KINDS: &[u16] = &[10, 11, 50, 51, 52, 53, 54];
 pub const LOG_RESP_KINDS: &[u16] = &[12, 13, 14, 15, 55, 56, 57, 58, 59, 60];
 pub const ST_REQ_KINDS: &[u16] = &[20, 21];
 pub const ST_RESP_KINDS: &[u16] = &[22, 23, 24];
-pub const PX_REQ_KINDS: &[u16] = &[30, 31];
-pub const PX_RESP_KINDS: &[u16] = &[32, 33, 34, 35];
+pub const PX_REQ_KINDS: &[u16] = &[30, 31, 38];
+pub const PX_RESP_KINDS: &[u16] = &[32, 33, 34, 35, 39];
 pub const RS_REQ_KINDS: &[u16] = &[40];
 pub const RS_RESP_KINDS: &[u16] = &[41, 42];
 pub const COORD_REQ_KINDS: &[u16] = &[70, 71, 72];
 pub const COORD_RESP_KINDS: &[u16] = &[73, 74, 75, 76];
+pub const WORKER_REQ_KINDS: &[u16] = &[80];
+pub const WORKER_RESP_KINDS: &[u16] = &[81];
 
 #[cfg(test)]
 mod tests {
@@ -1115,6 +1219,37 @@ mod tests {
             "px-too-old",
             PxResp::TooOld,
             "100000007c8dc3a5020023000807060504030201",
+        );
+        pin(
+            b,
+            "px-open",
+            PxReq::Open,
+            "100000005e83f84d020026000807060504030201",
+        );
+        pin(
+            b,
+            "px-opened",
+            PxResp::Opened,
+            "10000000fbf8ae86020027000807060504030201",
+        );
+        pin(
+            b,
+            "worker-recruit",
+            WorkerReq::Recruit {
+                role: Role::Log,
+                generation: 5,
+                arg: 9,
+                addrs: vec![(vanta_rt::MachineId(3), 10_042)],
+            },
+            "2b00000042abb787020050000807060504030201030500000000000000090000000000000001000000030000003a27",
+        );
+        pin(
+            b,
+            "worker-recruited",
+            WorkerResp::Recruited {
+                addr: (vanta_rt::MachineId(3), 10_042),
+            },
+            "16000000b3f2bece020051000807060504030201030000003a27",
         );
         pin(
             b,

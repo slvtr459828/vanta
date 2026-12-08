@@ -1,4 +1,5 @@
-//! Commit proxy kiêm GRV (ADR-0015 V1-V3, ADR-0017 R1/R4). Một process, một bản, gen cố định (`GEN`).
+//! Commit proxy kiêm GRV (ADR-0015 V1-V3, ADR-0017 R1/R4). Một process, một bản, một gen (`Params::gen`); `core` chỉ
+//! chạy sau `PxReq::Open` của master (R3 bước 8): trước đó request xếp hàng, hết `COMMIT_WAIT` thì client thấy lỗi.
 //!
 //! Một task `core` làm mọi thứ theo chuỗi:
 //! 1. gom batch: request đầu tiên (commit hoặc GRV) mở một cửa sổ `BATCH_WINDOW`; thêm request tới hết cửa sổ hoặc
@@ -17,7 +18,7 @@
 //! batch GRV, nếu trong `KCV_PUSH` không có batch kế thì proxy phát batch rỗng `kcv = v` (đính chính R4, plan M2a).
 //!
 //! Tối đa một batch đang bay (V2). Request đến trong lúc đó xếp trong mpsc có giới hạn.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::task::Poll;
 
@@ -69,7 +70,7 @@ enum Req {
 }
 
 /// Lý do `core` dừng: phản hồi nằm ngoài giao thức giữa proxy và một vai trò phía sau. Proxy gen cũ (log từ chối vì
-/// `Locked`/`WrongGen`) sẽ thoát bằng đúng lỗi này khi có recovery; ở gen tĩnh của phase 03 nó là bug giao thức.
+/// `Locked`/`WrongGen`) thoát bằng đúng lỗi này sau recovery (chuyện thường, worker nuốt); phản hồi khác là bug giao thức.
 #[derive(Debug)]
 pub enum ProxyError {
     /// Resolver từ chối batch (không nối đúng chuỗi, trái nội dung đã nhận).
@@ -134,13 +135,20 @@ async fn resolve(
     }
 }
 
-/// Gen duy nhất của phase 03: `CoreState` tĩnh do harness cấp, chưa có recovery. Phase 05a thay bằng gen của `CoreState`.
-pub(crate) const GEN: Gen = 1;
+/// Tham số dựng proxy (từ `CoreState` của gen). `open = false`: chờ `PxReq::Open` trước khi chạy `core`.
+#[derive(Clone, Copy, Debug)]
+pub struct Params {
+    pub generation: Gen,
+    pub seq: Addr,
+    pub resolver: Addr,
+    pub logs: [Addr; 3],
+    pub open: bool,
+}
 
 /// `kcv = prev`: mỗi batch chờ 3/3 trước batch kế, nên `prev` là version mới nhất đã đủ 3/3 lúc gửi (luôn `< v`).
-fn append_req(prev: Version, v: Version, slices: Vec<TxnSlice>) -> LogReq {
+fn append_req(generation: Gen, prev: Version, v: Version, slices: Vec<TxnSlice>) -> LogReq {
     LogReq::Append {
-        generation: GEN,
+        generation,
         prev,
         v,
         kcv: prev,
@@ -215,18 +223,22 @@ async fn append3(
 async fn append_lossy_one(
     log: &RpcClient<LogReq, LogResp>,
     idx: usize,
+    generation: Gen,
     prev: Version,
     v: Version,
     slices: Vec<TxnSlice>,
 ) -> Result<(), ProxyError> {
-    match log.call(&append_req(prev, v, slices), RPC_TIMEOUT).await {
+    match log
+        .call(&append_req(generation, prev, v, slices), RPC_TIMEOUT)
+        .await
+    {
         Ok(LogResp::Ack { .. }) => return Ok(()),
         Ok(resp) => return Err(log_err(idx, resp)),
         Err(_) => {}
     }
     let mut attempt = 0;
     loop {
-        let empty = append_req(prev, v, Vec::new());
+        let empty = append_req(generation, prev, v, Vec::new());
         match log.call(&empty, RPC_TIMEOUT).await {
             Ok(LogResp::Ack { .. } | LogResp::Conflict) => return Ok(()),
             Ok(resp) => return Err(log_err(idx, resp)),
@@ -240,11 +252,21 @@ async fn append_lossy_one(
 
 async fn append_lossy(
     logs: &[RpcClient<LogReq, LogResp>; 3],
+    generation: Gen,
     prev: Version,
     v: Version,
     slices: &[TxnSlice],
 ) -> Result<(), ProxyError> {
-    let one = |i: usize| Box::pin(append_lossy_one(&logs[i], i, prev, v, slices.to_vec()));
+    let one = |i: usize| {
+        Box::pin(append_lossy_one(
+            &logs[i],
+            i,
+            generation,
+            prev,
+            v,
+            slices.to_vec(),
+        ))
+    };
     let ((a, b), c) = join(join(one(0), one(1)), one(2)).await;
     a.and(b).and(c)
 }
@@ -266,12 +288,24 @@ fn take(r: Req, commits: &mut Vec<Job>, grvs: &mut Vec<oneshot::Sender<PxResp>>)
 
 async fn core(
     mut rx: mpsc::Receiver<Req>,
-    seq: Addr,
-    resolver: Addr,
-    logs: [Addr; 3],
+    p: Params,
+    open: Option<oneshot::Receiver<()>>,
     committed: Rc<Cell<Version>>,
     bugs: BugFlags,
 ) -> Result<(), ProxyError> {
+    let Params {
+        generation,
+        seq,
+        resolver,
+        logs,
+        ..
+    } = p;
+    if let Some(open) = open
+        && open.await.is_err()
+    {
+        // `run` đã thoát (kênh mở bị bỏ): không còn ai chờ.
+        return Ok(());
+    }
     let seq = RpcClient::<SeqReq, SeqResp>::new(seq);
     let resolver = RpcClient::<RsReq, RsResp>::new(resolver);
     let logs = logs.map(RpcClient::<LogReq, LogResp>::new);
@@ -364,9 +398,9 @@ async fn core(
         kcv_sent = prev;
         if bugs.k5 {
             ack(replies);
-            append_lossy(&logs, prev, v, &slices).await?;
+            append_lossy(&logs, generation, prev, v, &slices).await?;
         } else {
-            let req = append_req(prev, v, slices);
+            let req = append_req(generation, prev, v, slices);
             let mut replies = Some(replies);
             let need = if bugs.d13 { 2 } else { 3 };
             append3(&logs, &req, need, || {
@@ -399,23 +433,26 @@ async fn submit(tx: &mpsc::Sender<Req>, req: Req, orx: oneshot::Receiver<PxResp>
     }
 }
 
-/// Phục vụ GRV và commit trên `listener`; `seq`, `resolver` và `logs` là địa chỉ của sequencer, resolver và ba log. Trả
+/// Phục vụ GRV và commit trên `listener`; `p` mang gen và địa chỉ của sequencer, resolver và ba log. Trả
 /// `Err` khi `core` dừng vì một phản hồi ngoài giao thức (xem `ProxyError`); lúc đó proxy không phục vụ nữa.
-pub async fn run(
-    listener: Listener,
-    seq: Addr,
-    resolver: Addr,
-    logs: [Addr; 3],
-    bugs: BugFlags,
-) -> Result<(), ProxyError> {
+pub async fn run(listener: Listener, p: Params, bugs: BugFlags) -> Result<(), ProxyError> {
     let committed = Rc::new(Cell::new(0));
     let (tx, rx) = mpsc::channel::<Req>(QUEUE);
+    let (open_tx, open_rx) = oneshot::channel();
+    let open_tx = Rc::new(RefCell::new(Some(open_tx)));
     let serving = serve(listener, {
         let committed = Rc::clone(&committed);
         move |q: PxReq| {
             let (tx, committed) = (tx.clone(), Rc::clone(&committed));
+            let open_tx = Rc::clone(&open_tx);
             async move {
                 match q {
+                    PxReq::Open => {
+                        if let Some(o) = open_tx.borrow_mut().take() {
+                            let _ = o.send(());
+                        }
+                        PxResp::Opened
+                    }
                     // K6 (đột biến): GRV từ cache cập nhật trễ. D12 (đột biến): GRV từ cache, không qua append.
                     PxReq::Grv if bugs.k6 || bugs.d12 => PxResp::Grv(committed.get()),
                     PxReq::Grv => {
@@ -442,7 +479,7 @@ pub async fn run(
             }
         }
     });
-    let core = core(rx, seq, resolver, logs, committed, bugs);
+    let core = core(rx, p, (!p.open).then_some(open_rx), committed, bugs);
     match select2(Box::pin(core), Box::pin(serving)).await {
         Either::Left(r) => r,
         Either::Right(()) => Ok(()),

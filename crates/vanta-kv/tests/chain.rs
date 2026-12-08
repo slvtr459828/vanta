@@ -10,17 +10,18 @@ use std::rc::Rc;
 
 use vanta_kv::client::{Client, Error};
 use vanta_kv::msg::{LogReq, LogResp, PxReq, PxResp, RsReq, RsResp, SeqReq, SeqResp};
-use vanta_kv::proxy::{COMMIT_WAIT, HEARTBEAT};
+use vanta_kv::proxy::{COMMIT_WAIT, HEARTBEAT, Params};
 use vanta_kv::resolver::{Resolver, WINDOW};
 use vanta_kv::rpc::{RpcClient, serve};
 use vanta_kv::sequencer::Sequencer;
+use vanta_kv::storage::Source;
 use vanta_kv::types::{Batch, Decision, KeyRange, Mutation, Version};
 use vanta_kv::{BugFlags, RPC_TIMEOUT, log, proxy, resolver, sequencer, storage};
 use vanta_rt::sim::{self, AzId, Cut, Domain, create_machine, spawn_process_on};
 use vanta_rt::sync::oneshot;
 use vanta_rt::{
-    Config, Duration, Listener, MachineId, Port, ProcessId, Runtime, SIM_BACKEND, net, now, sleep,
-    spawn, spawn_in,
+    Addr, Config, Duration, Listener, MachineId, Port, ProcessId, Runtime, SIM_BACKEND, net, now,
+    sleep, spawn, spawn_in,
 };
 
 const P_SEQ: Port = 9001;
@@ -50,6 +51,17 @@ impl Cluster {
 
 /// Mỗi vai trò một machine và một process. `seq_run` và `rs_run` là chương trình của sequencer và resolver (các test
 /// chuỗi dùng bản mất reply).
+/// Tham số proxy gen 1 đã mở (test M1: không có master).
+fn px_params(logs: [Addr; 3], seq: Addr, resolver: Addr) -> Params {
+    Params {
+        generation: 1,
+        seq,
+        resolver,
+        logs,
+        open: true,
+    }
+}
+
 fn boot_with<F, Fut, G, Gut>(seq_run: F, rs_run: G) -> Cluster
 where
     F: FnOnce(Listener) -> Fut + 'static,
@@ -80,9 +92,7 @@ where
     spawn_in(pp, async move {
         proxy::run(
             net::listen(P_PX).expect("listen"),
-            (seq, P_SEQ),
-            (rs, P_RS),
-            addrs,
+            px_params(addrs, (seq, P_SEQ), (rs, P_RS)),
             BugFlags::default(),
         )
         .await
@@ -92,7 +102,10 @@ where
     spawn_in(pt, async move {
         storage::run(
             net::listen(P_ST).expect("listen"),
-            addrs,
+            Source::Fixed {
+                generation: 1,
+                logs: addrs,
+            },
             BugFlags::default(),
         )
         .await
@@ -733,9 +746,7 @@ fn proxy_exits_with_a_typed_error_when_a_log_answers_wrong_gen() {
         spawn_in(p(px), async move {
             let r = proxy::run(
                 net::listen(P_PX).expect("listen"),
-                (seq, P_SEQ),
-                (rs, P_RS),
-                logs,
+                px_params(logs, (seq, P_SEQ), (rs, P_RS)),
                 BugFlags::default(),
             )
             .await;
@@ -770,7 +781,10 @@ fn storage_exits_with_a_typed_error_when_a_log_answers_locked() {
         spawn_in(spawn_process_on(st).expect("up"), async move {
             let r = storage::run(
                 net::listen(P_ST).expect("listen"),
-                logs,
+                Source::Fixed {
+                    generation: 1,
+                    logs,
+                },
                 BugFlags::default(),
             )
             .await;
