@@ -249,22 +249,52 @@ impl Fleet {
                 .rev()
                 .find(|r| r.pid == *pid)
                 .copied();
-            if let Some(row) = row
-                && restart(*pid).is_ok()
-            {
-                worker::spawn_role(
-                    &self.env,
-                    *pid,
-                    row.addr,
-                    Role::Log,
-                    row.generation,
-                    0,
-                    Vec::new(),
-                    true,
-                );
+            if let Some(row) = row {
+                self.respawn_log(&row);
             }
             false
         });
+    }
+
+    /// Giữ log đã chết `pid` khỏi `revive_logs` trong lúc chaos sửa đĩa của nó; `release_log` dựng lại.
+    pub(crate) fn hold_log(&self, pid: ProcessId) {
+        self.log_down
+            .borrow_mut()
+            .push((pid, now() + Duration::from_secs(3600)));
+    }
+
+    pub(crate) fn release_log(&self, pid: ProcessId) {
+        self.log_down.borrow_mut().retain(|(p, _)| *p != pid);
+        if let Some(row) = self.row_of(pid) {
+            self.respawn_log(&row);
+        }
+    }
+
+    /// Dòng sổ vai trò của process `pid`.
+    pub(crate) fn row_of(&self, pid: ProcessId) -> Option<Row> {
+        self.env
+            .roster
+            .borrow()
+            .iter()
+            .rev()
+            .find(|r| r.pid == pid)
+            .copied()
+    }
+
+    /// Dựng lại tại chỗ log vừa chết (từ đĩa; process log không tự về).
+    pub(crate) fn respawn_log(&self, row: &Row) {
+        if restart(row.pid).is_ok() {
+            worker::spawn_role(
+                &self.env,
+                row.pid,
+                row.addr,
+                Role::Log,
+                row.generation,
+                0,
+                Vec::new(),
+                true,
+            );
+        }
     }
 
     /// Chaos có được crash thêm vai trò lõi (hoặc coordinator) không: tối đa một cái treo cùng lúc.

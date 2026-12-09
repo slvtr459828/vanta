@@ -13,6 +13,7 @@ mod kv_fleet;
 mod kv_harness;
 pub mod kv_random;
 pub mod kv_register;
+mod kv_sched;
 pub mod kv_write_skew;
 pub mod linearizability;
 pub mod log_server;
@@ -24,7 +25,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 54] = [
+pub static WORKLOADS: [Entry; 64] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -69,10 +70,9 @@ pub static WORKLOADS: [Entry; 54] = [
     Entry::of::<kv_random::KvRandom<{ kv_random::K3 }>>(false),
     // Đường transaction M1, phase 06: ngân hàng (chuyển tiền, kiểm toán, churn để `expire` chạy, transaction ngủ để có `TooOld`).
     Entry::of::<kv_bank::KvBank<{ kv_bank::OK }>>(true),
-    // Catalog bug M1 phase 06b (fixture CỐ Ý fail, không golden): K2/K6/K8/K9/C1 trên `kv-random`, K7/K10 trên `kv-bank`.
+    // Catalog bug M1 phase 06b (fixture CỐ Ý fail, không golden): K2/K6/K9/C1 trên `kv-random` (K8 đã chuyển xuống `log-server-k8`), K7/K10 trên `kv-bank`.
     Entry::of::<kv_random::KvRandom<{ kv_random::K2 }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::K6 }>>(false),
-    Entry::of::<kv_random::KvRandom<{ kv_random::K8 }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::K9 }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::C1 }>>(false),
     Entry::of::<kv_bank::KvBank<{ kv_bank::K7 }>>(false),
@@ -92,6 +92,19 @@ pub static WORKLOADS: [Entry; 54] = [
     Entry::of::<kv_random::KvRandom<{ kv_random::D13 }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::D6 }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::D12 }>>(false),
+    // Mutant M2a phase 05b (fixture CỐ Ý fail, không golden): D5, D7, D8, D9, D10, D11, D14 trên `kv-random`.
+    Entry::of::<kv_random::KvRandom<{ kv_random::D5 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D7 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D8 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D9 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D10 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D11 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D14 }>>(false),
+    // Đối chứng của lịch tường minh (cùng lịch, không đột biến): phải sạch.
+    Entry::of::<kv_random::KvRandom<{ kv_random::D5_CTL }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D8_CTL }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D10_CTL }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D11_CTL }>>(false),
     // Coordinator quorum register chạy riêng (M2a phase 04, gate A2): bản đúng (golden) và ba đột biến D1/D2/D3 (fixture
     // CỐ Ý fail, không golden).
     Entry::of::<coord_register::CoordRegister<{ coord_register::OK }>>(true),

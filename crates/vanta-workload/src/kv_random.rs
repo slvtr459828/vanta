@@ -13,7 +13,6 @@
 //! - `K3` (`kv-k3`): client mở sai biên read range của `get_range` bị `limit` cắt, thiếu key cuối (`BugFlags::k3`);
 //! - `K2` (`kv-k2`): resolver không xét xung đột trong cùng batch (`BugFlags::k2`);
 //! - `K6` (`kv-k6`): GRV trả `committed_version` cũ, cache cập nhật trễ (`BugFlags::k6`);
-//! - `K8` (`kv-k8`): log bỏ kiểm `prev_version` và khử trùng (`BugFlags::k8`);
 //! - `K9` (`kv-k9`): storage sau restart phục vụ đọc trước khi kéo lại từ log (`BugFlags::k9`);
 //! - `D13`/`D6`/`D12` (`kv-d13`, `kv-d6`, `kv-d12`): mutant của M2a, chỉ gài cờ ở phase 03 (xem `BugFlags`); chưa bắt được
 //!   khi chưa có recovery.
@@ -29,6 +28,7 @@ use crate::history::{Op, Outcome, Recorder};
 use crate::kv_harness::{
     History, Scenario, abort, begin, below, check_kv, commit_marked, run_kv, stats,
 };
+use crate::kv_sched::Sched;
 use crate::witness;
 
 const KEYS: u64 = 16;
@@ -41,7 +41,6 @@ pub const K1: u8 = 4;
 pub const K3: u8 = 5;
 pub const K2: u8 = 6;
 pub const K6: u8 = 7;
-pub const K8: u8 = 8;
 pub const K9: u8 = 9;
 pub const C1: u8 = 10;
 /// Bug giữ kín (phase 06c), xem `docs/bug-catalog.md` mục "Bug giữ kín".
@@ -51,6 +50,20 @@ pub const H3: u8 = 11;
 pub const D13: u8 = 12;
 pub const D6: u8 = 13;
 pub const D12: u8 = 14;
+/// Mutant của M2a phase 05b: D5 (khoá log không bền), D7 (dùng lại segment gen cũ), D8 (`RV` tính cả log nghi ngờ), D9 (`RV = max`),
+/// D10 (proxy mở trước `write`), D11 (resolver mới không `TooOld`), D14 (chép lịch sử bỏ batch cuối).
+pub const D5: u8 = 15;
+pub const D7: u8 = 16;
+pub const D8: u8 = 17;
+pub const D9: u8 = 18;
+pub const D10: u8 = 19;
+pub const D11: u8 = 20;
+pub const D14: u8 = 21;
+/// Đối chứng của bốn lịch tường minh (`kv_sched`): cùng lịch với D5/D8/D10/D11 nhưng KHÔNG đột biến; phải sạch.
+pub const D5_CTL: u8 = 22;
+pub const D8_CTL: u8 = 23;
+pub const D10_CTL: u8 = 24;
+pub const D11_CTL: u8 = 25;
 
 /// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
 pub struct KvRandom<const BUG: u8>;
@@ -111,6 +124,13 @@ async fn run_ops(
 
 impl<const BUG: u8> Scenario for KvRandom<BUG> {
     type State = ();
+    const SCHED: Sched = match BUG {
+        D5 | D5_CTL => Sched::LockedLogsRestart,
+        D8 | D8_CTL => Sched::LogRot,
+        D10 | D10_CTL => Sched::HalfWrite,
+        D11 | D11_CTL => Sched::StaleCommit,
+        _ => Sched::None,
+    };
 
     async fn txn(rec: &Recorder, _: &(), cl: &Client, cid: u8) -> bool {
         let Some((id, idx, mut t)) = begin(rec, cl, cid).await else {
@@ -139,13 +159,23 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         K3 => "kv-k3",
         K2 => "kv-k2",
         K6 => "kv-k6",
-        K8 => "kv-k8",
         K9 => "kv-k9",
         C1 => "kv-c1",
         H3 => "hidden-3",
         D13 => "kv-d13",
         D6 => "kv-d6",
         D12 => "kv-d12",
+        D5 => "kv-d5",
+        D7 => "kv-d7",
+        D8 => "kv-d8",
+        D9 => "kv-d9",
+        D10 => "kv-d10",
+        D11 => "kv-d11",
+        D14 => "kv-d14",
+        D5_CTL => "kv-d5-ctl",
+        D8_CTL => "kv-d8-ctl",
+        D10_CTL => "kv-d10-ctl",
+        D11_CTL => "kv-d11-ctl",
         _ => "kv-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
@@ -162,13 +192,19 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             no_resolver: BUG == NORESOLVER,
             k2: BUG == K2,
             k6: BUG == K6,
-            k8: BUG == K8,
             k9: BUG == K9,
             c1: BUG == C1,
             h3: BUG == H3,
             d13: BUG == D13,
             d6: BUG == D6,
             d12: BUG == D12,
+            d5: BUG == D5,
+            d7: BUG == D7,
+            d8: BUG == D8,
+            d9: BUG == D9,
+            d10: BUG == D10,
+            d11: BUG == D11,
+            d14: BUG == D14,
             ..BugFlags::default()
         };
         run_kv::<Self>(ctx, bugs).await
@@ -238,7 +274,7 @@ mod tests {
         }
         let mut in_log = 0;
         for seed in 0..8 {
-            let (txns, fin) = run(seed, async move {
+            let (txns, gens, fin) = run(seed, async move {
                 let c = cluster().await;
                 let core = c.fleet.stable_core().expect("gen khoẻ sau boot");
                 let (pxm, logm) = (core.proxy.0, core.logs[1].0);
@@ -250,11 +286,11 @@ mod tests {
                 sleep(Duration::from_millis(350)).await;
                 sim::heal(Domain::Machine(pxm), Domain::Machine(logm)).expect("root");
                 let fin = heal(Rc::clone(&c), Rc::new(Cell::new(""))).await;
-                (c.rec.snapshot(), fin)
+                (c.rec.snapshot(), c.fleet.probe().chosen(), fin)
             });
             assert!(fin.storage_ok, "seed {seed}: storage restart lost data");
             assert_eq!(
-                witness::check(&txns, &fin.log),
+                witness::check(&txns, &gens, &fin.log),
                 Verdict::Pass,
                 "seed {seed}"
             );
@@ -276,7 +312,7 @@ mod tests {
         }
         let mut dead_mid_txn = 0;
         for seed in 0..12 {
-            let (txns, crashed_at, fin) = run(seed, async move {
+            let (txns, gens, crashed_at, fin) = run(seed, async move {
                 let c = cluster().await;
                 sleep(Duration::from_millis(137)).await;
                 let crashed_at = now().as_nanos();
@@ -286,10 +322,10 @@ mod tests {
                 }
                 sleep(Duration::from_millis(200)).await;
                 let fin = heal(Rc::clone(&c), Rc::new(Cell::new(""))).await;
-                (c.rec.snapshot(), crashed_at, fin)
+                (c.rec.snapshot(), c.fleet.probe().chosen(), crashed_at, fin)
             });
             assert_eq!(
-                witness::check(&txns, &fin.log),
+                witness::check(&txns, &gens, &fin.log),
                 Verdict::Pass,
                 "seed {seed}"
             );
@@ -357,6 +393,7 @@ mod tests {
     fn heal_timeout_is_a_liveness_violation_naming_the_stuck_step() {
         let h = History {
             txns: Vec::new(),
+            gens: Vec::new(),
             fin: None,
             expires: 0,
             rec: Vec::new(),

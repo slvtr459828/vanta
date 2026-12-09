@@ -230,7 +230,7 @@ impl<const BUG: u8> Workload for KvBank<BUG> {
     }
 
     fn check(h: &History) -> Verdict {
-        check_kv(h, |txns, log| match witness::check(txns, log) {
+        check_kv(h, |txns, gens, log| match witness::check(txns, gens, log) {
             Verdict::Pass => {
                 bank(txns, log).map_or_else(Verdict::SafetyViolation, |()| Verdict::Pass)
             }

@@ -169,8 +169,8 @@ impl Workload for KvRegister {
     }
 
     fn check(h: &History) -> Verdict {
-        check_kv(h, |txns, log| {
-            combine(witness::check(txns, log), registers(txns))
+        check_kv(h, |txns, gens, log| {
+            combine(witness::check(txns, gens, log), registers(txns))
         })
     }
 

@@ -34,6 +34,7 @@ use std::rc::Rc;
 
 use vanta_kv::client::{Client, Error, Transaction};
 use vanta_kv::core_state::CoreState;
+use vanta_kv::master::GenRecord;
 use vanta_kv::msg::{LogReq, LogResp, PxReq, PxResp};
 use vanta_kv::rpc::RpcClient;
 use vanta_kv::types::{Batch, Gen, Mutation, Version};
@@ -51,6 +52,7 @@ use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, swarm};
 
 use crate::history::{Op, Outcome, Recorder, Txn, feed_log};
 use crate::kv_fleet::{Fleet, kicker};
+use crate::kv_sched::{self, Sched};
 use crate::witness::{BARRIER_KEY, MARKER, PRELOAD_PREFIX};
 pub(crate) const CLIENTS: u8 = 3;
 
@@ -84,6 +86,9 @@ pub(crate) trait Scenario: 'static {
 
     /// Chạy một transaction (từ `invoke` tới `finish`); `true` nếu nó `Committed`.
     async fn txn(rec: &Recorder, state: &Self::State, cl: &Client, cid: u8) -> bool;
+
+    /// Lịch chaos tường minh của fixture (`kv_sched`); bản đúng không có.
+    const SCHED: Sched = Sched::None;
 }
 
 /// Mở transaction trong history: `invoke` trước RPC đầu, `rv` ngay sau GRV. `None` = GRV lỗi (đã ghi `Aborted`).
@@ -241,14 +246,20 @@ impl<S: Scenario> Cluster<S> {
         Client::discovering(self.fleet.coords)
     }
 
+    /// `cid` chưa dùng (marker và history không bao giờ trùng).
+    pub(crate) fn fresh_cid(&self) -> u8 {
+        let cid = self.live.next_cid.get();
+        self.live
+            .next_cid
+            .set(cid.checked_add(1).expect("quá 255 client trong một seed"));
+        cid
+    }
+
     /// Dựng lại client vừa crash với `cid` mới (marker và history không trùng client cũ).
     pub(crate) fn revive_client(self: &Rc<Self>, pid: ProcessId) {
         let _ = restart(pid);
         if let Some(slot) = self.clients.iter().position(|c| *c == pid) {
-            let cid = self.live.next_cid.get();
-            self.live
-                .next_cid
-                .set(cid.checked_add(1).expect("quá 255 client trong một seed"));
+            let cid = self.fresh_cid();
             spawn_in(pid, client_loop(Rc::clone(self), slot, cid)).expect("alive");
         }
     }
@@ -495,6 +506,9 @@ pub(crate) async fn heal<S: Scenario>(c: Rc<Cluster<S>>, stage: Rc<Cell<&'static
 
 pub struct History {
     pub(crate) txns: Vec<Txn>,
+    /// Các gen đã chốt (sự kiện `write` ok của master, `Probe::chosen`): cho mục (d) của witness. Không vào digest: gen và
+    /// lịch kích đã nằm trong `txns` (outcome, `rv`, `cv`) và log, nên digest bản đúng không đổi.
+    pub(crate) gens: Vec<GenRecord>,
     /// `None` nếu heal quá hạn; khi đó `stuck` nói kẹt ở bước nào.
     pub(crate) fin: Option<Fin>,
     pub(crate) stuck: Option<String>,
@@ -599,6 +613,10 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         chaos(cc, faults, end).await;
         let _ = done_tx.send(());
     });
+    if S::SCHED != Sched::None && ctx.faults.crash_process_every.as_nanos() > 0 {
+        let (cc, faults) = (Rc::clone(&c), ctx.faults);
+        let _ = spawn(kv_sched::run(cc, faults, end));
+    }
     let (done2_tx, done2_rx) = oneshot::channel();
     let (cc, faults) = (Rc::clone(&c), ctx.faults);
     let _ = spawn(async move {
@@ -629,6 +647,7 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
     });
     History {
         txns: c.rec.snapshot(),
+        gens: c.fleet.probe().chosen(),
         fin,
         stuck,
         expires: c.fleet.env.expires.get(),
@@ -638,7 +657,10 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
 
 /// Phần `check` chung: liveness của heal, log tới barrier, storage phục vụ đúng barrier; rồi `f(txns, log)` là phần riêng
 /// của workload (witness cộng bất biến của nó).
-pub(crate) fn check_kv(h: &History, f: impl FnOnce(&[Txn], &[Batch]) -> Verdict) -> Verdict {
+pub(crate) fn check_kv(
+    h: &History,
+    f: impl FnOnce(&[Txn], &[GenRecord], &[Batch]) -> Verdict,
+) -> Verdict {
     let Some(fin) = &h.fin else {
         return Verdict::LivenessViolation(
             h.stuck
@@ -655,7 +677,7 @@ pub(crate) fn check_kv(h: &History, f: impl FnOnce(&[Txn], &[Batch]) -> Verdict)
             "storage, caught up with the proxy, does not serve the barrier write".into(),
         );
     }
-    f(&h.txns, &fin.log)
+    f(&h.txns, &h.gens, &fin.log)
 }
 
 /// `Workload::stats` chung: cơ cấu outcome của mọi transaction, số lần `expire` của resolver và số đo recovery.

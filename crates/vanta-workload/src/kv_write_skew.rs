@@ -168,7 +168,7 @@ impl Workload for KvWriteSkew {
     }
 
     fn check(h: &History) -> Verdict {
-        check_kv(h, |txns, log| match witness::check(txns, log) {
+        check_kv(h, |txns, gens, log| match witness::check(txns, gens, log) {
             Verdict::Pass => {
                 skew(txns, log).map_or_else(Verdict::SafetyViolation, |()| Verdict::Pass)
             }

@@ -11,16 +11,6 @@ fn run(name: &str, seed: u64) -> SeedReport {
     (find(name).expect("registered").run)(seed, &Opts::default())
 }
 
-/// Như `run` nhưng panic của một seed (K8: storage từ chối batch trùng) thành `Err(thông điệp)` thay vì kéo test chết.
-fn try_run(name: &str, seed: u64) -> Result<SeedReport, String> {
-    catch_unwind(AssertUnwindSafe(|| run(name, seed))).map_err(|p| {
-        p.downcast_ref::<String>()
-            .cloned()
-            .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-            .unwrap_or_default()
-    })
-}
-
 #[test]
 fn correct_kv_random_is_clean() {
     if !SIM_BACKEND {
@@ -70,9 +60,6 @@ fn kv_bank_reaches_resolver_expire_and_too_old() {
     }
 }
 
-/// K7 (resolver không trả `TooOld`) vắng khỏi bảng: phase 05a tạm bỏ kiểm tuổi của `too_old` ở witness (recovery làm tuổi
-/// của read version không còn đo được như M1), nên 300 seed không bắt được K7. Phase 05b siết lại checker và đưa K7 về.
-/// Số đo của 05a (300 seed, harness có recovery); số 10^4 seed của M1 ở docs/bug-catalog.md là trước recovery.
 /// (workload, seed fail thấp nhất). Nếu fixture thôi bị bắt ở seed đó thì test đỏ: một thay đổi sim, fault,
 /// workload hay checker đã đổi tần suất bắt và cần đo lại.
 const BUGS: [(&str, u64); 10] = [
@@ -114,21 +101,70 @@ fn each_mutant_is_caught_by_the_witness_and_repro_is_identical() {
     }
 }
 
-/// K8 lộ qua hai đường: storage từ chối batch trùng ở cuối log (panic) hoặc witness thấy log không tăng nghiêm
-/// ngặt. Cả hai đều là fail: seed 0 và 1 panic, seed 16 là seed safety đầu tiên.
+/// Như `run` nhưng panic của một seed (D7/D9: master assert khi log trả `WrongGen`) thành `Err(thông điệp)`.
+fn try_run(name: &str, seed: u64) -> Result<SeedReport, String> {
+    catch_unwind(AssertUnwindSafe(|| run(name, seed))).map_err(|p| {
+        p.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    })
+}
+
+/// Fixture M2a (phase 05b) và K7 (về bảng sau khi checker đo lại tuổi `too_old` theo `WINDOW`): (workload, seed fail thấp
+/// nhất ở dải đã đo). K7 p thấp (2/10^4) nên bảng này KHÔNG quét các seed nhỏ hơn như `BUGS`; test chỉ khẳng định seed đó đỏ
+/// (verdict hoặc panic) và repro cho đúng kết quả cũ. D5/D8/D10/D11 chạy lịch chaos tường minh (`kv_sched`).
+const M2A_BUGS: [(&str, u64); 11] = [
+    ("kv-k7", 6188),
+    ("kv-d5", 2),
+    ("kv-d6", 16),
+    ("kv-d7", 1),
+    ("kv-d8", 1),
+    ("kv-d9", 0),
+    ("kv-d10", 48),
+    ("kv-d11", 1),
+    ("kv-d12", 2),
+    ("kv-d13", 2),
+    ("kv-d14", 18),
+];
+
 #[test]
-fn k8_is_caught_by_the_storage_assert_or_the_witness() {
+fn m2a_mutants_fail_at_their_first_seed_and_repro_is_identical() {
     if !SIM_BACKEND {
         return;
     }
-    let msg = try_run("kv-k8", 1).expect_err("seed 1 panics");
-    assert!(msg.contains("không lớn hơn applied"), "{msg}");
-    assert_eq!(try_run("kv-k8", 1).expect_err("repro"), msg);
-    let (a, b) = (run("kv-k8", 16), run("kv-k8", 16));
-    assert!(
-        a.verdict.message().contains("not strictly increasing"),
-        "{:?}",
-        a.verdict
-    );
-    assert_eq!((a.verdict, a.digest), (b.verdict, b.digest));
+    for (name, seed) in M2A_BUGS {
+        let a = try_run(name, seed);
+        let b = try_run(name, seed);
+        match (&a, &b) {
+            (Ok(x), Ok(y)) => {
+                assert!(!x.verdict.is_pass(), "{name} seed {seed} qua");
+                assert_eq!((&x.verdict, x.digest), (&y.verdict, y.digest), "{name}");
+            }
+            (Err(x), Err(y)) => assert_eq!(x, y, "{name}"),
+            _ => panic!("{name} seed {seed}: hai lần chạy khác loại kết quả"),
+        }
+    }
+}
+
+/// Mỗi lịch tường minh có workload đối chứng (cùng lịch, KHÔNG đột biến) phải sạch: bản đúng chịu được chính lịch đó.
+#[test]
+fn explicit_schedules_are_clean_on_the_correct_system() {
+    if !SIM_BACKEND {
+        return;
+    }
+    for name in ["kv-d5-ctl", "kv-d8-ctl", "kv-d10-ctl", "kv-d11-ctl"] {
+        for seed in 0..20 {
+            assert_eq!(run(name, seed).verdict, Verdict::Pass, "{name} seed {seed}");
+        }
+    }
+}
+
+/// Lịch `StaleCommit` phải thực sự chạm nhánh `too_old` theo thế hệ của witness: bản đúng từ chối commit thô bằng `TooOld`.
+#[test]
+fn stale_commit_schedule_reaches_the_generation_too_old_path() {
+    if !SIM_BACKEND {
+        return;
+    }
+    assert!(total("kv-d11-ctl", 0, 20, "aborted_too_old") > 0);
 }
