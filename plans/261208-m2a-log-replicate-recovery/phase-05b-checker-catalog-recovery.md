@@ -5,7 +5,7 @@
   `docs/bug-catalog.md`.
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 1.5w
+- Ưu tiên: P1 · Trạng thái: Code xong, cổng 10⁶ chờ CI · Effort: 1.5w
 - Siết checker lại sau khi 05a nới, rồi chứng minh checker bắt mọi lỗ hổng red team tìm ra.
 
 ## Requirements
@@ -28,3 +28,14 @@
 
 ## KHÔNG làm
 - Bug của failure detector (D16, phase 06a), ablation D8 dưới mất AZ (phase 06b).
+
+## Kết quả (2026-12-09, đo cục bộ; số đầy đủ ở `docs/bug-catalog.md` "Số đo phase 05b")
+- Checker R6: `History.gens` lấy từ `Probe::chosen()` (master ghi sau `write(g)` ok); witness mục (d): `too_old` chỉ khi vượt `WINDOW` hoặc `rv < RV` của gen đã chốt
+  trước response; commit ở gen `g'` phải có `rv >= RV(g')`. Phần nới của 05a đã gỡ. K7 về bảng test (`M2A_BUGS`).
+- 4 workload gate (`kv-random`, `kv-bank`, `kv-write-skew`, `kv-register`) × 10⁴ seed sạch cục bộ; 10⁶ chạy ở CI (không chạy cục bộ).
+- D5-D14 + K7 đều bắt ≤ 10⁴ seed (p: D5 32%, D6 4,25%, D7 57%, D8 44%, D9 33%, D10 0,81%, D11 46%, D12 78%, D13 5,2%, D14 23%, K7 0,02%). D5/D8/D10/D11 cần lịch tường
+  minh (`kv_sched.rs`; ở lịch thường D5 1/2000, D8/D10/D11 0/2000), có workload đối chứng `kv-dN-ctl` sạch 3000 seed.
+- Quyết định K8: xoá fixture `kv-k8` khỏi `kv-random` (trùng `log-server-k8` và D17; chỉ bị bắt bằng assert storage); giữ cờ cho `log-server-k8`.
+- Checker sau `Lock`: không thêm kiểm; commit đã ack bị recovery bỏ thành `Committed` không có trong log cuối, `match_log` đã bắt.
+- Digest bản đúng không đổi (`vsim golden` 220, epoch 14): **`SEED_EPOCH` giữ 14**, không dời số 06b. `golden/allocs.txt` đổi có chủ ý.
+- `scripts/ci.sh`: thêm `VANTA_SKIP_QEMU=1` bỏ bước qemu (mặc định vẫn chạy).

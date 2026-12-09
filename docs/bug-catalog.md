@@ -395,3 +395,77 @@ oracle không còn miễn (a)/(b1) trong seed có bit flip, seed 4534 sạch. Gi
 Chi phí (`vsim run -j 8`, bản đúng, 10^4 seed, fault bật): ms/seed median 34,6, p95 100,7, max 224,6 (trước hai-sync-mỗi-ghi: 35 / 98 / 263; sim thời gian ảo nên hai `sync` thêm gần như không đổi chi phí thật); fault tắt (10^3 seed) median 84 (không có crash máy cắt ngắn
 ứng viên); `heal_max` 123 ms với `T` = 10 x `HEAL_BASE` (40 ms) = 400 ms. `HEAL_BASE` cao hơn số đo không lỗi (6 ms) vì phải phủ lần coordinator khởi động lại
 ngay trước heal: nó chờ `ZOMBIE_QUIESCE` 60 ms. Tăng `golden/allocs.txt` của 4 workload kv (byte, không phải số alloc): `BugFlags` thêm 3 cờ nằm trong future của mọi vai trò.
+
+### Số đo phase 05b: checker R6 và mutant recovery D5-D14 (gate A3, phần catalog)
+
+`vsim run --workload <tên> --seeds 0..N --liveness-k 3 -j 4`, fault bật (swarm mặc định), build sim release. Máy dùng chung, tải nặng: số ms/seed chỉ để tham khảo.
+Cờ `d5`/`d7`..`d11`/`d14` trong `BugFlags` (`crates/vanta-kv/src/lib.rs`, mặc định tắt, runtime); D6/D12/D13 đã gài từ phase 03.
+
+**Checker.** History có `gens: Vec<GenRecord { generation, rv, at_ns }>` lấy từ `Probe::chosen()` của master, ghi ngay sau `write(g)` thành công (không phải harness đọc
+register). Witness thêm mục (d) trong `crates/vanta-workload/src/witness.rs`: `too_old` chỉ hợp lệ khi `rv` cũ hơn `WINDOW` (5 s) lúc trả lời, hoặc khi có gen đã chốt
+(`at_ns <= response`) với `RV` lớn hơn `rv`; và transaction commit ở gen `g'` (gen lớn nhất có `RV < cv`) phải có `rv >= RV(g')`. Phần nới của 05a đã gỡ.
+Bản đúng, 10^4 seed mỗi workload: `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register` đều **sạch 10000/10000** (`--liveness-k 3`).
+
+**Lịch chaos tường minh (`crates/vanta-workload/src/kv_sched.rs`).** Chọn bằng `Scenario::SCHED`, chỉ chạy ở fixture D5/D8/D10/D11 (và workload đối chứng `kv-dN-ctl`: cùng lịch,
+KHÔNG đột biến); `kv-random` bản đúng không đổi một byte. Ở lịch ngẫu nhiên thường (không lịch) D5 lộ 1/2000 seed và D8/D10/D11 lộ 0/2000, nên cần lịch:
+- D5 `LockedLogsRestart`: master gen kế qua bước 2 thì crash cả ba log của gen chốt rồi dựng lại; proxy gen cũ gửi lại `Append`, D5 quên khoá và ack 3/3.
+- D8 `LogRot`: crash proxy và một log, ghi 32 byte rác giữa file log (bit rot vào bản ghi đã ack, thay "crash máy lên log" vì crash máy tắt ở M2a), dựng lại log. Chỉ rot khi không
+  có recovery nào đang chạy (rot sau khi master đã khoá log là hỏng ngoài mô hình).
+- D10 `HalfWrite`: master vào bước 5-6 bị cắt khỏi 2/3 coordinator (`write(g)` chỉ tới một), một `Commit` thô tới proxy chưa chốt, rồi master crash và coordinator giữ `write(g)` bị cô lập 400 ms. Tiêu chí bắt: mất commit đã ack.
+- D11 `StaleCommit`: GRV ở gen cũ rồi `Commit` thô tới proxy gen mới (client thật gắn chặt đường với GRV nên không bao giờ làm vậy).
+Đối chứng 3000 seed: `kv-d5-ctl`, `kv-d8-ctl`, `kv-d10-ctl`, `kv-d11-ctl` đều sạch (3000/3000).
+
+| Bug | N | p | Seed fail thấp nhất | Bắt bằng |
+|---|---|---|---|---|
+| D5 | 10^4 | 32,00% (3200 safety) | 2 | mất commit đã ack: `committed at (cv, idx) but the log has None` (lịch D5) |
+| D6 | 2000 | 4,25% (85 safety) | 16 | đọc thấy phần `> KCV` (`get returned none, expected ...`, `get_range`) |
+| D7 | 2000 | 56,65% (305 liveness + 828 panic) | 1 (liveness) | master assert `donor trả WrongGen` cho `Fetch` / `InitSegment`; heal không xong |
+| D8 | 2000 | 43,90% (878 safety) | 1 | mất commit đã ack (lịch D8) |
+| D9 | 2000 | 32,60% (652 panic) | 0 (panic) | master assert `log trả WrongGen cho InitSegment`; không seed nào qua checker |
+| D10 | 10^4 | 0,81% (80 safety + 1 liveness) | 48 | mất commit đã ack (lịch D10) |
+| D11 | 2000 | 46,15% (923 safety) | 1 | witness (d): `read version X is below RV Y of generation g that committed it` |
+| D12 | 2000 | 78,30% (1566 safety) | 2 | real-time: `read version 0 < commit version` (GRV không qua batch append) |
+| D13 | 2000 | 5,20% (104 safety) | 2 | mất commit đã ack (ack 2/3 rồi log chậm bị khoá) |
+| D14 | 2000 | 23,30% (4 safety + 462 panic) | 18 (panic) | master assert sau `copy_history`; 4 seed mất commit đã ack |
+| K7 (`kv-k7`) | 10^4 | 0,02% (2 safety) | 6188 | witness (d): `read version ... is more than WINDOW behind its commit version: the resolver must answer too_old` |
+
+Cả 11 bắt trong ngân sách 10^4; D10 (0,81%) và K7 (0,02%) sát nhất. K7 về bảng `BUGS` của `tests/kv.rs` (bảng riêng `M2A_BUGS`: p quá thấp để quét các seed nhỏ hơn như `BUGS`).
+K7 giảm từ 35/10^4 (M1) xuống 2/10^4: kick recovery cắt ngang phần lớn transaction ngủ (gen đổi thì commit nhận lỗi khác `TooOld`), nên chỉ còn seed nào transaction ngủ
+sống qua cả cửa sổ mà không gặp recovery.
+
+D7, D9, D14 bị bắt chủ yếu bằng assert của chính master (D9 100% là panic; D14 99% panic), không phải bằng checker: hai tầng phòng thủ bên trong (log trả `WrongGen`, `end == RV` sau `Copy`)
+phát hiện trước khi lịch sử có lỗi. Đó là lớp phòng thủ của ADR, tính là bắt; chỉ D14 còn 4 seed qua tới oracle "mất commit". Muốn kiểm riêng oracle của checker cho D7/D9 thì phải gỡ
+assert của master, ngoài phạm vi 05b.
+
+Ablation (số seed đỏ / N; N = 500 cho D7, D8, D9, D11, D12, D14; 1500 cho D5, D6, D10, D13; `--disable-fault`, cột cuối `--faults off`). Cột đầu là `process_crash`.
+
+| Bug | `process_crash` | `latency_tail` | `conn_drop` | `partition_*` | `rechunk` | tắt hết fault |
+|---|---|---|---|---|---|---|
+| D5 | 2/1500 | 504/1500 | 511/1500 | 481/1500 | 486/1500 | 0/1500 |
+| D6 | 36/1500 | 51/1500 | 58/1500 | 56/1500 | 57/1500 | 1/1500 |
+| D7 | 175/500 | 260/500 | 266/500 | 275/500 | 278/500 | 0/500 |
+| D8 | 0/500 | 225/500 | 228/500 | 225/500 | 233/500 | 0/500 |
+| D9 | 109/500 | 132/500 | 168/500 | 163/500 | 173/500 | 6/500 |
+| D10 | 0/1500 | 8/1500 | 12/1500 | 0/1500 | 11/1500 | 0/1500 |
+| D11 | 0/500 | 234/500 | 237/500 | 239/500 | 237/500 | 0/500 |
+| D12 | 345/500 | 367/500 | 386/500 | 400/500 | 396/500 | 193/500 |
+| D13 | 62/1500 | 57/1500 | 67/1500 | 63/1500 | 79/1500 | 0/1500 |
+| D14 | 104/500 | 84/500 | 105/500 | 104/500 | 104/500 | 0/500 |
+
+Đọc bảng (p cơ sở ở bảng trên):
+- `process_crash` là fault chủ yếu của recovery: D5, D8, D10, D11 về ~0 khi tắt nó (lịch tường minh dùng `crash_process`/`crash_core` và chỉ chạy khi `crash_process_every > 0`), D6/D7/D9/D13/D14 giảm 50-90%.
+- D10 cần thêm `partition_*` (lịch cắt master khỏi coordinator): tắt partition thì 0/1500; latency, `conn_drop` và `rechunk` chỉ làm thay đổi nhẹ.
+- D12 là bug duy nhất lộ khi tắt hết fault (193/500 = 38,6%): GRV không qua batch append lộ chỉ bằng độ trễ mạng và recovery do harness kích, không cần fault.
+- D6 lộ 1/1500 khi tắt hết fault: gần như cần crash.
+- Latency, `conn_drop`, `rechunk` không làm giảm D5/D8/D11 (số seed đỏ ~ cơ sở: 504/1500 so với 32% cơ sở của D5 là nhiễu giữa các N khác nhau).
+
+**Cờ tắt không đổi digest bản đúng.** `vsim golden`: 220 digest, epoch 14, không lệch (kể cả sau khi thêm `GenRecord`, `Probe::chosen`, và 7 cờ mới). `vsim determinism` kv-random,
+kv-d8, kv-d10 trên 10^3 seed, hai process: khớp 1000/1000. `golden/allocs.txt` đổi có chủ ý (`BugFlags` thêm 7 cờ: byte; `Probe::chosen`: ~+1 alloc/gen): `vsim allocs --update`.
+`SEED_EPOCH` giữ 14.
+
+**K8 (M1).** Fixture `kv-k8` bị xoá khỏi `kv-random` (và `K8` khỏi `kv_random.rs`, test `k8_is_caught_...`). Lý do: dưới log 3/3 bản mutant `k8` (bỏ `judge` hoàn toàn) làm cùng
+việc với D17 (batch trùng được ghi thêm) cộng thêm bỏ kiểm `Gap`/`Conflict`; nó đã có fixture đúng chỗ là `log-server-k8` (99,96%, phase 02, probe ở log server) và D17 (`log-server-d17`); ở
+`kv-random` nó chỉ bị bắt bằng assert của storage (~2/3 seed panic), không phải oracle của checker. Cờ `BugFlags::k8` giữ lại vì `log-server-k8` dùng nó.
+
+**Checker bỏ qua hỏng sau `Lock` (từ phase 02).** Không cần thêm kiểm. Một commit đã ack mà recovery bỏ (ack sau `Lock`, D5/D8/D10/D13) luôn thành một `Committed(cv, idx)`
+không có trong log cuối: `match_log` đã báo `committed at (cv, idx) but the log has None`; đó chính là tiêu chí bắt của D5, D8, D10 và D13 ở bảng trên (3200 + 878 + 80 + 104 seed). `Txn` không mang gen của commit nên không thể kiểm thêm theo gen; không cần: mất ack đã bị `match_log` bắt.
