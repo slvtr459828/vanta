@@ -202,7 +202,12 @@ impl Resolver {
             return None;
         }
         let oldest = v.saturating_sub(WINDOW);
-        let floor = oldest.max(self.floor);
+        // D11 (đột biến): bỏ sàn RV của gen, chỉ còn cửa sổ.
+        let floor = if self.bugs.d11 {
+            oldest
+        } else {
+            oldest.max(self.floor)
+        };
         // K2 (đột biến): write của transaction đứng trước chỉ vào step map sau khi cả batch đã quyết.
         let mut deferred: Vec<&KeyRange> = Vec::new();
         let decisions: Vec<Decision> = txns

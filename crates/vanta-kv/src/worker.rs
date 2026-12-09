@@ -172,6 +172,7 @@ async fn role_main(
             coords: env.coords,
             workers: env.workers.clone(),
             me: addr,
+            bugs,
         };
         let why = master::run(p, Rc::clone(&env.probe)).await;
         master::exit(&env.probe, generation, why).await;

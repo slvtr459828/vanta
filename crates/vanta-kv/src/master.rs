@@ -22,6 +22,7 @@ use std::rc::Rc;
 use vanta_rt::sync::{Either, mpsc, select2};
 use vanta_rt::{Addr, Duration, MachineId, crash_self, net, now, sleep, spawn};
 
+use crate::BugFlags;
 use crate::RPC_TIMEOUT;
 use crate::coord;
 use crate::core_state::CoreState;
@@ -70,6 +71,15 @@ pub enum GenState {
     Exited(&'static str),
 }
 
+/// Một gen đã chốt: `write(g)` ở register thành công lúc `at_ns` (giờ sim, ghi tại sự kiện master nhận `Ok`, không phải lúc
+/// harness đọc register). Checker dùng để biết `too_old` nào hợp lệ (ADR-0017 R6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GenRecord {
+    pub generation: Gen,
+    pub rv: Version,
+    pub at_ns: u64,
+}
+
 /// Kênh quan sát master -> harness (chung `Rc` giữa các process sim, như `expires` của resolver). Không ảnh hưởng hành vi.
 #[derive(Default)]
 pub struct Probe {
@@ -83,6 +93,9 @@ pub struct Probe {
     pub top_promised: Cell<Gen>,
     gens: RefCell<BTreeMap<Gen, GenState>>,
     confirmed: RefCell<Option<CoreState>>,
+    /// Mọi gen đã `write` thành công, theo thứ tự ghi nhận (gen không nhất thiết tăng: master zombie ghi muộn không bao giờ
+    /// thành công, nên thực tế tăng).
+    chosen: RefCell<Vec<GenRecord>>,
     /// Gen lớn nhất đã `Opened`.
     pub opened_gen: Cell<Gen>,
 }
@@ -95,6 +108,21 @@ impl Probe {
     /// `CoreState` gen lớn nhất đã ghi thành công vào register (chưa chắc đã `Opened`).
     pub fn confirmed(&self) -> Option<CoreState> {
         self.confirmed.borrow().clone()
+    }
+
+    /// Các gen đã chốt (`write` ok) kèm RV và thời điểm.
+    pub fn chosen(&self) -> Vec<GenRecord> {
+        self.chosen.borrow().clone()
+    }
+
+    /// Gen đang chạy recovery (bước `k`), cho lịch chaos tường minh của harness.
+    pub fn running(&self) -> Vec<(Gen, u8)> {
+        let gens = self.gens.borrow();
+        let it = gens.iter().filter_map(|(g, s)| match s {
+            GenState::Running(k) => Some((*g, *k)),
+            _ => None,
+        });
+        it.collect()
     }
 
     fn promised(&self, g: Gen) {
@@ -128,6 +156,8 @@ pub struct Params {
     pub workers: Vec<Addr>,
     /// Địa chỉ của chính master (cũng là sequencer của gen).
     pub me: Addr,
+    /// Cờ đột biến D8, D9, D10, D14 (mặc định tắt).
+    pub bugs: BugFlags,
 }
 
 /// Lý do recovery dừng.
@@ -282,7 +312,10 @@ async fn step2(cx: &Ctx, old: &CoreState) -> Result<Vec<(usize, Version)>, Stop>
             Either::Left(Some((i, res))) => {
                 replied += 1;
                 match res {
-                    LockRes::Ok { end, suspicious } if !suspicious => got.push((i, end)),
+                    // D8 (đột biến): log nghi ngờ cũng tham gia `RV`.
+                    LockRes::Ok { end, suspicious } if !suspicious || cx.p.bugs.d8 => {
+                        got.push((i, end));
+                    }
                     LockRes::Fenced => break Err(Stop::Fenced),
                     LockRes::Ok { .. } | LockRes::Unusable => {}
                 }
@@ -330,6 +363,7 @@ async fn copy_history(
     g: Gen,
     of_gen: Gen,
     rv: Version,
+    d14: bool,
 ) -> Result<bool, Stop> {
     let mut from = 0;
     let mut d = 0;
@@ -359,9 +393,14 @@ async fn copy_history(
                 }
             }
         };
+        let mut batches = batches;
         let last_v = batches.last().map_or(from, |b| b.0);
         let last = last_v >= rv;
         assert!(last || !batches.is_empty(), "donor không đủ lịch sử tới RV");
+        // D14 (đột biến): chunk cuối bỏ batch `RV`.
+        if d14 && last {
+            batches.pop();
+        }
         let req = LogReq::Copy {
             generation: g,
             from,
@@ -372,7 +411,9 @@ async fn copy_history(
             None => return Ok(false),
             Some(LogResp::Ok) if !last => from = last_v,
             Some(LogResp::OkEnd { end }) if last => {
-                assert_eq!(end, rv, "log thay thế chép xong mà end khác RV");
+                if !d14 {
+                    assert_eq!(end, rv, "log thay thế chép xong mà end khác RV");
+                }
                 return Ok(true);
             }
             // Log chết giữa chừng và mất đuôi chưa sync: chép lại từ chỗ nó còn.
@@ -439,7 +480,7 @@ async fn step4(
             Some(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
             Some(other) => panic!("master: log mới trả {other:?} cho InitSegment"),
         }
-        if old.is_some() && !copy_history(&rpc, &donors, g, old_gen, rv).await? {
+        if old.is_some() && !copy_history(&rpc, &donors, g, old_gen, rv, cx.p.bugs.d14).await? {
             continue;
         }
         logs.push(a);
@@ -478,11 +519,11 @@ async fn recover(
     }
     // Không log nào trả lời không nghi ngờ: không có RV an toàn, thoát để harness kích lại (log có thể chỉ chậm).
     let rv = match &old {
-        Some(_) => locked
-            .iter()
-            .map(|(_, e)| *e)
-            .min()
-            .ok_or(Stop::Timeout(3))?,
+        // D9 (đột biến): `max` thay `min`.
+        Some(_) => {
+            let ends = locked.iter().map(|(_, e)| *e);
+            if cx.p.bugs.d9 { ends.max() } else { ends.min() }.ok_or(Stop::Timeout(3))?
+        }
         None => 0,
     };
     if enter(4) {
@@ -525,6 +566,14 @@ async fn recover(
     if enter(6) {
         crash_here().await;
     }
+    // D10 (đột biến): sequencer và proxy mở trước `write(g)`.
+    if cx.p.bugs.d10 {
+        step(7, async {
+            start_sequencer(&core, cx.p.me)?;
+            open_proxy(&core).await
+        })
+        .await?;
+    }
     step(6, async {
         loop {
             match cc.write(g, &core.encode()).await {
@@ -539,6 +588,11 @@ async fn recover(
     })
     .await?;
     *cx.probe.confirmed.borrow_mut() = Some(core.clone());
+    cx.probe.chosen.borrow_mut().push(GenRecord {
+        generation: g,
+        rv,
+        at_ns: now().as_nanos(),
+    });
     Ok(core)
 }
 
@@ -550,7 +604,7 @@ async fn crash_here() {
 
 /// Master của một gen. Trả về lý do thoát (recovery dừng); thành công thì phục vụ sequencer mãi mãi.
 pub async fn run(p: Params, probe: Rc<Probe>) -> &'static str {
-    let (g, die_at, me, coords) = (p.generation, p.die_at, p.me, p.coords);
+    let (g, die_at, me, coords, p_d10) = (p.generation, p.die_at, p.me, p.coords, p.bugs.d10);
     let cc = coord::Client::new(coords);
     let workers = p.workers.iter().map(|a| RpcClient::new(*a)).collect();
     let cx = Ctx {
@@ -568,25 +622,14 @@ pub async fn run(p: Params, probe: Rc<Probe>) -> &'static str {
     if enter(7) {
         crash_here().await;
     }
-    let Ok(listener) = net::listen(me.1) else {
+    if !p_d10 && start_sequencer(&core, me).is_err() {
         return "listen";
-    };
-    let _ = spawn(serve_seq(listener, Sequencer::from(core.rv)));
+    }
     // Bước 8: mở proxy, rồi dọn segment cũ ở log mới (best effort: Retire lỗi chỉ để lại file thừa, không sai gì).
     if enter(8) {
         crash_here().await;
     }
-    let opened = within(STEP_TIMEOUT[7], async {
-        let px = RpcClient::<PxReq, PxResp>::new(core.proxy);
-        loop {
-            match px.call(&PxReq::Open, RPC_TIMEOUT).await {
-                Ok(PxResp::Opened) => return,
-                _ => sleep(RETRY).await,
-            }
-        }
-    })
-    .await;
-    if opened.is_none() {
+    if !p_d10 && step(8, open_proxy(&core)).await.is_err() {
         return "open timeout";
     }
     probe.set(g, GenState::Opened);
@@ -598,6 +641,24 @@ pub async fn run(p: Params, probe: Rc<Probe>) -> &'static str {
             .await;
     }
     std::future::pending().await
+}
+
+/// Bước 7: listen và khởi tạo sequencer (chuỗi version bắt đầu từ RV).
+fn start_sequencer(core: &CoreState, me: Addr) -> Result<(), Stop> {
+    let listener = net::listen(me.1).map_err(|_| Stop::Timeout(7))?;
+    let _ = spawn(serve_seq(listener, Sequencer::from(core.rv)));
+    Ok(())
+}
+
+/// Bước 8: `Open` proxy tới khi nó trả lời (idempotent).
+async fn open_proxy(core: &CoreState) -> Result<(), Stop> {
+    let px = RpcClient::<PxReq, PxResp>::new(core.proxy);
+    loop {
+        match px.call(&PxReq::Open, RPC_TIMEOUT).await {
+            Ok(PxResp::Opened) => return Ok(()),
+            _ => sleep(RETRY).await,
+        }
+    }
 }
 
 /// Dừng process master sau khi `run` trả (recovery bỏ): chết hẳn để harness thấy và kích lại.

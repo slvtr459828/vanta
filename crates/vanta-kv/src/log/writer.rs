@@ -426,7 +426,10 @@ pub(crate) fn lock(sh: &Shared, generation: Gen, of_gen: Gen) -> LogResp {
         };
     }
     if generation > st.locked_gen {
-        if disk::open(&lock_name(generation), true).is_err() || disk::sync_dir().is_err() {
+        // D5 (đột biến): khoá chỉ nằm trong RAM, không có bản ghi bền.
+        if !sh.bugs.d5
+            && (disk::open(&lock_name(generation), true).is_err() || disk::sync_dir().is_err())
+        {
             return LogResp::WrongGen {
                 generation: st.latest(),
             };
@@ -454,11 +457,13 @@ pub(crate) async fn init_segment(
             });
         }
         if let Some(s) = st.segs.get(&generation) {
-            return Ok(if (s.prev_gen, s.prefix_rv) == (prev_gen, prefix_rv) {
-                LogResp::Ok
-            } else {
-                LogResp::Conflict
-            });
+            return Ok(
+                if sh.bugs.d7 || (s.prev_gen, s.prefix_rv) == (prev_gen, prefix_rv) {
+                    LogResp::Ok
+                } else {
+                    LogResp::Conflict
+                },
+            );
         }
         if prev_gen == 0 {
             if prefix_rv != 0 {
@@ -470,6 +475,15 @@ pub(crate) async fn init_segment(
             return Ok(LogResp::WrongGen {
                 generation: st.latest(),
             });
+        }
+        // D7 (đột biến): lấy segment gen trước, cắt tại chỗ về `prefix_rv`, đổi tên thành gen mới (RAM; đĩa giữ nguyên).
+        if sh.bugs.d7 && prev_gen != 0 {
+            drop(st);
+            let mut st = sh.st.borrow_mut();
+            let mut seg = st.segs.remove(&prev_gen).expect("kiểm ở trên");
+            seg.ents.retain(|e| e.v <= prefix_rv);
+            st.segs.insert(generation, seg);
+            return Ok(LogResp::Ok);
         }
         st.inc
     };

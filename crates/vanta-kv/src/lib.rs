@@ -86,6 +86,22 @@ pub struct BugFlags {
     pub d6: bool,
     /// Proxy (D12): GRV trả `committed_version` từ cache, không đi qua append 3/3. Chỉ lộ khi có proxy zombie (phase 05b).
     pub d12: bool,
+    /// Log (D5): `Lock` không ghi bản ghi khoá bền, chỉ nhớ trong RAM: log restart sau khi bị khoá quên khoá và lại nhận `Append`
+    /// của gen cũ (phase 05b).
+    pub d5: bool,
+    /// Log (D7): `InitSegment` dùng lại segment của gen trước, cắt tại chỗ về `prefix_rv` rồi đổi tên thành gen mới, thay vì dựng
+    /// segment riêng nối tiền tố: recovery dở dang (gen mới chưa chốt) làm mất segment gen cũ mà register còn trỏ tới.
+    pub d7: bool,
+    /// Master (D8): `RV = min(end)` tính cả log nghi ngờ (byte sai trong bản ghi đã ack làm `end` của nó thấp): mất commit đã ack.
+    pub d8: bool,
+    /// Master (D9): `RV = max(end)` thay `min`: log ngắn hơn không có `RV`.
+    pub d9: bool,
+    /// Master (D10): mở proxy (và sequencer) TRƯỚC `write(g)` ở register: gen chưa chốt nhận commit.
+    pub d10: bool,
+    /// Resolver (D11): gen mới không trả `TooOld` cho `rv < RV` (bỏ sàn RV, chỉ còn cửa sổ `WINDOW`).
+    pub d11: bool,
+    /// Master (D14): chép lịch sử vào log thay thế bỏ sót batch cuối, và không kiểm `end == RV` sau `Copy`.
+    pub d14: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition
