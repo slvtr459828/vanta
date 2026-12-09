@@ -38,11 +38,14 @@ pub(crate) const REC_LIMITS_MS: [u64; 4] = [0, 50, 200, 800];
 const TICK: Duration = Duration::from_millis(5);
 /// Δ_rec: recovery của một gen không `Opened` sau chừng này thì kích gen mới (chồng lên, không giết master cũ).
 /// Hiệu chỉnh từ `--faults off` (plan.md mục "Quyết định chốt"): phải lớn hơn mọi recovery không lỗi quan sát được.
-pub(crate) const REC_WATCHDOG: Duration = Duration::from_millis(1500);
+pub(crate) const REC_WATCHDOG: Duration = Duration::from_millis(1000);
 /// Xác suất mỗi nhịp (1/N) kích ngẫu nhiên khi mọi thứ khỏe (chỉ trong cửa sổ fault).
-const RANDOM_KICK_ODDS: u64 = 250;
+const RANDOM_KICK_ODDS: u64 = 400;
 /// Xác suất mỗi nhịp (1/N) kích CHỒNG khi một recovery đang chạy (chỉ trong cửa sổ fault).
-const STACK_KICK_ODDS: u64 = 60;
+const STACK_KICK_ODDS: u64 = 150;
+/// Log chết được `revive_logs` dựng lại sau tối đa 200 ms; chờ hơn mức đó mới kích gen mới vì vai trò chết (chết thật thì
+/// chỉ chậm thêm chừng này, không mất liveness).
+const DEAD_GRACE: Duration = Duration::from_millis(300);
 /// Phần trăm master của cửa sổ fault được dặn chết ở một bước ngẫu nhiên.
 const DIE_PCT: u64 = 40;
 
@@ -60,6 +63,8 @@ pub(crate) struct Fleet {
     core_down_since: Cell<Option<Gen>>,
     /// Coordinator vừa bị crash chủ ý: chưa crash thêm vai trò lõi/coordinator trước thời điểm này.
     hold_until: Cell<Instant>,
+    /// Từ lúc nào `CoreState` chốt có vai trò chết (xoá khi đủ sống); kick dead_role chỉ sau `DEAD_GRACE`.
+    dead_since: Cell<Option<Instant>>,
     /// Kicker còn được phép kích ngẫu nhiên và dặn chết (cửa sổ fault); tắt khi heal.
     pub(crate) chaos: Cell<bool>,
     /// Lịch kích cố định của `--faults off`: một lần kích master giữa giai đoạn lỗi để `heal` đo có kèm một recovery.
@@ -127,6 +132,7 @@ impl Fleet {
             inflight: Cell::new(None),
             core_down_since: Cell::new(None),
             hold_until: Cell::new(now()),
+            dead_since: Cell::new(None),
             chaos: Cell::new(false),
             force_kick: Cell::new(false),
             log_down: RefCell::default(),
@@ -360,11 +366,27 @@ impl Fleet {
             }
             return;
         }
-        match self.probe().confirmed() {
+        let confirmed = self.probe().confirmed();
+        // Gen chốt mà master của nó đã thoát (bị gen cao hơn chặn rồi gen đó không chốt được) và không recovery nào đang chạy:
+        // không ai mở gen mới, cluster kẹt vĩnh viễn nếu harness không kích.
+        let finished =
+            |c: &CoreState| matches!(self.probe().state(c.generation), Some(GenState::Exited(_)));
+        if confirmed
+            .as_ref()
+            .is_some_and(|c| self.core_alive(c) && !finished(c))
+        {
+            self.dead_since.set(None);
+        }
+        match confirmed {
             None => self.kick_next().await,
-            Some(core) if !self.core_alive(&core) => {
-                self.counters.borrow_mut().kick_dead_role += 1;
-                self.kick_next().await;
+            Some(core) if !self.core_alive(&core) || finished(&core) => {
+                let since = self.dead_since.get().unwrap_or_else(now);
+                self.dead_since.set(Some(since));
+                if now() - since >= DEAD_GRACE {
+                    self.dead_since.set(None);
+                    self.counters.borrow_mut().kick_dead_role += 1;
+                    self.kick_next().await;
+                }
             }
             Some(_)
                 if self.force_kick.replace(false)

@@ -55,7 +55,7 @@ fn total(name: &str, from: u64, to: u64, stat: &str) -> u64 {
 
 /// Review phase 04: `kv-random` không chạm `expire` và `TooOld`. `kv-bank` phải chạm cả hai (K7 của phase 06b cần): churn làm
 /// step map vượt `EXPIRE_MIN`, transaction "ngủ" lâu hơn `WINDOW` nhận `TooOld`. Từ 05a, kick recovery cắt ngang phần lớn
-/// transaction ngủ (gen đổi thì commit nhận lỗi khác `TooOld`): ~2% seed chạm `TooOld`, nên đo ở dải seed 80..100 (đã đo có
+/// transaction ngủ (gen đổi thì commit nhận lỗi khác `TooOld`): một phần nhỏ seed chạm `TooOld`, nên đo ở dải seed 80..100 (đã đo có
 /// chạm; đổi sim/fault/harness thì có thể phải chọn lại dải).
 #[test]
 fn kv_bank_reaches_resolver_expire_and_too_old() {
@@ -79,13 +79,13 @@ const BUGS: [(&str, u64); 10] = [
     ("kv-noresolver", 0),
     ("kv-k1", 0),
     ("kv-k2", 0),
-    ("kv-k3", 4),
+    ("kv-k3", 7),
     ("kv-k4", 0),
     ("kv-k5", 1),
     ("kv-k6", 0),
-    ("kv-k9", 27),
+    ("kv-k9", 82),
     ("kv-k10", 0),
-    ("kv-c1", 17),
+    ("kv-c1", 23),
 ];
 
 #[test]
@@ -114,8 +114,8 @@ fn each_mutant_is_caught_by_the_witness_and_repro_is_identical() {
     }
 }
 
-/// K8 lộ qua hai đường: storage từ chối batch trùng ở cuối log (panic, ~3% seed sau 05a) hoặc witness thấy log không tăng nghiêm
-/// ngặt (~2%). Cả hai đều là fail: seed 0 và 1 panic, seed 78 là seed safety đầu tiên.
+/// K8 lộ qua hai đường: storage từ chối batch trùng ở cuối log (panic) hoặc witness thấy log không tăng nghiêm
+/// ngặt. Cả hai đều là fail: seed 0 và 1 panic, seed 16 là seed safety đầu tiên.
 #[test]
 fn k8_is_caught_by_the_storage_assert_or_the_witness() {
     if !SIM_BACKEND {
@@ -124,7 +124,7 @@ fn k8_is_caught_by_the_storage_assert_or_the_witness() {
     let msg = try_run("kv-k8", 1).expect_err("seed 1 panics");
     assert!(msg.contains("không lớn hơn applied"), "{msg}");
     assert_eq!(try_run("kv-k8", 1).expect_err("repro"), msg);
-    let (a, b) = (run("kv-k8", 78), run("kv-k8", 78));
+    let (a, b) = (run("kv-k8", 16), run("kv-k8", 16));
     assert!(
         a.verdict.message().contains("not strictly increasing"),
         "{:?}",
