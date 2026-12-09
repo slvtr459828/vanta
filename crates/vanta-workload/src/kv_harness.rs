@@ -384,6 +384,9 @@ async fn chaos<S: Scenario>(c: Rc<Cluster<S>>, f: FaultConfig, end: Instant) {
     }
 }
 
+/// Số lần `Pull` rỗng liên tiếp tới khi dò lại gen của log (heartbeat 100 ms ~ 2 lần; 8 lần ~ 400 ms).
+const STALE_PULLS: u32 = 8;
+
 /// Barrier (V6): commit tới khi `Committed`, rồi kéo log từ đầu tới hết version đó. Log chỉ giao tới KCV nên `cv` tới được
 /// khi proxy gửi batch kế (GRV của harness, hoặc nhịp `proxy::HEARTBEAT`). Chạy trong ROOT. Sau recovery, log của gen mới
 /// giao cả tiền tố (chuỗi nhiều tầng) nên cùng một `Pull` từ 0 trả lịch sử đầy đủ; gen đổi giữa chừng thì dò lại `CoreState`
@@ -407,7 +410,7 @@ async fn barrier<S: Scenario>(c: &Cluster<S>) -> (Version, Vec<Batch>, u64) {
             sleep(Duration::from_millis(1)).await;
             continue;
         };
-        let (mut from, mut all) = (0, Vec::new());
+        let (mut from, mut all, mut empty) = (0, Vec::new(), 0u32);
         let mut i = 0;
         let mut rpc = RpcClient::<LogReq, LogResp>::new(core.logs[i]);
         loop {
@@ -418,6 +421,17 @@ async fn barrier<S: Scenario>(c: &Cluster<S>) -> (Version, Vec<Batch>, u64) {
             };
             match rpc.call(&req, RPC_TIMEOUT).await {
                 Ok(LogResp::Batches { batches, .. }) => {
+                    // Gen của `core` có thể đã bị thay giữa chừng (recovery kích lúc heal): segment cũ bị khoá không bao giờ
+                    // lên KCV, `Pull` vẫn trả rỗng chứ không `WrongGen`/`Locked`, và commit barrier nằm sau KCV của nó
+                    // (seed soak: kv-random 73099...). Rỗng quá `STALE_PULLS` lần (healthy: heartbeat 100 ms ~ vài lần) thì dò lại `CoreState`.
+                    empty = if batches.is_empty() { empty + 1 } else { 0 };
+                    if empty >= STALE_PULLS
+                        && peek_core(&pc)
+                            .await
+                            .is_some_and(|n| n.generation != core.generation)
+                    {
+                        continue 'regen;
+                    }
                     if let Some(b) = batches.last() {
                         from = b.0;
                     }

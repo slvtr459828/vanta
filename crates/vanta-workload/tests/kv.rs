@@ -34,6 +34,30 @@ fn correct_gate_workloads_are_clean() {
     }
 }
 
+/// Seed đỏ liveness của soak 10^6 (run 48284058429) và của lần sửa đầu (kv-random 227: dựng lại log đè lên địa chỉ đã tuyển lại)
+/// ở `--liveness-k 3` như CI: barrier kéo log của gen đã bị thay, và kicker không dựng lại log của core ghi dở.
+#[test]
+fn soak_liveness_regressions_pass() {
+    if !SIM_BACKEND {
+        return;
+    }
+    let opts = Opts {
+        liveness_k: 3,
+        ..Opts::default()
+    };
+    for (name, seed) in [
+        ("kv-random", 73099),
+        ("kv-random", 227),
+        ("kv-bank", 335326),
+        ("kv-bank", 234349),
+        ("kv-write-skew", 757114),
+        ("kv-register", 152704),
+    ] {
+        let r = (find(name).expect("registered").run)(seed, &opts);
+        assert_eq!(r.verdict, Verdict::Pass, "{name} seed {seed}");
+    }
+}
+
 /// Tổng một số đếm `Workload::stats` của `name` qua các seed `from..to`.
 fn total(name: &str, from: u64, to: u64, stat: &str) -> u64 {
     (from..to)
@@ -72,7 +96,7 @@ const BUGS: [(&str, u64); 10] = [
     ("kv-k6", 0),
     ("kv-k9", 82),
     ("kv-k10", 0),
-    ("kv-c1", 23),
+    ("kv-c1", 89),
 ];
 
 #[test]

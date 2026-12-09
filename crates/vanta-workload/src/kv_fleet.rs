@@ -214,13 +214,23 @@ impl Fleet {
 
     /// Dựng lại tại chỗ (từ đĩa, sau một độ trễ ngẫu nhiên) log đã chết của `CoreState` chốt. Process log chết không tự về: nếu
     /// cả ba log của gen chốt chết thì Lock không bao giờ có trả lời (dữ liệu đã ack chỉ còn trên đĩa của chúng) và recovery
-    /// kẹt vĩnh viễn; init của máy (crash process) phải đưa chúng về như M1. Log của gen chưa chốt không cần: master bỏ.
+    /// kẹt vĩnh viễn; init của máy (crash process) phải đưa chúng về như M1. Cả log của gen cao hơn gen chốt (master đã tuyển
+    /// nhưng `write` chưa chốt): master kế đọc lại `CoreState` đã ghi dở đó làm `old`, Lock xong mà log chết thì `InitSegment`
+    /// (bước 4) chờ tới watchdog (seed 234349 của kv-bank: 1 s, ăn hết ngân sách heal).
     fn revive_logs(&self) {
         let Some(core) = self.probe().confirmed() else {
             return;
         };
         let mut down = self.log_down.borrow_mut();
-        for a in core.logs {
+        let newer = self
+            .env
+            .roster
+            .borrow()
+            .iter()
+            .filter(|r| r.role == Role::Log && r.generation > core.generation)
+            .map(|r| r.addr)
+            .collect::<Vec<_>>();
+        for a in core.logs.into_iter().chain(newer) {
             let Some(row) = self
                 .env
                 .roster
@@ -249,7 +259,10 @@ impl Fleet {
                 .rev()
                 .find(|r| r.pid == *pid)
                 .copied();
-            if let Some(row) = row {
+            // Địa chỉ đã được tuyển lại cho process khác (log của gen chưa chốt bị gen sau tuyển đè lên): đừng dựng bản cũ lên trùng cổng.
+            if let Some(row) = row
+                && self.pid_of(row.addr) == Some(row.pid)
+            {
                 self.respawn_log(&row);
             }
             false
