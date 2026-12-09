@@ -30,7 +30,7 @@ Validation Log), `../../docs/adr/0016-coordinator-la-quorum-register.md` (C1–C
 | 2 | Log server bền trên `Disk` (viết mới) | A0 | Done | 3w | [phase-02](./phase-02-log-server-ben.md) |
 | 3 | Replicate 3/3 tĩnh, GRV qua append, đẩy KCV | A1 | Done | 2.5w | [phase-03](./phase-03-replicate-tinh-worker.md) |
 | 4 | Coordinator register chạy riêng | A2 | Done | 1.5w | [phase-04](./phase-04-coordinator-register.md) |
-| 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Done (cổng A3 local, 10³ seed) | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
+| 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Done | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
 | 5b | Checker R6 và catalog recovery | A3 | Pending | 1.5w | [phase-05b](./phase-05b-checker-catalog-recovery.md) |
 | 6a | Master tự động, R5, `LogStuck` (cổng chỉ crash process) | A4 | Pending | 1.5w | [phase-06a](./phase-06a-master-tu-dong.md) |
 | 6b | Crash máy, mất AZ, fault budget, cổng thời gian (pause tuỳ chọn) | A4 | Pending | 2w | [phase-06b](./phase-06b-crash-may-mat-az.md) |

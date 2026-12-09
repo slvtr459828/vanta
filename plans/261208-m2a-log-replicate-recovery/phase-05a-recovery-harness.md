@@ -5,7 +5,7 @@
   (`storage.rs:70` `assert!(v > applied)` vẫn đúng nhờ KCV).
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 4w (lớn lên: nhận worker, `Recruit`, sổ vai trò, port/file theo `(role, gen)`,
+- Ưu tiên: P1 · Trạng thái: Done · Effort: 4w (lớn lên: nhận worker, `Recruit`, sổ vai trò, port/file theo `(role, gen)`,
   Driver đích động từ phase 03, thêm heal và harness kích)
 - Master thật chạy recovery, nhưng **harness** quyết lúc nào kích (chưa có failure detector). Bật crash mọi vai trò lõi.
   Đây là người dùng đầu tiên của worker, nên hạ tầng nằm ở đây.
@@ -88,3 +88,18 @@
 - Failure detector, master tự kích, crash máy, mất AZ (phase 06a/06b).
 - Storage rollback, đọc xuyên thế hệ, chép nền (đã bác).
 - Chạy gate N seed (checker còn nới).
+
+## Kết quả cổng A3 (2026-12-09)
+- 4 workload gate × 10³ seed `--liveness-k 3` không panic, heal xong mọi seed; mỗi nhãn crash bước 1–8 và `zombie_master`
+  119–202 hit/10³ seed (≥ 50). CI GitHub run 48233516097 (gồm `kv-random` 10⁴) và `cross-arch` run 48233516226 xanh,
+  commit `f83e6ae`. Determinism 10³ seed hai process khớp.
+- ms/seed: lần 1 tỉ lệ 3,18× M1 (≈ 240 quy về phase 00, ~23,5 gen/seed) ⇒ chạm điểm dừng; người dùng chọn **giảm tần suất
+  kích**: `RANDOM_KICK_ODDS` 400, `STACK_KICK_ODDS` 150, `DEAD_GRACE` 300 ms, Δ_rec 1000 ms ⇒ ~5,2 gen/seed, tỉ lệ 2,24×
+  (≈ 169 ms, đo xen kẽ trên máy tải 5–10; so mốc M1 máy rảnh ≈ 205 — sát ngưỡng, đo lại ở 06a).
+- Lỗi harness lộ khi kích thưa: gen chốt có master `Exited("fenced")`, mọi vai trò sống, không ai kích ⇒ kẹt heal
+  (seed 2251, 8368 ở 10⁴); sửa: harness kích khi master gen chốt đã thoát.
+- Đổi ngoài spec: `revive_logs`/`revive_coords` trong heal (cả ba log gen chốt chết thì kẹt vĩnh viễn); `T = k × HEAL_BASE`
+  thay công thức `T_fd + …` (chưa có failure detector; xét lại ở 06a); worker chỉ giết log gen thấp hơn; `Gap` trong `Copy`;
+  `WrongGen` cao hơn ⇒ `Fenced`.
+- Còn mở: witness nới `too_old` (05b siết), K7 tạm khỏi bảng `BUGS`; `SEED_EPOCH` = 14; bước qemu aarch64 của `ci.sh` không
+  chạy được local với workload kv (watchdog 30 s) — `cross-arch` GitHub là nơi kiểm.
