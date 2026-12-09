@@ -119,6 +119,15 @@ fn real_time_violation_reader_with_stale_rv_after_ack() {
     pass(&[w, concurrent], &log);
 }
 
+/// `Grv(0)` (reply bỏ đi của proxy khi hết `COMMIT_WAIT`) mà client nhận như read version: đọc snapshot 0 sau commit đã ack.
+#[test]
+fn real_time_violation_reader_at_rv_zero_after_ack() {
+    let w = when(wr(1, 0, vec![set("a", "1")], 10, 0), 0, 100);
+    let log = [batch(10, &[&w])];
+    let zero = when(ro(2, 0, vec![get("a", None)]), 200, 300);
+    fail(&[w, zero], &log, "real-time");
+}
+
 #[test]
 fn real_time_violation_writer_order_against_ack_order() {
     let w1 = when(wr(1, 0, vec![set("a", "1")], 10, 0), 0, 100);

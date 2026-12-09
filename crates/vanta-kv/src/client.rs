@@ -124,6 +124,13 @@ impl Client {
         let res = route.px.call(&PxReq::Grv, RPC_TIMEOUT).await;
         crash_point().await;
         match res {
+            // `Grv(0)` là reply bỏ đi của `proxy::submit` khi hết `COMMIT_WAIT`, không phải read version: coi là lỗi để route lại,
+            // không bao giờ đọc snapshot 0 sau khi đã có commit được ack. (Với `RPC_TIMEOUT < COMMIT_WAIT` reply này không tới
+            // được một `call` còn sống; kiểm ở đây để không phụ thuộc bất đẳng thức đó.)
+            Ok(PxResp::Grv(0)) => {
+                self.stale.set(true);
+                Err(Error::Reset)
+            }
             Ok(PxResp::Grv(rv)) => Ok(Transaction {
                 client: self,
                 route,

@@ -424,7 +424,7 @@ KHÔNG đột biến); `kv-random` bản đúng không đổi một byte. Ở l�
 | D9 | 2000 | 32,60% (652 panic) | 0 (panic) | master assert `log trả WrongGen cho InitSegment`; không seed nào qua checker |
 | D10 | 10^4 | 0,81% (80 safety + 1 liveness) | 48 | mất commit đã ack (lịch D10) |
 | D11 | 2000 | 46,15% (923 safety) | 1 | witness (d): `read version X is below RV Y of generation g that committed it` |
-| D12 | 2000 | 78,30% (1566 safety) | 2 | real-time: `read version 0 < commit version` (GRV không qua batch append) |
+| D12 | 10^4 | 1,11% (111 safety) | 24 | real-time: `read version X < commit version Y` (GRV không qua batch append; sau sửa `Grv(0)` ở client) |
 | D13 | 2000 | 5,20% (104 safety) | 2 | mất commit đã ack (ack 2/3 rồi log chậm bị khoá) |
 | D14 | 2000 | 23,30% (4 safety + 462 panic) | 18 (panic) | master assert sau `copy_history`; 4 seed mất commit đã ack |
 | K7 (`kv-k7`) | 10^4 | 0,02% (2 safety) | 6188 | witness (d): `read version ... is more than WINDOW behind its commit version: the resolver must answer too_old` |
@@ -437,7 +437,7 @@ D7, D9, D14 bị bắt chủ yếu bằng assert của chính master (D9 100% l�
 phát hiện trước khi lịch sử có lỗi. Đó là lớp phòng thủ của ADR, tính là bắt; chỉ D14 còn 4 seed qua tới oracle "mất commit". Muốn kiểm riêng oracle của checker cho D7/D9 thì phải gỡ
 assert của master, ngoài phạm vi 05b.
 
-Ablation (số seed đỏ / N; N = 500 cho D7, D8, D9, D11, D12, D14; 1500 cho D5, D6, D10, D13; `--disable-fault`, cột cuối `--faults off`). Cột đầu là `process_crash`.
+Ablation (số seed đỏ / N; N = 500 cho D7, D8, D9, D11, D14; 3000 cho D12; 1500 cho D5, D6, D10, D13; `--disable-fault`, cột cuối `--faults off`). Cột đầu là `process_crash`.
 
 | Bug | `process_crash` | `latency_tail` | `conn_drop` | `partition_*` | `rechunk` | tắt hết fault |
 |---|---|---|---|---|---|---|
@@ -448,14 +448,14 @@ Ablation (số seed đỏ / N; N = 500 cho D7, D8, D9, D11, D12, D14; 1500 cho D
 | D9 | 109/500 | 132/500 | 168/500 | 163/500 | 173/500 | 6/500 |
 | D10 | 0/1500 | 8/1500 | 12/1500 | 0/1500 | 11/1500 | 0/1500 |
 | D11 | 0/500 | 234/500 | 237/500 | 239/500 | 237/500 | 0/500 |
-| D12 | 345/500 | 367/500 | 386/500 | 400/500 | 396/500 | 193/500 |
+| D12 | 5/3000 | 32/3000 | 33/3000 | 23/3000 | 35/3000 | 0/3000 |
 | D13 | 62/1500 | 57/1500 | 67/1500 | 63/1500 | 79/1500 | 0/1500 |
 | D14 | 104/500 | 84/500 | 105/500 | 104/500 | 104/500 | 0/500 |
 
 Đọc bảng (p cơ sở ở bảng trên):
 - `process_crash` là fault chủ yếu của recovery: D5, D8, D10, D11 về ~0 khi tắt nó (lịch tường minh dùng `crash_process`/`crash_core` và chỉ chạy khi `crash_process_every > 0`), D6/D7/D9/D13/D14 giảm 50-90%.
 - D10 cần thêm `partition_*` (lịch cắt master khỏi coordinator): tắt partition thì 0/1500; latency, `conn_drop` và `rechunk` chỉ làm thay đổi nhẹ.
-- D12 là bug duy nhất lộ khi tắt hết fault (193/500 = 38,6%): GRV không qua batch append lộ chỉ bằng độ trễ mạng và recovery do harness kích, không cần fault.
+- D12 (đo lại N = 3000 sau sửa `Grv(0)`): cần fault; tắt `process_crash` còn 5/3000, tắt hết fault 0/3000. Số cũ (78%, lộ cả khi tắt fault) phần lớn là do client nhận `Grv(0)` của mutant như read version 0.
 - D6 lộ 1/1500 khi tắt hết fault: gần như cần crash.
 - Latency, `conn_drop`, `rechunk` không làm giảm D5/D8/D11 (số seed đỏ ~ cơ sở: 504/1500 so với 32% cơ sở của D5 là nhiễu giữa các N khác nhau).
 
@@ -469,3 +469,7 @@ việc với D17 (batch trùng được ghi thêm) cộng thêm bỏ kiểm `Gap
 
 **Checker bỏ qua hỏng sau `Lock` (từ phase 02).** Không cần thêm kiểm. Một commit đã ack mà recovery bỏ (ack sau `Lock`, D5/D8/D10/D13) luôn thành một `Committed(cv, idx)`
 không có trong log cuối: `match_log` đã báo `committed at (cv, idx) but the log has None`; đó chính là tiêu chí bắt của D5, D8, D10 và D13 ở bảng trên (3200 + 878 + 80 + 104 seed). `Txn` không mang gen của commit nên không thể kiểm thêm theo gen; không cần: mất ack đã bị `match_log` bắt.
+
+**`Grv(0)` (sửa sau phase 05b).** `proxy::submit` trả `PxResp::Grv(0)` làm reply bỏ đi khi hết `COMMIT_WAIT`; `Client::begin` từng nhận nó như read version. Bản đúng không bao giờ đọc ở rv=0:
+`COMMIT_WAIT` (240 ms) > `RPC_TIMEOUT` (120 ms) nên `call` của client đã timeout và reply muộn bị loại theo `corr_id`; 4 gate x 10^4 không có một vi phạm real-time nào. Checker bắt nếu có
+(`witness_tests.rs::real_time_violation_reader_at_rv_zero_after_ack`; lịch D10 đối chứng từng bị 68/400 seed đỏ khi tôi nhận `Grv(0)`). Sửa: `Client::begin` coi `Grv(0)` là `Error::Reset` (route lại), không đổi format.
