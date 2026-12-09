@@ -168,7 +168,10 @@ step "symbol"
 scripts/check-symbols.sh
 
 step "aarch64 (qemu, tuỳ chọn): digest sim khớp x86_64 (ADR-0013 A6)"
-if command -v qemu-aarch64-static >/dev/null && rustup target list --installed 2>/dev/null | grep -qx aarch64-unknown-linux-musl; then
+# VANTA_SKIP_QEMU=1: bỏ bước này khi chạy local (workload kv chạy dưới qemu quá chậm, watchdog 30 s); `cross-arch` của GitHub kiểm.
+if [ "${VANTA_SKIP_QEMU:-0}" = 1 ]; then
+  echo "SKIP aarch64: VANTA_SKIP_QEMU=1; GitHub CI (cross-arch.yml) là nơi kiểm có thẩm quyền"
+elif command -v qemu-aarch64-static >/dev/null && rustup target list --installed 2>/dev/null | grep -qx aarch64-unknown-linux-musl; then
   A64_DIR="$ROOT/target/sim-aarch64"
   RUSTFLAGS="--cfg vanta_sim -C linker=rust-lld" CARGO_TARGET_DIR="$A64_DIR" \
     cargo build --release -q -p vanta-sim-run --bin vsim --target aarch64-unknown-linux-musl
