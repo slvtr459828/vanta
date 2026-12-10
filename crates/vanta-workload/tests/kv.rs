@@ -34,8 +34,9 @@ fn correct_gate_workloads_are_clean() {
     }
 }
 
-/// Seed đỏ liveness của soak 10^6 (run 48284058429) và của lần sửa đầu (kv-random 227: dựng lại log đè lên địa chỉ đã tuyển lại)
-/// ở `--liveness-k 3` như CI: barrier kéo log của gen đã bị thay, và kicker không dựng lại log của core ghi dở.
+/// Seed đỏ của soak 10^6 ở `--liveness-k 3` như CI. Vòng 1 (run 48284058429, liveness): barrier kéo log của gen đã bị thay, kicker
+/// không dựng lại log của core ghi dở. Vòng 2 (run 48340571392, panic): kicker dựng lại log đã bị gen sau thay trên cùng máy,
+/// hai process ghi chung đĩa (`Gap` lệch của proxy, `record độ dài khác chỉ mục`); kv-random 227 là hồi quy của lần sửa đầu.
 #[test]
 fn soak_liveness_regressions_pass() {
     if !SIM_BACKEND {
@@ -52,6 +53,12 @@ fn soak_liveness_regressions_pass() {
         ("kv-bank", 234349),
         ("kv-write-skew", 757114),
         ("kv-register", 152704),
+        ("kv-random", 304243),
+        ("kv-register", 252345),
+        ("kv-write-skew", 158470),
+        ("kv-bank", 319975),
+        ("kv-random", 483563),
+        ("kv-write-skew", 527766),
     ] {
         let r = (find(name).expect("registered").run)(seed, &opts);
         assert_eq!(r.verdict, Verdict::Pass, "{name} seed {seed}");

@@ -176,11 +176,11 @@ Domain = Node { label: bytes, children: Vec<Domain> } | Leaf { worker: Addr }
   epoch 2.
 - Pin golden sinh ở phase 02–06 là **nháp**: sinh lại tự do trong khi `FORMAT_EPOCH` = 2 chưa khoá. **Phase 07 khoá.**
   Không tăng lên 3 giữa chừng; sửa byte trước khoá thì chỉ sinh lại pin.
-- `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 15): 11 → 12 ở commit `288f879` (phase 00 quyết định, hoà cả log server và
+- `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 16): 11 → 12 ở commit `288f879` (phase 00 quyết định, hoà cả log server và
   coordinator); 12 → 13 ở phase 03 (topology tĩnh mới: 3 log trên 3 AZ, GRV qua append, đẩy KCV làm đổi lịch sử mọi workload `kv-*`);
   13 → 14 ở phase 05a (worker, master recovery 8 bước, `Recruit`/`Open`, client dò gen: đổi topology, lịch spawn và số lần rút RNG của
-  mọi workload `kv-*`; `codec-fuzz-kv` đổi vì thêm message 38/39/80/81); sửa harness (barrier dò lại gen, kicker dựng lại log của core ghi dở) 14 → 15 ở commit sửa liveness soak 10⁶; phase 06b tăng 15 → 16 khi thêm `AzLoss`/`AzPartition`.
-  `crates/vanta-rt/tests/golden.rs` (`assert_eq!(SEED_EPOCH, 15, …)`, dòng 19) phải sửa mỗi lần `SEED_EPOCH` đổi, cùng `golden/digests.txt`.
+  mọi workload `kv-*`; `codec-fuzz-kv` đổi vì thêm message 38/39/80/81); sửa harness (barrier dò lại gen, kicker dựng lại log của core ghi dở) 14 → 15 ở commit sửa liveness soak 10⁶ vòng 1; 15 → 16 ở vòng 2 (kicker không dựng lại log đã bị gen sau thay trên cùng máy); phase 06b tăng 16 → 17 khi thêm `AzLoss`/`AzPartition`.
+  `crates/vanta-rt/tests/golden.rs` (`assert_eq!(SEED_EPOCH, 16, …)`, dòng 19) phải sửa mỗi lần `SEED_EPOCH` đổi, cùng `golden/digests.txt`.
 
 ## Giả định đã dùng (chốt ở phase 01)
 - Giữ trường M1 của `Commit` (`reads/writes/wranges`) và `Committed{cv, idx}`, thêm `gen`: phase 01 viết gọn `Commit{rv, txn}`,

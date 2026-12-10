@@ -242,7 +242,10 @@ impl Fleet {
             else {
                 continue;
             };
-            if process_alive(row.pid) || down.iter().any(|(p, _)| *p == row.pid) {
+            if process_alive(row.pid)
+                || !self.newest_log_on_machine(&row)
+                || down.iter().any(|(p, _)| *p == row.pid)
+            {
                 continue;
             }
             down.push((row.pid, now() + Duration::from_millis(below(200))));
@@ -259,14 +262,25 @@ impl Fleet {
                 .rev()
                 .find(|r| r.pid == *pid)
                 .copied();
-            // Địa chỉ đã được tuyển lại cho process khác (log của gen chưa chốt bị gen sau tuyển đè lên): đừng dựng bản cũ lên trùng cổng.
             if let Some(row) = row
-                && self.pid_of(row.addr) == Some(row.pid)
+                && self.newest_log_on_machine(&row)
             {
                 self.respawn_log(&row);
             }
             false
         });
+    }
+
+    /// `row` là log mới nhất của máy nó. Mỗi máy một đĩa và một log sống (`Recruit(Log)` giết log gen thấp hơn của máy): dựng lại
+    /// log đã bị gen sau thay ra hai process ghi chung file (`record độ dài khác chỉ mục`, `Gap` lệch của proxy).
+    fn newest_log_on_machine(&self, row: &Row) -> bool {
+        self.env
+            .roster
+            .borrow()
+            .iter()
+            .rev()
+            .find(|r| r.role == Role::Log && r.addr.0 == row.addr.0)
+            .is_some_and(|r| r.pid == row.pid)
     }
 
     /// Giữ log đã chết `pid` khỏi `revive_logs` trong lúc chaos sửa đĩa của nó; `release_log` dựng lại.

@@ -33,7 +33,7 @@ use crate::time::{Clock, Duration, Instant};
 /// Phiên bản "ngôn ngữ seed". PHẢI tăng mỗi khi đổi cách lập lịch hoặc cách tiêu thụ RNG (thứ tự rút, thêm/bớt
 /// một lần rút, đổi `Stream`, đổi `SchedMode::from_seed`): sau đó cùng seed không còn cùng lịch sử. Golden digest
 /// trong `tests/golden.rs` đỏ nếu đổi mà quên tăng.
-pub const SEED_EPOCH: u32 = 15;
+pub const SEED_EPOCH: u32 = 16;
 
 // Nhãn sự kiện trong digest.
 pub(crate) const TAG_RNG: u64 = 1;
