@@ -185,6 +185,7 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
   **Thực tế (phase 03):** `SEED_EPOCH` 12 → 13 (commit phase 03), 06b sẽ là 13 → 14.
   **Thực tế (phase 05a):** 13 → 14 (worker, master recovery, client dò gen đổi lịch và RNG của mọi `kv-*`; `codec-fuzz-kv` đổi vì thêm
   message 38/39/80/81); 06b sẽ là 14 → 15.
+  **Thực tế (phase 05b):** 14 → 16 (hai vòng sửa harness ở cổng 10⁶ đổi lịch recovery); 06b sẽ là 16 → 17.
 - **Đo lại ms/seed sau phase 03 (`kv-random`, 300 seed, `user+sys`/300, trung vị 5 lần xen kẽ với build M1 trên main, máy tải cao, load avg ~13-22):**
   M1 155 ms, M2a phase 03 245 ms (tỉ lệ 1,58×; từng cặp 1,33-2,2×). Số tuyệt đối đo trên máy đang tải gấp đôi hôm đo phase 00 (M1
   hôm đó 75,5 ms), nên chỉ tỉ lệ đáng tin: 1,58 × 75,5 ≈ 119 ms, dưới ngưỡng 200 (và dưới 130,7 của spike). txn/seed ≈ 794 (100 seed).
