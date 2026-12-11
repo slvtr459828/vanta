@@ -59,6 +59,12 @@ fn soak_liveness_regressions_pass() {
         ("kv-bank", 319975),
         ("kv-random", 483563),
         ("kv-write-skew", 527766),
+        // Phase 06a, soak 10^4: master thua cùng gen từng đè `Opened` của master thắng trong `Probe`.
+        ("kv-random", 9687),
+        ("kv-write-skew", 9699),
+        ("kv-register", 9699),
+        ("kv-register", 9700),
+        ("kv-register", 2846),
     ] {
         let r = (find(name).expect("registered").run)(seed, &opts);
         assert_eq!(r.verdict, Verdict::Pass, "{name} seed {seed}");
@@ -97,13 +103,13 @@ const BUGS: [(&str, u64); 10] = [
     ("kv-noresolver", 0),
     ("kv-k1", 0),
     ("kv-k2", 0),
-    ("kv-k3", 7),
+    ("kv-k3", 9),
     ("kv-k4", 0),
     ("kv-k5", 1),
     ("kv-k6", 0),
-    ("kv-k9", 82),
+    ("kv-k9", 101),
     ("kv-k10", 0),
-    ("kv-c1", 89),
+    ("kv-c1", 1),
 ];
 
 #[test]
@@ -145,18 +151,19 @@ fn try_run(name: &str, seed: u64) -> Result<SeedReport, String> {
 /// Fixture M2a (phase 05b) và K7 (về bảng sau khi checker đo lại tuổi `too_old` theo `WINDOW`): (workload, seed fail thấp
 /// nhất ở dải đã đo). K7 p thấp (2/10^4) nên bảng này KHÔNG quét các seed nhỏ hơn như `BUGS`; test chỉ khẳng định seed đó đỏ
 /// (verdict hoặc panic) và repro cho đúng kết quả cũ. D5/D8/D10/D11 chạy lịch chaos tường minh (`kv_sched`).
-const M2A_BUGS: [(&str, u64); 11] = [
-    ("kv-k7", 6188),
+const M2A_BUGS: [(&str, u64); 12] = [
+    ("kv-k7", 1728),
     ("kv-d5", 2),
-    ("kv-d6", 16),
+    ("kv-d6", 299),
     ("kv-d7", 1),
     ("kv-d8", 1),
-    ("kv-d9", 0),
-    ("kv-d10", 48),
-    ("kv-d11", 1),
-    ("kv-d12", 24),
-    ("kv-d13", 2),
-    ("kv-d14", 18),
+    ("kv-d9", 3),
+    ("kv-d10", 112),
+    ("kv-d11", 2),
+    ("kv-d12", 6),
+    ("kv-d13", 167),
+    ("kv-d14", 2),
+    ("kv-d16", 0),
 ];
 
 #[test]
