@@ -28,6 +28,9 @@ for d in "$@"; do
   # vanta-workload: mỗi workload là một kịch bản + oracle riêng (~800 dòng), số workload tăng theo số bug của catalog, và
   # ADR-0013 K1 cấm tách crate theo số dòng. Nâng trần riêng cho crate này (M2a phase 04: coord-register đưa nó qua 8000).
   [ "$name" = vanta-workload ] && max_crate=12000
+  # vanta-kv: M2a là hệ KV nhiều vai trò (log, master recovery, coordinator, worker, failure detector, message); phase 06a thêm `fd.rs`
+  # và `CtlReq`/`CtlResp` đưa nó qua 8000 (8517). ADR-0013 K1 cấm tách crate theo số dòng; trần cứ tệp 1500 dòng vẫn áp.
+  [ "$name" = vanta-kv ] && max_crate=10000
   while IFS= read -r f; do
     lines=$(wc -l <"$f"); total=$((total + lines))
     [ "$lines" -gt "$max_file" ] && fail SIZE "$f: $lines dòng > $max_file"
