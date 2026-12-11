@@ -19,6 +19,7 @@
 use std::rc::Rc;
 
 use vanta_kv::RPC_TIMEOUT;
+use vanta_kv::fd;
 use vanta_kv::msg::{PxReq, PxResp};
 use vanta_kv::rpc::RpcClient;
 use vanta_kv::types::Mutation;
@@ -88,15 +89,6 @@ async fn wait_recovery<S: Scenario>(
     None
 }
 
-/// Gây một recovery bằng cách crash master hiện tại (hệ tự phát hiện sau `T_FD` rồi tuyển gen kế), rồi đợi master mới vào
-/// bước `lo..=hi`.
-async fn kick_and_wait<S: Scenario>(c: &Cluster<S>, lo: u8, hi: u8) -> Option<u64> {
-    if !c.fleet.crash_master() {
-        return None;
-    }
-    wait_recovery(c, lo, hi, Duration::from_millis(1500)).await
-}
-
 fn role_pid<S: Scenario>(c: &Cluster<S>, a: vanta_rt::Addr) -> Option<vanta_rt::ProcessId> {
     c.fleet.pid_of(a).filter(|p| process_alive(*p))
 }
@@ -105,18 +97,44 @@ async fn locked_logs_restart<S: Scenario>(c: &Rc<Cluster<S>>) -> bool {
     let Some(core) = c.fleet.stable_core() else {
         return false;
     };
-    if kick_and_wait(c, 3, 5).await.is_none() {
+    // Master gen cũ còn sống nhưng bị cắt khỏi candidate: `Hb` im, candidate nghi nhầm và tuyển gen kế trong khi proxy và
+    // sequencer cũ vẫn nhận commit (master chết thì sequencer chết theo, proxy cũ hết commit để gửi lại `Append`).
+    // Chỉ cắt candidate ở máy không chứa vai trò lõi nào của gen (partition cắt cả máy, không cắt riêng cổng candidate).
+    let master = core.master.0;
+    let busy = [
+        core.master,
+        core.proxy,
+        core.resolver,
+        core.logs[0],
+        core.logs[1],
+        core.logs[2],
+    ];
+    let cands: Vec<_> = fd::candidates(&c.fleet.env.workers)
+        .iter()
+        .map(|a| a.0)
+        .filter(|m| busy.iter().all(|b| b.0 != *m))
+        .collect();
+    if cands.is_empty() {
         return false;
     }
-    for a in core.logs {
-        if let Some(pid) = role_pid(c, a)
-            && sim::crash_process(pid).is_ok()
-            && let Some(row) = c.fleet.row_of(pid)
-        {
-            c.fleet.respawn_log(&row);
+    for m in &cands {
+        let _ = sim::partition(Domain::Machine(master), Domain::Machine(*m), Cut::Both);
+    }
+    let reached = wait_recovery(c, 3, 5, Duration::from_millis(1500)).await;
+    if reached.is_some() {
+        for a in core.logs {
+            if let Some(pid) = role_pid(c, a)
+                && sim::crash_process(pid).is_ok()
+                && let Some(row) = c.fleet.row_of(pid)
+            {
+                c.fleet.respawn_log(&row);
+            }
         }
     }
-    true
+    for m in &cands {
+        let _ = sim::heal(Domain::Machine(master), Domain::Machine(*m));
+    }
+    reached.is_some()
 }
 
 /// Ghi rác đè giữa file mới nhất của gen `generation` trên `machine` (trong một process tạm của máy đó).
