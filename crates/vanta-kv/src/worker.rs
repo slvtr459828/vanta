@@ -12,10 +12,12 @@ use std::rc::Rc;
 
 use vanta_rt::sim::spawn_process_on;
 use vanta_rt::{
-    Addr, Listener, MachineId, Port, ProcessId, crash_self, kill, net, process_alive, spawn_in,
+    Addr, Listener, MachineId, Port, ProcessId, crash_self, kill, net, process_alive, spawn,
+    spawn_in,
 };
 
 use crate::BugFlags;
+use crate::fd::{self, CAND_PORT};
 use crate::log;
 use crate::master::{self, Probe};
 use crate::msg::{LogResp, Role, WorkerReq, WorkerResp};
@@ -27,16 +29,22 @@ use crate::types::Gen;
 
 /// Cổng của worker trên mỗi máy.
 pub const WORKER_PORT: Port = 9000;
-/// Cổng vai trò = `PORT_BASE + gen * 8 + role`. Gen vượt `MAX_GEN` thì cổng tràn `u16`.
+/// Cổng vai trò = `PORT_BASE + gen * 10 + role` (role 0..5); cổng điều khiển `fd::ctl_of` = cổng vai trò + 5. Gen vượt
+/// `MAX_GEN` thì cổng tràn `u16`.
 const PORT_BASE: Port = 10_000;
-pub const MAX_GEN: Gen = 6_000;
+pub const MAX_GEN: Gen = 5_500;
 
 pub fn role_port(generation: Gen, role: Role) -> Port {
     assert!(
         generation < MAX_GEN,
         "generation {generation} vượt MAX_GEN: cổng vai trò tràn u16"
     );
-    PORT_BASE + Port::try_from(generation).expect("generation < MAX_GEN") * 8 + role as Port
+    PORT_BASE + Port::try_from(generation).expect("generation < MAX_GEN") * 10 + role as Port
+}
+
+/// Gen đã tuyển vai trò tại `a` (đảo của `role_port`): log được giữ qua các gen nên cổng của nó mang gen lúc tuyển.
+pub fn gen_of_port(a: Addr) -> Gen {
+    Gen::from((a.1 - PORT_BASE) / 10)
 }
 
 /// Một dòng của sổ vai trò.
@@ -72,8 +80,19 @@ impl Env {
     }
 }
 
-/// Phục vụ `Recruit` trên `listener` cho tới khi process worker chết.
+/// Phục vụ `Recruit` trên `listener` cho tới khi process worker chết. Máy đầu mỗi AZ còn chạy candidate (`fd`).
 pub async fn run(listener: Listener, machine: MachineId, env: Rc<Env>) {
+    if let Some(i) = env.workers.iter().position(|w| w.0 == machine)
+        && i % 3 == 0
+        && let Ok(l) = net::listen(CAND_PORT)
+    {
+        let _ = spawn(fd::run_candidate(
+            Rc::clone(&env),
+            machine,
+            (i / 3) as u64,
+            l,
+        ));
+    }
     serve(listener, move |q: WorkerReq| {
         let env = Rc::clone(&env);
         async move {
@@ -89,7 +108,7 @@ pub async fn run(listener: Listener, machine: MachineId, env: Rc<Env>) {
     .await;
 }
 
-async fn recruit(
+pub(crate) async fn recruit(
     env: &Rc<Env>,
     machine: MachineId,
     role: Role,
@@ -168,7 +187,6 @@ async fn role_main(
     if role == Role::Master {
         let p = master::Params {
             generation,
-            die_at: u8::try_from(arg).expect("die_at <= 8"),
             coords: env.coords,
             workers: env.workers.clone(),
             me: addr,
@@ -181,6 +199,11 @@ async fn role_main(
     let Ok(listener) = net::listen(addr.1) else {
         return;
     };
+    if matches!(role, Role::Log | Role::Resolver | Role::Proxy)
+        && let Ok(l) = net::listen(fd::ctl_of(addr).1)
+    {
+        let _ = spawn(fd::serve_hb(l, generation));
+    }
     match role {
         Role::Master => {}
         Role::Log => log::run(listener, bugs).await,

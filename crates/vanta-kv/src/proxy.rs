@@ -23,9 +23,10 @@ use std::rc::Rc;
 use std::task::Poll;
 
 use vanta_rt::sync::{Either, join, mpsc, oneshot, select2};
-use vanta_rt::{Addr, Duration, Listener, sleep, spawn};
+use vanta_rt::{Addr, Duration, Instant, Listener, now, sleep, spawn};
 
-use crate::msg::{LogReq, LogResp, PxReq, PxResp, RsReq, RsResp, SeqReq, SeqResp};
+use crate::fd::{T_FD, ctl_of};
+use crate::msg::{CtlReq, CtlResp, LogReq, LogResp, PxReq, PxResp, RsReq, RsResp, SeqReq, SeqResp};
 use crate::rpc::{RpcClient, serve};
 use crate::types::{ConflictTxn, Decision, Gen, KeyRange, Mutation, TxnSlice, Version, key_after};
 use crate::{BugFlags, RPC_TIMEOUT};
@@ -163,18 +164,49 @@ fn log_err(idx: usize, resp: LogResp) -> ProxyError {
     }
 }
 
-/// Retry mãi cùng `req` tới khi log `idx` ack (ack lại khi retry sau mất reply là việc của log).
+/// Nơi báo `LogStuck` (ADR-0017 R5): cổng điều khiển của master cùng gen (cùng máy và cổng sequencer, `ctl_of`) và ba log.
+struct Stuck {
+    master: Addr,
+    generation: Gen,
+    logs: [Addr; 3],
+}
+
+impl Stuck {
+    /// Báo log `idx` không ack trong `T_FD`. Gửi nền, không chờ: lỗi (master chết, bị cắt) thì lần retry sau báo lại.
+    fn report(&self, idx: usize) {
+        let q = CtlReq::LogStuck {
+            generation: self.generation,
+            log: self.logs[idx],
+        };
+        let master = self.master;
+        let _ = spawn(async move {
+            let rpc = RpcClient::<CtlReq, CtlResp>::new(master);
+            let _ = rpc.call(&q, T_FD).await;
+        });
+    }
+}
+
+/// Retry mãi cùng `req` tới khi log `idx` ack (ack lại khi retry sau mất reply là việc của log). Log im quá `T_FD` thì báo
+/// `LogStuck` cho master (lặp lại mỗi `T_FD` chừng nào còn im: một lần báo có thể rơi vào chỗ bị cắt).
 async fn append_one(
     log: &RpcClient<LogReq, LogResp>,
     idx: usize,
     req: &LogReq,
+    stuck: &Stuck,
 ) -> Result<(), ProxyError> {
     let mut attempt = 0;
+    let t0 = now();
+    let mut reported: Option<Instant> = None;
     loop {
         match log.call(req, RPC_TIMEOUT).await {
             Ok(LogResp::Ack { .. }) => return Ok(()),
             Ok(resp) => return Err(log_err(idx, resp)),
             Err(_) => {
+                let t = now();
+                if t - t0 >= T_FD && reported.is_none_or(|r| t - r >= T_FD) {
+                    stuck.report(idx);
+                    reported = Some(t);
+                }
                 sleep(backoff(attempt)).await;
                 attempt += 1;
             }
@@ -187,10 +219,11 @@ async fn append_one(
 async fn append3(
     logs: &[RpcClient<LogReq, LogResp>; 3],
     req: &LogReq,
+    stuck: &Stuck,
     need: usize,
     mut on_need: impl FnMut(),
 ) -> Result<(), ProxyError> {
-    let mut futs = [0, 1, 2].map(|i| Some(Box::pin(append_one(&logs[i], i, req))));
+    let mut futs = [0, 1, 2].map(|i| Some(Box::pin(append_one(&logs[i], i, req, stuck))));
     let (mut acked, mut fired) = (0, false);
     std::future::poll_fn(|cx| {
         for slot in &mut futs {
@@ -306,6 +339,11 @@ async fn core(
         // `run` đã thoát (kênh mở bị bỏ): không còn ai chờ.
         return Ok(());
     }
+    let stuck = Stuck {
+        master: ctl_of(seq),
+        generation,
+        logs,
+    };
     let seq = RpcClient::<SeqReq, SeqResp>::new(seq);
     let resolver = RpcClient::<RsReq, RsResp>::new(resolver);
     let logs = logs.map(RpcClient::<LogReq, LogResp>::new);
@@ -403,7 +441,7 @@ async fn core(
             let req = append_req(generation, prev, v, slices);
             let mut replies = Some(replies);
             let need = if bugs.d13 { 2 } else { 3 };
-            append3(&logs, &req, need, || {
+            append3(&logs, &req, &stuck, need, || {
                 if let Some(r) = replies.take() {
                     ack(r);
                 }

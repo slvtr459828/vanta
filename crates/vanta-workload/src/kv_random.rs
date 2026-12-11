@@ -64,6 +64,8 @@ pub const D5_CTL: u8 = 22;
 pub const D8_CTL: u8 = 23;
 pub const D10_CTL: u8 = 24;
 pub const D11_CTL: u8 = 25;
+/// Mutant của M2a phase 06a (liveness): candidate không chờ theo thứ tự và không backoff (`fd`), các candidate đè nhau.
+pub const D16: u8 = 26;
 
 /// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
 pub struct KvRandom<const BUG: u8>;
@@ -176,12 +178,13 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         D8_CTL => "kv-d8-ctl",
         D10_CTL => "kv-d10-ctl",
         D11_CTL => "kv-d11-ctl",
+        D16 => "kv-d16",
         _ => "kv-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
     // Hiệu chỉnh từ `vsim run --workload kv-random --faults off` (`heal_max` = 437 ms ở 10^3 seed, phase 03; heal = mỗi client commit một transaction mới + barrier +
     // kéo log + storage đuổi kịp).
-    const HEAL_BASE: Duration = Duration::from_millis(500);
+    const HEAL_BASE: Duration = Duration::from_millis(500 + vanta_kv::fd::DETECT_MS);
 
     async fn run(ctx: Ctx) -> History {
         let bugs = BugFlags {
@@ -205,6 +208,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             d10: BUG == D10,
             d11: BUG == D11,
             d14: BUG == D14,
+            d16: BUG == D16,
             ..BugFlags::default()
         };
         run_kv::<Self>(ctx, bugs).await

@@ -916,6 +916,89 @@ impl Message for WorkerResp {
     }
 }
 
+/// Kênh điều khiển (phase 06a, ADR-0017 R5): `Hb` là nhịp tim master↔role và master→candidate (`step` = bước recovery
+/// đang chạy, 0 khi đã `Opened`); `LogStuck` là proxy báo một log không ack trong `T_fd`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CtlReq {
+    Hb { generation: Gen, step: u8 },
+    LogStuck { generation: Gen, log: Addr },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CtlResp {
+    HbAck {
+        generation: Gen,
+    },
+    Ok,
+    /// Bên nhận đã thuộc gen khác (cao hơn).
+    WrongGen {
+        generation: Gen,
+    },
+}
+
+impl Message for CtlReq {
+    fn kind(&self) -> u16 {
+        match self {
+            CtlReq::Hb { .. } => 90,
+            CtlReq::LogStuck { .. } => 92,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            CtlReq::Hb { generation, step } => {
+                w.u64(*generation).u8(*step);
+            }
+            CtlReq::LogStuck { generation, log } => {
+                w.u64(*generation);
+                put_addr(w, *log);
+            }
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            90 => Ok(CtlReq::Hb {
+                generation: r.u64()?,
+                step: r.u8()?,
+            }),
+            92 => Ok(CtlReq::LogStuck {
+                generation: r.u64()?,
+                log: get_addr(r)?,
+            }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
+impl Message for CtlResp {
+    fn kind(&self) -> u16 {
+        match self {
+            CtlResp::HbAck { .. } => 91,
+            CtlResp::Ok => 93,
+            CtlResp::WrongGen { .. } => 56,
+        }
+    }
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            CtlResp::HbAck { generation } | CtlResp::WrongGen { generation } => {
+                w.u64(*generation);
+            }
+            CtlResp::Ok => {}
+        }
+    }
+    fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
+        match kind {
+            91 => Ok(CtlResp::HbAck {
+                generation: r.u64()?,
+            }),
+            93 => Ok(CtlResp::Ok),
+            56 => Ok(CtlResp::WrongGen {
+                generation: r.u64()?,
+            }),
+            k => Err(DecodeError::BadKind(k)),
+        }
+    }
+}
+
 /// Mọi kind của từng cặp, cho `codec-fuzz-kv` (gọi decoder của MỌI kind, kể cả kind lạ).
 pub const SEQ_REQ_KINDS: &[u16] = &[1];
 pub const SEQ_RESP_KINDS: &[u16] = &[2];
@@ -931,6 +1014,8 @@ pub const COORD_REQ_KINDS: &[u16] = &[70, 71, 72];
 pub const COORD_RESP_KINDS: &[u16] = &[73, 74, 75, 76];
 pub const WORKER_REQ_KINDS: &[u16] = &[80];
 pub const WORKER_RESP_KINDS: &[u16] = &[81];
+pub const CTL_REQ_KINDS: &[u16] = &[90, 92];
+pub const CTL_RESP_KINDS: &[u16] = &[91, 93, 56];
 
 #[cfg(test)]
 mod tests {
@@ -1250,6 +1335,42 @@ mod tests {
                 addr: (vanta_rt::MachineId(3), 10_042),
             },
             "16000000b3f2bece020051000807060504030201030000003a27",
+        );
+        pin(
+            b,
+            "ctl-hb",
+            CtlReq::Hb {
+                generation: 5,
+                step: 4,
+            },
+            "19000000f00b31e302005a000807060504030201050000000000000004",
+        );
+        pin(
+            b,
+            "ctl-hb-ack",
+            CtlResp::HbAck { generation: 5 },
+            "180000008cf1775802005b0008070605040302010500000000000000",
+        );
+        pin(
+            b,
+            "ctl-log-stuck",
+            CtlReq::LogStuck {
+                generation: 5,
+                log: (vanta_rt::MachineId(3), 10_042),
+            },
+            "1e0000006077c77c02005c0008070605040302010500000000000000030000003a27",
+        );
+        pin(
+            b,
+            "ctl-ok",
+            CtlResp::Ok,
+            "10000000092b09fd02005d000807060504030201",
+        );
+        pin(
+            b,
+            "ctl-wrong-gen",
+            CtlResp::WrongGen { generation: 6 },
+            "18000000da5230ae0200380008070605040302010600000000000000",
         );
         pin(
             b,

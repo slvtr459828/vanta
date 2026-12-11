@@ -162,7 +162,7 @@ impl Workload for KvRegister {
     const NAME: &'static str = "kv-register";
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
     // Hiệu chỉnh từ `vsim run --workload kv-register --faults off` (`heal_max` = 487 ms ở 10^3 seed, phase 03).
-    const HEAL_BASE: Duration = Duration::from_millis(540);
+    const HEAL_BASE: Duration = Duration::from_millis(540 + vanta_kv::fd::DETECT_MS);
 
     async fn run(ctx: Ctx) -> History {
         run_kv::<Self>(ctx, vanta_kv::BugFlags::default()).await

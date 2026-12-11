@@ -4,8 +4,8 @@
 //!
 //! # Topology và lỗi
 //! AZ0 = machine 0 (ROOT, không bao giờ là đích fault) + máy client; AZ1-3 mỗi AZ 3 máy, mỗi máy một worker, mỗi AZ một
-//! coordinator (`kv_fleet`). Gen 1 và mọi gen sau do master recovery R3 dựng (`vanta_kv::master`): harness chỉ kích master
-//! (`kv_fleet::kicker`) và đọc `CoreState`. Vai trò đổi máy theo gen nên `Driver` chạy với mọi machine (trừ machine 0) làm
+//! coordinator (`kv_fleet`). Gen 1 và mọi gen sau do master recovery R3 dựng (`vanta_kv::master`): hệ tự phát hiện và tự phục hồi (candidate
+//! `vanta_kv::fd`), harness chỉ đọc `CoreState`. Vai trò đổi máy theo gen nên `Driver` chạy với mọi machine (trừ machine 0) làm
 //! đích partition và KHÔNG có đích process: crash process do `crasher` (client, storage, coordinator, vai trò lõi của
 //! `CoreState` hiện tại). `MachineCrash` TẮT (06b); `SyncError` bật. Không sửa `Driver`.
 //!
@@ -13,7 +13,7 @@
 //! - **Client crash** => transaction đang dở là `Unknown` (invoke đã ghi trước RPC đầu); client thay thế dùng `cid` MỚI
 //!   nên marker và trường `client` của history không trùng client cũ.
 //! - **Crash vai trò lõi** (master, proxy, resolver, log) và **coordinator**: tối đa một cái treo cùng lúc. Coordinator
-//!   được dựng lại ngay; vai trò lõi do kicker phát hiện và kích gen mới.
+//!   được dựng lại ngay; vai trò lõi do master/candidate phát hiện và thay.
 //! - **Partition tường minh** (`chaos`): `Driver` chọn cặp machine không theo vai trò (phần lớn vô nghĩa), nên thêm một
 //!   task cắt đúng các cặp quan trọng của `CoreState` hiện tại (proxy-từng log, proxy-resolver, storage-từng log) và, khi cắt
 //!   proxy-log, thường crash storage ngay giữa lúc đó (C1 của phase 06 cần tổ hợp này). Cùng núm với `Driver`
@@ -21,8 +21,7 @@
 //!
 //! # Heal, liveness và kết thúc (ADR-0015 V6)
 //! `heal` (ngân sách `T`) gồm bốn bước theo thứ tự, vượt ngân sách ở bất kỳ bước nào là `LivenessViolation` kèm tên
-//! bước kẹt: (0) một gen khoẻ: mọi vai trò lõi sống, proxy đã mở, hai lần quan sát cùng gen (kicker vẫn chạy, không kích
-//! ngẫu nhiên, không dặn master chết); (1) mỗi slot client commit được ít nhất một transaction MỚI (bắt đầu sau heal);
+//! bước kẹt: (0) một gen khoẻ: mọi vai trò lõi sống, proxy đã mở, hai lần quan sát cùng gen (không dặn master chết); (1) mỗi slot client commit được ít nhất một transaction MỚI (bắt đầu sau heal);
 //! (2) giết MỌI process client (không còn commit nào đang bay từ client), commit transaction barrier từ ROOT và kéo một
 //! log tới hết version của nó. Mọi commit của client có `cv` nhỏ hơn `cv` barrier nên đã nằm trong log kéo về: log là bản
 //! chốt để checker so; (3) storage đuổi kịp `committed_version` của proxy: một đọc tại GRV mới phải trả đúng giá trị barrier.
@@ -51,7 +50,7 @@ use vanta_rt::{
 use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, swarm};
 
 use crate::history::{Op, Outcome, Recorder, Txn, feed_log};
-use crate::kv_fleet::{Fleet, kicker};
+use crate::kv_fleet::{Fleet, init};
 use crate::kv_sched::{self, Sched};
 use crate::witness::{BARRIER_KEY, MARKER, PRELOAD_PREFIX};
 pub(crate) const CLIENTS: u8 = 3;
@@ -169,7 +168,7 @@ async fn client_loop<S: Scenario>(c: Rc<Cluster<S>>, slot: usize, cid: u8) {
     }
 }
 
-/// Cluster của một seed: `Fleet` (coordinator, worker, kicker) cộng process client.
+/// Cluster của một seed: `Fleet` (coordinator, worker, candidate) cộng process client.
 pub(crate) struct Cluster<S: Scenario> {
     pub(crate) rec: Recorder,
     pub(crate) state: S::State,
@@ -208,10 +207,10 @@ pub(crate) fn topology() -> Topo {
 }
 
 impl<S: Scenario> Cluster<S> {
-    /// Dựng coordinator, worker, kicker và chờ gen 1 `Opened`. `bugs` là cờ đột biến của fixture.
+    /// Dựng coordinator, worker và chờ gen 1 `Opened` (candidate tự tuyển master đầu tiên). `bugs` là cờ đột biến của fixture.
     pub(crate) async fn boot(t: &Topo, bugs: BugFlags) -> Rc<Cluster<S>> {
         let fleet = Fleet::boot(&t.az, bugs);
-        let _ = spawn(kicker(Rc::clone(&fleet)));
+        let _ = spawn(init(Rc::clone(&fleet)));
         while fleet.stable_core().is_none() {
             sleep(Duration::from_millis(1)).await;
         }
@@ -528,7 +527,7 @@ pub struct History {
     pub(crate) stuck: Option<String>,
     /// Số lần `expire` của resolver đã chạy (số đo; không vào digest).
     pub(crate) expires: u32,
-    /// Số đo của recovery (nhãn crash bước 1-8, zombie, kicker): không vào digest.
+    /// Số đo của recovery (nhãn crash bước 1-8, zombie, crash chủ ý): không vào digest.
     pub(crate) rec: Vec<(&'static str, u64)>,
 }
 
@@ -554,7 +553,7 @@ impl HistoryHash for History {
     }
 }
 
-/// Số đo recovery cho `stats`: nhãn crash bước, zombie master, và cơ cấu kích.
+/// Số đo recovery cho `stats`: nhãn crash bước, zombie master, crash chủ ý.
 fn recovery_stats(f: &Fleet) -> Vec<(&'static str, u64)> {
     const STEP: [&str; 8] = [
         "crash_step_1",
@@ -576,18 +575,8 @@ fn recovery_stats(f: &Fleet) -> Vec<(&'static str, u64)> {
     v.extend([
         ("zombie_master", p.zombie.get()),
         ("gens_opened", p.opened_gen.get()),
-        ("kicks", c.kicks),
-        ("kick_dead_role", c.kick_dead_role),
-        ("kick_random", c.kick_random),
-        ("kick_stacked", c.kick_stacked),
-        ("rekick_failed", c.rekick_failed),
-        ("rekick_watchdog", c.rekick_watchdog),
         ("core_crashes", c.core_crashes),
         ("coord_crashes", c.coord_crashes),
-        ("rec_n", c.rec_ge[0]),
-        ("rec_ge_50ms", c.rec_ge[1]),
-        ("rec_ge_200ms", c.rec_ge[2]),
-        ("rec_ge_800ms", c.rec_ge[3]),
     ]);
     v
 }
@@ -602,12 +591,12 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
 
     // M2a không crash máy (docs/fault-model.md, 06b): `Driver` dùng `Targets.machines` cho cả crash máy lẫn partition, nên
     // tắt `MachineCrash` và giữ mọi machine làm đích partition. Crash process do `crasher` (đích đổi theo gen nên không
-    // đưa cho `Driver`); `SyncError` bật: coordinator và log tự crash khi `sync` lỗi, harness dựng lại coordinator và
-    // kicker thay vai trò chết.
+    // đưa cho `Driver`); `SyncError` bật: coordinator và log tự crash khi `sync` lỗi, harness chỉ dựng lại coordinator
+    // (init của máy); vai trò chết khác do master/candidate phát hiện và thay (phase 06a).
     let mut ctx = ctx;
     swarm::disable(&mut ctx.faults, &[FaultKind::MachineCrash]);
-    // Kích ngẫu nhiên và "master chết ở bước k" là crash process: theo núm `crash_process_every`. Không có thì lịch kích
-    // cố định (một lần giữa giai đoạn lỗi) để `--faults off` vẫn đo được heal có kèm một recovery.
+    // "Master chết ở bước k" là crash process: theo núm `crash_process_every`. Không có thì crash master một lần giữa giai
+    // đoạn lỗi để `--faults off` vẫn đo được heal có kèm một recovery (hệ tự phát hiện, không ai kích).
     if ctx.faults.crash_process_every.as_nanos() > 0 {
         c.fleet.chaos.set(true);
     } else {
@@ -617,7 +606,7 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         );
         let _ = spawn(async move {
             sleep(half).await;
-            f.force_kick.set(true);
+            let _ = f.crash_master();
         });
     }
     let end = now() + ctx.fault_window;
@@ -654,9 +643,10 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         .await;
     let stuck = fin.is_none().then(|| {
         format!(
-            "heal phase did not finish within T: stuck at step '{}', slots without a new commit {:?}",
+            "heal phase did not finish within T: stuck at step '{}', slots without a new commit {:?}; {}",
             stage.get(),
-            c.live.missing()
+            c.live.missing(),
+            c.fleet.describe()
         )
     });
     History {

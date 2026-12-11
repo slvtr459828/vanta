@@ -5,6 +5,7 @@
 pub mod client;
 pub mod coord;
 pub mod core_state;
+pub mod fd;
 pub mod log;
 pub mod master;
 pub mod msg;
@@ -102,6 +103,8 @@ pub struct BugFlags {
     pub d11: bool,
     /// Master (D14): chép lịch sử vào log thay thế bỏ sót batch cuối, và không kiểm `end == RV` sau `Copy`.
     pub d14: bool,
+    /// Candidate (D16, liveness): không chờ theo thứ tự, không backoff, tuyển lại ngay khi master mình tuyển chết.
+    pub d16: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition

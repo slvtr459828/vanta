@@ -88,10 +88,13 @@ async fn wait_recovery<S: Scenario>(
     None
 }
 
-/// Kích một recovery (lịch cố định của `--faults off`, dùng lại cờ `force_kick`) rồi đợi master vào bước `lo..=hi`.
+/// Gây một recovery bằng cách crash master hiện tại (hệ tự phát hiện sau `T_FD` rồi tuyển gen kế), rồi đợi master mới vào
+/// bước `lo..=hi`.
 async fn kick_and_wait<S: Scenario>(c: &Cluster<S>, lo: u8, hi: u8) -> Option<u64> {
-    c.fleet.force_kick.set(true);
-    wait_recovery(c, lo, hi, Duration::from_millis(600)).await
+    if !c.fleet.crash_master() {
+        return None;
+    }
+    wait_recovery(c, lo, hi, Duration::from_millis(1500)).await
 }
 
 fn role_pid<S: Scenario>(c: &Cluster<S>, a: vanta_rt::Addr) -> Option<vanta_rt::ProcessId> {
@@ -161,18 +164,22 @@ async fn log_rot<S: Scenario>(c: &Rc<Cluster<S>>) -> bool {
     let (Some(px), Some(lg)) = (role_pid(c, core.proxy), role_pid(c, log)) else {
         return false;
     };
-    // Proxy chết trước: kicker thấy vai trò chết và kích recovery sau `DEAD_GRACE`; log đã được dựng lại từ lâu.
+    // Proxy chết trước: master thấy `Hb` của nó im sau `T_FD` rồi tuyển gen kế; log kịp được dựng lại (từ đĩa đã rot) trước đó.
     f.crash_core(px, false);
     if sim::crash_process(lg).is_err() {
         return true;
     }
-    f.hold_log(lg);
     rot_file(log.0, core.generation).await;
-    f.release_log(lg);
+    if let Some(row) = f.row_of(lg) {
+        f.respawn_log(&row);
+    }
     true
 }
 
 async fn half_write<S: Scenario>(c: &Rc<Cluster<S>>) -> bool {
+    if !c.fleet.crash_master() {
+        return false;
+    }
     let Some(g) = wait_recovery(c, 5, 6, Duration::from_millis(2000)).await else {
         return false;
     };
@@ -268,8 +275,11 @@ async fn stale_commit<S: Scenario>(c: &Rc<Cluster<S>>) -> bool {
         return false;
     };
     c.rec.set_rv(idx, rv);
-    f.force_kick.set(true);
-    let until = now() + Duration::from_millis(1500);
+    if !f.crash_master() {
+        c.rec.finish(idx, Outcome::Aborted("not_sent"));
+        return false;
+    }
+    let until = now() + Duration::from_millis(2000);
     let new = loop {
         match f.stable_core() {
             Some(n) if n.generation > core.generation => break n,
