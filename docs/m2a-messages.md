@@ -128,7 +128,10 @@ Quorum register (ADR-0016). Gửi tới từng coordinator; đa số quyết đ�
   do từng vai trò giải mã (như `Key`/`Value` mờ ở M1). Chốt ở phase 01 để không phát minh kiểu theo vai trò trước phase 05a.
 - `Hb{gen, step}`: `step` là số bước recovery master đang chạy (0 = trạng thái bình thường); ứng viên chỉ ngắt khi `step` không
   đổi trong timeout recovery (ADR-0017 R5).
-- `LogStuck{gen, log}`: proxy gửi khi một log không ack trong `T_fd`; master tự chạy recovery `g+1`.
+- `LogStuck{gen, log}`: proxy gửi khi một log không ack trong `T_fd` (lặp mỗi `T_fd` khi còn kẹt); master gen đó bàn giao cho gen kế
+  (tuyển `Recruit(Master, g+1)` trên máy mình rồi thoát). **Đã hiện thực ở phase 06a** (`crates/vanta-kv/src/fd.rs`, `msg.rs`
+  `CtlReq`/`CtlResp`, cổng điều khiển = cổng vai trò + 5): `Hb` gửi mỗi `HB_PERIOD` 40 ms, chết khi `T_FD` = 160 ms không có ack; candidate
+  nghe `Hb` ở `CAND_PORT` 9001.
 
 ### Lỗi client (V5)
 `WrongGen{gen}`, `TooOld`, `Unknown` (xem bảng proxy). Không thêm biến thể khác. `Conflict`: transaction bị resolver từ chối.
@@ -176,11 +179,11 @@ Domain = Node { label: bytes, children: Vec<Domain> } | Leaf { worker: Addr }
   epoch 2.
 - Pin golden sinh ở phase 02–06 là **nháp**: sinh lại tự do trong khi `FORMAT_EPOCH` = 2 chưa khoá. **Phase 07 khoá.**
   Không tăng lên 3 giữa chừng; sửa byte trước khoá thì chỉ sinh lại pin.
-- `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 16): 11 → 12 ở commit `288f879` (phase 00 quyết định, hoà cả log server và
+- `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 17): 11 → 12 ở commit `288f879` (phase 00 quyết định, hoà cả log server và
   coordinator); 12 → 13 ở phase 03 (topology tĩnh mới: 3 log trên 3 AZ, GRV qua append, đẩy KCV làm đổi lịch sử mọi workload `kv-*`);
   13 → 14 ở phase 05a (worker, master recovery 8 bước, `Recruit`/`Open`, client dò gen: đổi topology, lịch spawn và số lần rút RNG của
-  mọi workload `kv-*`; `codec-fuzz-kv` đổi vì thêm message 38/39/80/81); sửa harness (barrier dò lại gen, kicker dựng lại log của core ghi dở) 14 → 15 ở commit sửa liveness soak 10⁶ vòng 1; 15 → 16 ở vòng 2 (kicker không dựng lại log đã bị gen sau thay trên cùng máy); phase 06b tăng 16 → 17 khi thêm `AzLoss`/`AzPartition`.
-  `crates/vanta-rt/tests/golden.rs` (`assert_eq!(SEED_EPOCH, 16, …)`, dòng 19) phải sửa mỗi lần `SEED_EPOCH` đổi, cùng `golden/digests.txt`.
+  mọi workload `kv-*`; `codec-fuzz-kv` đổi vì thêm message 38/39/80/81); sửa harness (barrier dò lại gen, kicker dựng lại log của core ghi dở) 14 → 15 ở commit sửa liveness soak 10⁶ vòng 1; 15 → 16 ở vòng 2 (kicker không dựng lại log đã bị gen sau thay trên cùng máy); 16 → 17 ở phase 06a (bỏ kicker của harness, master tự động, failure detector, `Hb`/`LogStuck`: đổi lịch process và RNG của mọi `kv-*`; `codec-fuzz-kv` đổi vì thêm message 90–93 và 56 qua `CtlReq`/`CtlResp`); phase 06b tăng 17 → 18 khi thêm `AzLoss`/`AzPartition`.
+  `crates/vanta-rt/tests/golden.rs` (`assert_eq!(SEED_EPOCH, 17, …)`, dòng 19) phải sửa mỗi lần `SEED_EPOCH` đổi, cùng `golden/digests.txt`.
 
 ## Giả định đã dùng (chốt ở phase 01)
 - Giữ trường M1 của `Commit` (`reads/writes/wranges`) và `Committed{cv, idx}`, thêm `gen`: phase 01 viết gọn `Commit{rv, txn}`,

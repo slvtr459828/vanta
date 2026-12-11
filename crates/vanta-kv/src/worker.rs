@@ -1,10 +1,11 @@
-//! Worker: một process mỗi máy AZ1-3, dựng vai trò khi master (hoặc harness, cho master đầu tiên) gửi `Recruit`.
+//! Worker: một process mỗi máy AZ1-3, dựng vai trò khi master gửi `Recruit`; master đầu tiên và mọi master thay thế do candidate (`fd`, máy đầu mỗi AZ, chạy trong chính process worker)
+//! tuyển.
 //!
 //! - Mỗi `(role, gen)` là một process riêng, cổng `role_port(gen, role)` và tên file do chính vai trò quyết (log dùng
 //!   `log-{gen}-...` trên đĩa của máy, nên MỘT máy chỉ chạy một log sống: `Recruit(Log)` giết log cũ của máy trước,
 //!   rồi log mới tự phục hồi từ đĩa như một log khởi động lại).
 //! - `Recruit` idempotent theo `(role, gen)` khi process còn sống (master retry sau reply mất).
-//! - Worker không tự dựng lại vai trò: máy khởi động lại thì harness dựng lại worker, master mới tuyển lại vai trò.
+//! - Worker không tự dựng lại vai trò: máy khởi động lại thì harness dựng lại worker; master tự phát hiện vai trò chết (`Hb`, `LogStuck`) và tuyển lại, log chết thì khởi động lại tại chỗ từ đĩa (`Recruit(Log, gen cũ)`).
 //! - [`Roster`] là sổ vai trò (`gen, role -> addr, pid`) worker ghi, harness đọc để chọn đích fault và biết vai trò nào
 //!   chết. Trạng thái "đang tuyển" không có: `Recruit` spawn đồng bộ trong handler nên không có khoảng giữa để quan sát.
 use std::cell::{Cell, RefCell};

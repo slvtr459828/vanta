@@ -338,7 +338,7 @@ Quy ước tên: bug mới `D1..`; bản log server của bug M0 giữ tên gố
 | D12 | GRV trả `committed_version` không qua batch append | thế hệ mới commit khi proxy cũ còn sống | R4 | 05b |
 | D13 | proxy ack khi 2/3 | log chậm bị khoá, recovery chọn nó | không | 05b |
 | D14 | chép lịch sử bỏ sót batch cuối | thay log | kiểm `end == RV` sau `Copy` | 05b |
-| D16 | ứng viên không lùi | nhiều ứng viên cùng hết timeout (liveness) | không | 06a |
+| D16 | ứng viên không lùi: bỏ stagger `i × T_fd` và backoff, relaunch ngay khi process master của mình chết (cờ `kv-d16`) | nhiều ứng viên cùng hết timeout, kẹt gen ở đuôi mạng dài (liveness) | không | 06a |
 
 ### Số đo phase 02 (log server bền, workload `log-server*`, 10^4 seed, fault bật)
 
@@ -395,6 +395,35 @@ oracle không còn miễn (a)/(b1) trong seed có bit flip, seed 4534 sạch. Gi
 Chi phí (`vsim run -j 8`, bản đúng, 10^4 seed, fault bật): ms/seed median 34,6, p95 100,7, max 224,6 (trước hai-sync-mỗi-ghi: 35 / 98 / 263; sim thời gian ảo nên hai `sync` thêm gần như không đổi chi phí thật); fault tắt (10^3 seed) median 84 (không có crash máy cắt ngắn
 ứng viên); `heal_max` 123 ms với `T` = 10 x `HEAL_BASE` (40 ms) = 400 ms. `HEAL_BASE` cao hơn số đo không lỗi (6 ms) vì phải phủ lần coordinator khởi động lại
 ngay trước heal: nó chờ `ZOMBIE_QUIESCE` 60 ms. Tăng `golden/allocs.txt` của 4 workload kv (byte, không phải số alloc): `BugFlags` thêm 3 cờ nằm trong future của mọi vai trò.
+
+### Số đo phase 06a: master tự động, catalog với fault bật (gate A4a, phần catalog)
+
+`vsim run --workload <tên> --seeds A..B --liveness-k 3`, 10 shard × 1000 seed trên GitHub Actions (soak 10^4, fault bật, kicker của harness đã bỏ), commit `ae52d5d`
+(D5 sau khi đổi lịch) / `b76e8d6` (các workload còn lại, cùng code kv). `p` = tỉ lệ seed đỏ; seed nhỏ nhất là seed đỏ đầu tiên (verdict hoặc panic).
+
+| Bug | N | p | Seed fail thấp nhất | so với 05b |
+|---|---|---|---|---|
+| D5 (`kv-d5`) | 10^4 | 2,43% (243 safety) | 2 | 32,00% (lịch đổi, xem dưới) |
+| D6 | 10^4 | 0,73% (73 safety) | 299 | 4,25% |
+| D7 | 10^4 | 46,14% (348 liveness + 4266 panic) | 1 | 56,65% |
+| D8 | 10^4 | 40,26% (4026 safety) | 1 | 43,90% |
+| D9 | 10^4 | 8,90% (890 panic) | 3 | 32,60% |
+| D10 | 10^4 | 0,98% (98 safety) | 112 | 0,81% |
+| D11 | 10^4 | 1,79% (179 safety) | 2 | 46,15% |
+| D12 | 10^4 | 16,32% (1632 safety) | 6 | 1,11% |
+| D13 | 10^4 | 2,24% (224 safety) | 167 | 5,20% |
+| D14 | 10^4 | 41,71% (9 safety + 4162 panic) | 2 | 23,30% |
+| **D16** (`kv-d16`) | 10^4 | **15,11% (1511 liveness)** | 0 | mới |
+| K7 | 10^4 | 0,03% (3 safety) | 1728 | 0,02% |
+
+Bản đúng (4 workload gate, 10^4 seed mỗi cái, `--liveness-k 3`): sạch 10000/10000. Đối chứng `kv-d5-ctl`, `kv-d8-ctl`, `kv-d10-ctl`, `kv-d11-ctl`: sạch.
+K1-K6, K9, K10, `kv-noresolver`, C1 vẫn bắt hết (p từ 2,3% của K9 tới 95% của K4; seed nhỏ nhất K3 9, K9 101, C1 1, còn lại 0-1).
+
+**D16** cài vào candidate: bỏ `i × T_fd` và backoff, relaunch ngay khi process master của chính nó chết. Churn gen (tới ~190 gen/seed) làm heal không xong trong `T`: bắt bằng liveness.
+
+**Đổi lịch D5 (06a).** Lịch cũ ép gen kế bằng "kích" của harness trong khi master cũ còn sống; không còn kích nữa. Crash master (thay thế trực tiếp) làm sequencer chết theo nên proxy gen cũ hết
+commit để gửi lại `Append` sau khi log restart, D5 không bắt được (0/10^4). Lịch mới `LockedLogsRestart` cắt máy master khỏi các máy candidate không chứa vai trò lõi của gen: `Hb` im, candidate nghi nhầm và tuyển gen
+kế trong khi gen cũ vẫn nhận commit; qua bước 2 thì crash và dựng lại cả ba log như cũ. p giảm 32% → 2,43% vì phải trúng cả cửa sổ cắt và có candidate ở máy rảnh.
 
 ### Số đo phase 05b: checker R6 và mutant recovery D5-D14 (gate A3, phần catalog)
 

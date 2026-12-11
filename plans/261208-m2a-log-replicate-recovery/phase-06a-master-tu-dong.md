@@ -4,7 +4,7 @@
 - ADR-0017 R5; `docs/fault-model.md`; `crates/vanta-rt/src/sim/{mod,faults}.rs`.
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 1.5w
+- Ưu tiên: P1 · Trạng thái: Done (cổng A4a 10⁴; soak 10⁶ chưa chạy) · Effort: 1.5w
 - Bỏ harness kích recovery. Hệ tự phát hiện lỗi và tự phục hồi trước **crash process**. Crash máy, mất AZ, cổng thời gian
   là phase 06b.
   <!-- Red Team: tách phase 06 thành 06a (master tự động, cổng chỉ crash process) và 06b - 2026-12-08 -->
@@ -38,3 +38,10 @@
 ## KHÔNG làm
 - Crash máy, mất AZ, partition theo AZ, cổng thời gian, pause (06b).
 - Lease, cluster controller riêng (đã bác).
+
+## Kết quả (hiện thực)
+- `crates/vanta-kv/src/fd.rs` (failure detector, candidate, `Hb`), `master.rs` (không còn `STEP_TIMEOUT`; `lead`/`handoff`/`revive`; master tự dựng lại log chết), `proxy.rs` (`LogStuck`),
+  `worker.rs` (candidate chạy trong process worker máy đầu mỗi AZ), `kv_fleet.rs`/`kv_harness.rs` (bỏ kicker, chỉ còn fault).
+- `k` = 4, `T_fd` = 160 ms, `DETECT` = 480 ms, `T` mới và đo đạc: xem `plan.md` mục "Failure detector, `T_fd` và `T` (phase 06a)".
+- D16 bắt 15,11% ở 10^4 (seed 0); catalog D5-D14, K7 vẫn bắt trong 10^4 với fault bật (`docs/bug-catalog.md`, "Số đo phase 06a"). Lịch D5 đổi sang cắt master khỏi candidate (crash master làm chết sequencer nên không còn commit để gửi lại).
+- Lịch D8/D10/D11 đổi sang crash process đúng lúc (`crash_master`, `crash_process`) thay `force_kick`/`hold_log`.

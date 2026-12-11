@@ -32,7 +32,7 @@ Validation Log), `../../docs/adr/0016-coordinator-la-quorum-register.md` (C1–C
 | 4 | Coordinator register chạy riêng | A2 | Done | 1.5w | [phase-04](./phase-04-coordinator-register.md) |
 | 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Done | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
 | 5b | Checker R6 và catalog recovery | A3 | Code xong, chờ 10⁶ CI | 1.5w | [phase-05b](./phase-05b-checker-catalog-recovery.md) |
-| 6a | Master tự động, R5, `LogStuck` (cổng chỉ crash process) | A4 | Pending | 1.5w | [phase-06a](./phase-06a-master-tu-dong.md) |
+| 6a | Master tự động, R5, `LogStuck` (cổng chỉ crash process) | A4 | Done (cổng 10^4; 10^6 do luồng chính chạy) | 1.5w | [phase-06a](./phase-06a-master-tu-dong.md) |
 | 6b | Crash máy, mất AZ, fault budget, cổng thời gian (pause tuỳ chọn) | A4 | Pending | 2w | [phase-06b](./phase-06b-crash-may-mat-az.md) |
 | 7 | Soak, determinism, golden, cổng ra M2a | — | Pending | 1.2w | [phase-07](./phase-07-cong-ra.md) |
 
@@ -186,6 +186,7 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
   **Thực tế (phase 05a):** 13 → 14 (worker, master recovery, client dò gen đổi lịch và RNG của mọi `kv-*`; `codec-fuzz-kv` đổi vì thêm
   message 38/39/80/81); 06b sẽ là 14 → 15.
   **Thực tế (phase 05b):** 14 → 16 (hai vòng sửa harness ở cổng 10⁶ đổi lịch recovery); 06b sẽ là 16 → 17.
+  **Thực tế (phase 06a):** 16 → 17 (bỏ kicker, master tự động, failure detector); 06b sẽ là 17 → 18.
 - **Đo lại ms/seed sau phase 03 (`kv-random`, 300 seed, `user+sys`/300, trung vị 5 lần xen kẽ với build M1 trên main, máy tải cao, load avg ~13-22):**
   M1 155 ms, M2a phase 03 245 ms (tỉ lệ 1,58×; từng cặp 1,33-2,2×). Số tuyệt đối đo trên máy đang tải gấp đôi hôm đo phase 00 (M1
   hôm đó 75,5 ms), nên chỉ tỉ lệ đáng tin: 1,58 × 75,5 ≈ 119 ms, dưới ngưỡng 200 (và dưới 130,7 của spike). txn/seed ≈ 794 (100 seed).
@@ -205,6 +206,22 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
     `--faults off`, 10³ seed: 458 / 365 / 564 / 589 ms (`kv-register` vượt `HEAL_BASE` 9%, các workload còn lại dưới; đều dưới `T`); lỗi bật, 10³ seed mỗi workload: `heal_max` 785 / 800 / 857 / 767 ms so với `T` = 1500 / 1260 / 1980 / 1620 ms (dư ≥ 1,6×). Công thức `T = k × HEAL_BASE`
     thay công thức `T_fd + …` của kế hoạch gốc vì chưa có failure detector ở M2a (06a thêm; xét lại `T` lúc đó).
   - Kích của harness (cửa sổ fault): kích ngẫu nhiên 1/400 mỗi nhịp 5 ms khi khoẻ, kích chồng 1/150 mỗi nhịp khi đang recovery, master chết khi vào bước k (k đều trên 1–8) ở 40% gen; kích `dead_role` chỉ sau `DEAD_GRACE` 300 ms (log chết được dựng lại tại chỗ trong ≤ 200 ms nên không cần gen mới) và cả khi gen chốt có master đã thoát (bị gen cao hơn chặn rồi gen đó không chốt được: không kích thì heal kẹt, thấy ở seed 2251 và 8368 của kv-random 10⁴). Số gen mở: ≈ 5,2/seed (trước khi giảm: 23,5; 10³ seed mỗi workload: 5147–5232 gen); nhãn `crash_step_1..8` 149–203 hit và `zombie_master` 111–154 hit mỗi 10³ seed.
+- **Failure detector, `T_fd` và `T` (phase 06a).** Công thức và giá trị:
+  - `T_fd = k × NET_P999`, `NET_P999` = p99.9 trễ MỘT CHIỀU của hồ sơ mạng tĩnh kể cả đuôi swarm: nền `DEFAULT_LINK` 200 µs + jitter < 100 µs (tối đa 300 µs),
+    đuôi dài nhân tối đa 128× (`TAIL_Q8`) ở `tail_ppm` lớn nhất của swarm (200 000) = 38,4 ms, làm tròn **`NET_P999` = 40 ms**.
+  - **`k` = 4 ⇒ `T_fd` = 160 ms.** Lý do: một vòng `Hb`+`HbAck` ở p99.9 tệ nhất là 2 × 40 = 80 ms, cộng một chu kỳ nhịp (`HB_PERIOD` 40 ms) vẫn dưới `T_fd` với dư; k = 3 (120 ms) sát cận
+    đó nên nghi nhầm master khoẻ khi đuôi dài + mất kết nối; k lớn hơn chỉ làm phát hiện chậm. Cận dưới cứng: `T_fd` > `RpcClient` assert (70 ms) nên k ≥ 2. Kết nối rớt (`conn_drop`) không được tính là master chết: `beat` thử lại, chỉ coi chết khi `T_fd` không có ack từ lần ack cuối (bản đầu coi mọi lỗi RPC là chết nên nghi nhầm).
+  - Candidate `i` chờ thêm `i × T_fd`, jitter `below(T_fd << min(fails-1, 4))` từ `Rng` sim khi recovery trước hỏng; timeout kẹt của một bước recovery `2000 ms << min(fails, 3)`
+    (> bước 4 chép 64 MiB ≈ 1,7 s, thay `STEP_TIMEOUT`).
+  - **`T` xét lại:** `T = k_live × HEAL_BASE`, `HEAL_BASE = (heal ổn định đo ở --faults off) + DETECT`, **`DETECT` = 3 × `T_fd` = 480 ms** (`fd::DETECT_MS`): lúc heal bắt đầu một master có thể vừa chết
+    mà hệ cần `T_fd` để nghi, tối đa `2 × T_fd` stagger của candidate cuối rồi mới tuyển, trước khi recovery (~35 ms) chạy. Giá trị mới (`k_live` = 3): **`kv-random` 980 → T = 2940 ms; `kv-bank` 900 → 2700; `kv-write-skew` 1140 → 3420;
+    `kv-register` 1020 → 3060**. Không phải nới để xanh: gate preload 64 MiB (`--preload-bytes 67108864`) cần một recovery chạy dở lúc heal bắt đầu (phát hiện + dựng lại log tại chỗ + replay 64 MiB ≈ 1,1 s) trước
+    khi barrier chạy, và `T` cũ (1500 ms) không có chỗ cho phần phát hiện. D16 vẫn bắt (15,11%).
+  - Đo (10^4 seed mỗi workload, GitHub, lỗi bật): `heal_max` 2165 / 1412 / 2028 / 2002 ms (`kv-random` / `kv-bank` / `kv-write-skew` / `kv-register`) so với `T` = 2940 / 2700 / 3420 / 3060 ms. Dư của `kv-random` chỉ 1,36×:
+    nếu soak 10^6 lộ liveness của `kv-random`, nghĩ tới `DETECT` lớn hơn trước khi nghi ADR.
+  - ms/seed (wall, trung vị 10 shard GitHub, 10^4 seed) so với 05b (run 48565167518, trung vị 10 shard × 10^5): `kv-random` 36,2 vs 27,5 ms (1,32×); `kv-bank` 38,0 vs 30,4 (1,25×); `kv-write-skew` 34,9 vs 27,4 (1,27×);
+    `kv-register` 34,4 vs 26,9 (1,28×); đều dưới ngưỡng dừng 1,5×.
+  - `SEED_EPOCH` 16 → 17; **06b sẽ là 17 → 18**.
 - **Log process chết không tự về (05a).** Cả ba log của gen chốt chết (`SyncError`, crash) thì `Lock` không bao giờ có trả lời và recovery kẹt vĩnh viễn: 9/100 seed kẹt ở heal trước khi sửa.
   Harness dựng lại tại chỗ (từ đĩa, độ trễ 0–200 ms) mọi log của `CoreState` chốt đã chết; log thay thế của gen chưa chốt do master tuyển lại (`call_new`). `Probe` (master → harness) là
   nguồn đích crash động, không phải `peek` register: cùng thông tin, ghi ngay sau khi `write` thành công.
