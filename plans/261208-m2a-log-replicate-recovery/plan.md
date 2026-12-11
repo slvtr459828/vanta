@@ -32,7 +32,7 @@ Validation Log), `../../docs/adr/0016-coordinator-la-quorum-register.md` (C1–C
 | 4 | Coordinator register chạy riêng | A2 | Done | 1.5w | [phase-04](./phase-04-coordinator-register.md) |
 | 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Done | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
 | 5b | Checker R6 và catalog recovery | A3 | Code xong, chờ 10⁶ CI | 1.5w | [phase-05b](./phase-05b-checker-catalog-recovery.md) |
-| 6a | Master tự động, R5, `LogStuck` (cổng chỉ crash process) | A4 | Done (cổng 10^4; 10^6 do luồng chính chạy) | 1.5w | [phase-06a](./phase-06a-master-tu-dong.md) |
+| 6a | Master tự động, R5, `LogStuck` (cổng chỉ crash process) | A4 | Done | 1.5w | [phase-06a](./phase-06a-master-tu-dong.md) |
 | 6b | Crash máy, mất AZ, fault budget, cổng thời gian (pause tuỳ chọn) | A4 | Pending | 2w | [phase-06b](./phase-06b-crash-may-mat-az.md) |
 | 7 | Soak, determinism, golden, cổng ra M2a | — | Pending | 1.2w | [phase-07](./phase-07-cong-ra.md) |
 
@@ -230,6 +230,10 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
   nguồn đích crash động, không phải `peek` register: cùng thông tin, ghi ngay sau khi `write` thành công.
 - **Soak 10⁶ (run 48284058429, 9 seed liveness ~1/10⁵, sửa ở `SEED_EPOCH` 15).** Hai nguyên nhân, cả hai ở harness (không phải ADR): (A) 8/9 seed: `barrier` kéo log của một gen đã bị thay giữa lúc heal; `Pull` trên segment gen cũ bị khoá không bao giờ tới KCV của commit barrier và trả `Batches` rỗng (không `WrongGen`), nên kéo mãi. Sửa: sau `STALE_PULLS` = 8 lần `Pull` rỗng liên tiếp (~400 ms, 4 nhịp heartbeat) dò lại `CoreState`, đổi gen thì làm lại. (B) kv-bank 234349: gen 13 ghi `CoreState` dở (log mới của nó chưa chốt), gen 15 đọc lại đúng core đó làm `old`, `Lock` xong thì log chết (`SyncError`) mà kicker chỉ dựng lại log của core CHỐT nên `InitSegment` (bước 4) chờ tới `REC_WATCHDOG` 1 s, cộng recovery kế và barrier là 1,26 s = `T`. Sửa: `revive_logs` dựng lại cả log của gen cao hơn gen chốt. `T` giữ nguyên; heal seed đó 425 ms.
   **Vòng 2 (run 48340571392, 20 seed panic, `SEED_EPOCH` 16):** bản sửa B làm dựng lại log cũ mà không xét một máy chỉ một log sống (`Recruit(Log)` giết log gen thấp hơn của máy): log bị gen sau thay vẫn bị dựng lại, hai process ghi chung đĩa, ra `Log { resp: Gap }` của proxy (13 seed) và `record độ dài khác chỉ mục` của log (7 seed). Sửa: chỉ dựng lại log mới nhất của máy (`newest_log_on_machine`). Assert của log đúng (hai incarnation sống trên một đĩa nằm ngoài mô hình fault), không đổi log server.
+- **Đo ms/seed sau phase 06a (GitHub runner `ubuntu-24.04`, user time/seed, 4 workload gate × 10⁴, cùng ma trận):** M1 (`6d757fa`, run 48724041551)
+  kv-random 62,1 / kv-bank 75,2 / kv-register 42,2 / kv-write-skew 47,4 ms; 06a (`b76e8d6`, run 48709467687) 161,8 / 145,8 / 148,7 / 152,4 ms.
+  Tỉ lệ kv-random (cùng phép đo các phase trước) **2,61×** → 75,5 × 2,61 ≈ **197 ms < 200**, sát ngưỡng. Workload khác tỉ lệ cao hơn
+  (1,9–3,5×) vì M1 rẻ hơn ở chúng; ngưỡng vẫn theo kv-random như đã chốt. Phase 06b gần như chắc vượt 200: phải hỏi người dùng trước khi làm.
 - **Đo ms/seed sau phase 05a (kv-random, 300 seed, `-j 2`, user+sys, 7 lượt xen kẽ với binary M1 6d757fa, máy có tải 5–10 từ tiến trình khác):** M1 77,6 ms/seed, M2a 173,8 ms/seed, tỉ lệ **2,24×** (trung vị theo cặp 2,22×); 75,5 × 2,24 = **169 ms < 200 ms**. Lần đo trước khi giảm kích (máy rảnh): 3,18× (M1 56,1, M2a 178,4 ms/seed, 23,5 gen/seed), chạm ngưỡng dừng. Lưu ý: ở lần đo rảnh M1 chỉ 16,8 s/300 seed; so M2a lượt nhanh nhất lần này (45,8 s) với mốc rảnh đó ra 2,7× (≈ 205 ms), nên con số nằm sát ngưỡng và phụ thuộc tải máy. `polls/seed` 59.944 (M1) → ~140.000 (M2a): chi phí còn lại chủ yếu là hạ tầng recovery chạy cả khi ít kích, không phải số gen.
 
 ## Rủi ro chính

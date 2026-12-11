@@ -4,7 +4,7 @@
 - ADR-0017 R5; `docs/fault-model.md`; `crates/vanta-rt/src/sim/{mod,faults}.rs`.
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Done (cổng A4a 10⁴; soak 10⁶ chưa chạy) · Effort: 1.5w
+- Ưu tiên: P1 · Trạng thái: Done (cổng A4a đạt 2026-12-11) · Effort: 1.5w
 - Bỏ harness kích recovery. Hệ tự phát hiện lỗi và tự phục hồi trước **crash process**. Crash máy, mất AZ, cổng thời gian
   là phase 06b.
   <!-- Red Team: tách phase 06 thành 06a (master tự động, cổng chỉ crash process) và 06b - 2026-12-08 -->
@@ -45,3 +45,10 @@
 - `k` = 4, `T_fd` = 160 ms, `DETECT` = 480 ms, `T` mới và đo đạc: xem `plan.md` mục "Failure detector, `T_fd` và `T` (phase 06a)".
 - D16 bắt 15,11% ở 10^4 (seed 0); catalog D5-D14, K7 vẫn bắt trong 10^4 với fault bật (`docs/bug-catalog.md`, "Số đo phase 06a"). Lịch D5 đổi sang cắt master khỏi candidate (crash master làm chết sequencer nên không còn commit để gửi lại).
 - Lịch D8/D10/D11 đổi sang crash process đúng lúc (`crash_master`, `crash_process`) thay `force_kick`/`hold_log`.
+
+## Kết quả cổng A4a (2026-12-11)
+- **Đạt** ở `1c63976`: soak 10⁶ × 4 workload (run 48752042328, 40/40 shard xanh, `--liveness-k 3`), ci 48747112903, cross-arch 48747113020.
+- Vòng sửa 1/3: soak 10⁶ ở `bfbee90` (run 48724470076) đỏ 1 seed liveness kv-write-skew 429393. Không phải hệ kẹt: `Ok` muộn của
+  `write(6)` đè `Probe::confirmed` về gen 6 sau khi gen 7 đã chốt, harness chờ gen đã chết. Sửa `1c63976`: `Probe::confirmed` chỉ tăng gen.
+  Digest không đổi, `SEED_EPOCH` 17.
+- ms/seed ≈ 197 (tỉ lệ 2,61× so M1 trên cùng runner), sát ngưỡng 200; xem `plan.md`.
