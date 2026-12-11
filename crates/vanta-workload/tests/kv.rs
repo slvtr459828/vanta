@@ -65,6 +65,8 @@ fn soak_liveness_regressions_pass() {
         ("kv-register", 9699),
         ("kv-register", 9700),
         ("kv-register", 2846),
+        // Cổng 10^6 của 06a (run 48724470076): `Ok` của `write(6)` tới master muộn hơn `write(7)` và đè `confirmed` về gen 6.
+        ("kv-write-skew", 429393),
     ] {
         let r = (find(name).expect("registered").run)(seed, &opts);
         assert_eq!(r.verdict, Verdict::Pass, "{name} seed {seed}");

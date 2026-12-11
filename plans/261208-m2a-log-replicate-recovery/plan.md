@@ -222,6 +222,9 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
   - ms/seed (wall, trung vị 10 shard GitHub, 10^4 seed) so với 05b (run 48565167518, trung vị 10 shard × 10^5): `kv-random` 36,2 vs 27,5 ms (1,32×); `kv-bank` 38,0 vs 30,4 (1,25×); `kv-write-skew` 34,9 vs 27,4 (1,27×);
     `kv-register` 34,4 vs 26,9 (1,28×); đều dưới ngưỡng dừng 1,5×.
   - `SEED_EPOCH` 16 → 17; **06b sẽ là 17 → 18**.
+- **Cổng 10⁶ của 06a (run 48724470076, 1/4·10⁶ seed đỏ: kv-write-skew 429393, liveness).** Không phải lỗi hệ, không phải `T` quá chặt: lỗi của `Probe`. Master gen 6 `write(6)` xong ở 2/3 coordinator lúc 10224 ms, gen 7
+  `read(7)` thấy gen 6, `write(7)` xong lúc 10245 ms (hợp lệ), nhưng `Ok` của `write(6)` tới master 6 muộn (trễ đuôi) lúc 10260 ms và master 6 ghi đè `confirmed` về gen 6. Harness chờ gen 6 (master, proxy đã chết) ổn định
+  trong khi gen 7 đã `Opened` và khoẻ. Sửa: `confirmed` chỉ tăng gen. `T`, `T_fd`, `DETECT`, digest (golden 220 dòng giữ nguyên) và `SEED_EPOCH` (17) không đổi; 06b vẫn là 17 → 18.
 - **Log process chết không tự về (05a).** Cả ba log của gen chốt chết (`SyncError`, crash) thì `Lock` không bao giờ có trả lời và recovery kẹt vĩnh viễn: 9/100 seed kẹt ở heal trước khi sửa.
   Harness dựng lại tại chỗ (từ đĩa, độ trễ 0–200 ms) mọi log của `CoreState` chốt đã chết; log thay thế của gen chưa chốt do master tuyển lại (`call_new`). `Probe` (master → harness) là
   nguồn đích crash động, không phải `peek` register: cùng thông tin, ghi ngay sau khi `write` thành công.

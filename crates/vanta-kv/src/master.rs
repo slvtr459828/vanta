@@ -88,7 +88,7 @@ impl Probe {
         self.gens.borrow().get(&generation).copied()
     }
 
-    /// `CoreState` gen lớn nhất đã ghi thành công vào register (chưa chắc đã `Opened`).
+    /// `CoreState` gen lớn nhất đã ghi thành công vào register (chưa chắc đã `Opened`); không bao giờ lùi gen.
     pub fn confirmed(&self) -> Option<CoreState> {
         self.confirmed.borrow().clone()
     }
@@ -595,7 +595,14 @@ async fn recover(
             Err(coord::Error::Unavailable) => sleep(RETRY).await,
         }
     }
-    *cx.probe.confirmed.borrow_mut() = Some(core.clone());
+    // `Ok` của `write(g)` có thể tới master muộn hơn lúc gen `g+1` đã `write` xong (trễ đuôi): chỉ gen lớn nhất được là
+    // `confirmed`, nếu không harness coi một core đã bị thay là core hiện hành và chờ mãi một gen ổn định.
+    {
+        let mut c = cx.probe.confirmed.borrow_mut();
+        if c.as_ref().is_none_or(|o| o.generation < g) {
+            *c = Some(core.clone());
+        }
+    }
     cx.probe.chosen.borrow_mut().push(GenRecord {
         generation: g,
         rv,
