@@ -126,8 +126,15 @@ impl Probe {
         self.top_promised.set(self.top_promised.get().max(g));
     }
 
+    /// Ghi trạng thái gen. Nhiều master có thể tranh cùng một gen (candidate và bàn giao cùng tuyển g+1): chỉ một thắng `read`.
+    /// Master thua (vào bước, hoặc thoát `fenced`) không được đè `Opened` của master thắng.
     fn set(&self, generation: Gen, s: GenState) {
-        self.gens.borrow_mut().insert(generation, s);
+        let mut gens = self.gens.borrow_mut();
+        let loser = matches!(s, GenState::Running(_) | GenState::Exited("fenced"));
+        if loser && gens.get(&generation) == Some(&GenState::Opened) {
+            return;
+        }
+        gens.insert(generation, s);
     }
 
     /// Điểm vào bước `k`: ghi tiến độ, đếm zombie. `true` = master phải chết ở đây (`die_plan == k`, nhãn crash).
