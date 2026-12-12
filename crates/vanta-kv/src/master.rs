@@ -376,18 +376,21 @@ async fn step2(cx: &Ctx, old: &CoreState) -> Result<Vec<(usize, Version)>, Stop>
     out
 }
 
-/// Gọi `req` tới log `log` tới khi có phản hồi (lệnh của master đều idempotent). Lỗi RPC thì nhờ worker dựng lại log (nó có thể
-/// vừa chết sau `Lock`, như lỗi `sync`) rồi thử lại: không chờ ai khác dựng hộ.
-async fn call(rpc: &RpcClient<LogReq, LogResp>, log: Addr, req: &LogReq) -> LogResp {
-    loop {
+/// Gọi `req` tới log `log` (lệnh của master đều idempotent). Lỗi RPC thì nhờ worker dựng lại log (nó có thể vừa chết sau
+/// `Lock`, như lỗi `sync`) rồi thử lại, tối đa `NEW_LOG_TRIES` lần; `None` = log không trả lời và không dựng lại được. Worker
+/// không dựng lại log của gen thấp khi máy đã có log gen cao hơn (master zombie tuyển log thay ở đó và giết nó), nên chờ mãi sẽ
+/// kẹt tới `stall` của candidate (hàng chục giây): bỏ log đó, tuyển log thay.
+async fn call(rpc: &RpcClient<LogReq, LogResp>, log: Addr, req: &LogReq) -> Option<LogResp> {
+    for _ in 0..NEW_LOG_TRIES {
         match rpc.call(req, RPC_TIMEOUT).await {
-            Ok(r) => return r,
+            Ok(r) => return Some(r),
             Err(_) => {
                 revive(log).await;
                 sleep(RETRY).await;
             }
         }
     }
+    None
 }
 
 /// Như `call` nhưng bỏ cuộc (`None`) sau `NEW_LOG_TRIES` lần lỗi: log thay thế vừa tuyển có thể đã chết (lỗi `sync`, crash)
@@ -402,10 +405,17 @@ async fn call_new(rpc: &RpcClient<LogReq, LogResp>, req: &LogReq) -> Option<LogR
     None
 }
 
+/// Donor của `copy_history`: log đã trả lời `Lock` kèm `end` lúc đó.
+type Donor = (Addr, RpcClient<LogReq, LogResp>, Version);
+
 /// Chép lịch sử `(0, rv]` của gen `of_gen` từ `donors` vào segment `g` của log `dst`. `Copy` cuối trả `OkEnd{end}`.
+/// Donor đã trả lời `Lock` với `end >= rv` mà giờ không còn đủ lịch sử tới `rv` (bit rot sau crash máy cắt đuôi segment, hoặc mất
+/// segment: log đó giờ nghi ngờ, đúng R3) bị bỏ khỏi `donors`; log khác của `Lock` vẫn có `end >= rv`. Donor có `end < rv` lúc `Lock`
+/// là `RV` tính sai (D9): assert. Hết donor, hoặc mọi donor im lặng liên tiếp, thì master thoát (`Stop::Exit`): recovery kế `Lock`
+/// lại, log mất dữ liệu khi đó là log nghi ngờ.
 async fn copy_history(
     dst: &RpcClient<LogReq, LogResp>,
-    donors: &[(Addr, RpcClient<LogReq, LogResp>)],
+    donors: &mut Vec<Donor>,
     g: Gen,
     of_gen: Gen,
     rv: Version,
@@ -413,11 +423,16 @@ async fn copy_history(
 ) -> Result<bool, Stop> {
     let mut from = 0;
     let mut d = 0;
+    let mut silent = 0;
     loop {
         let batches: Vec<Batch> = if rv == 0 {
             Vec::new()
         } else {
-            match donors[d % donors.len()]
+            if donors.is_empty() {
+                return Err(Stop::Exit("không còn log nguồn đủ lịch sử tới RV"));
+            }
+            let i = d % donors.len();
+            match donors[i]
                 .1
                 .call(
                     &LogReq::Fetch {
@@ -429,12 +444,32 @@ async fn copy_history(
                 )
                 .await
             {
-                Ok(LogResp::Batches { batches, .. }) => batches,
+                // Donor hết lịch sử trước `rv`: không còn batch nào sau `from`. (`from >= rv` thì rỗng là hợp lệ: log đích đã có
+                // tới `rv`, chỉ còn `Copy` cuối để lấy `OkEnd`.)
+                Ok(LogResp::Batches { batches, .. }) if batches.is_empty() && from < rv => {
+                    assert!(donors[i].2 >= rv, "donor không đủ lịch sử tới RV");
+                    let _ = donors.remove(i);
+                    continue;
+                }
+                Ok(LogResp::Batches { batches, .. }) => {
+                    silent = 0;
+                    batches
+                }
                 // Gen cao hơn đã dựng segment (và có thể đã `Retire` `of_gen`): master này là zombie.
                 Ok(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
+                // Donor không còn segment `of_gen` (hoặc chuỗi tiền tố của nó).
+                Ok(LogResp::WrongGen { .. }) => {
+                    assert!(donors[i].2 >= rv, "donor không đủ lịch sử tới RV");
+                    let _ = donors.remove(i);
+                    continue;
+                }
                 Ok(other) => panic!("master: donor trả {other:?} cho Fetch"),
                 Err(_) => {
-                    revive(donors[d % donors.len()].0).await;
+                    silent += 1;
+                    if silent > NEW_LOG_TRIES as usize * donors.len() {
+                        return Err(Stop::Exit("log nguồn không trả lời"));
+                    }
+                    revive(donors[i].0).await;
                     d += 1;
                     sleep(RETRY).await;
                     continue;
@@ -444,7 +479,6 @@ async fn copy_history(
         let mut batches = batches;
         let last_v = batches.last().map_or(from, |b| b.0);
         let last = last_v >= rv;
-        assert!(last || !batches.is_empty(), "donor không đủ lịch sử tới RV");
         // D14 (đột biến): chunk cuối bỏ batch `RV`.
         if d14 && last {
             batches.pop();
@@ -485,8 +519,14 @@ async fn step4(
     let g = cx.p.generation;
     let old_gen = old.map_or(0, |o| o.generation);
     let mut logs: Vec<Addr> = Vec::new();
+    let mut donors: Vec<Donor> = old.map_or_else(Vec::new, |o| {
+        locked
+            .iter()
+            .map(|(i, end)| (o.logs[*i], RpcClient::new(o.logs[*i]), *end))
+            .collect()
+    });
     if let Some(old) = old {
-        for (i, _) in locked {
+        for (i, end) in locked {
             let a = old.logs[*i];
             let rpc = RpcClient::<LogReq, LogResp>::new(a);
             let req = LogReq::InitSegment {
@@ -495,19 +535,26 @@ async fn step4(
                 prefix_rv: rv,
             };
             match call(&rpc, a, &req).await {
-                LogResp::Ok => logs.push(a),
-                LogResp::Locked { .. } => return Err(Stop::Fenced),
-                LogResp::WrongGen { generation } if generation > g => return Err(Stop::Fenced),
-                other => panic!("master: log trả {other:?} cho InitSegment"),
+                Some(LogResp::Ok) => logs.push(a),
+                Some(LogResp::Locked { .. }) => return Err(Stop::Fenced),
+                Some(LogResp::WrongGen { generation }) if generation > g => {
+                    return Err(Stop::Fenced);
+                }
+                // Log đã trả lời `Lock` với `end >= rv` mà giờ mất dữ liệu (segment `of_gen` ngắn hơn `rv` sau bit rot): không giữ,
+                // không làm donor; tuyển log thay và chép từ log còn lại. `end < rv` là `RV` tính sai (D9): assert.
+                Some(LogResp::WrongGen { .. }) => {
+                    assert!(
+                        *end >= rv,
+                        "log trả WrongGen cho InitSegment: RV vượt end đã khoá"
+                    );
+                    donors.retain(|d| d.0 != a);
+                }
+                // Log không trả lời và không dựng lại được: không giữ, không làm donor.
+                None => donors.retain(|d| d.0 != a),
+                Some(other) => panic!("master: log trả {other:?} cho InitSegment"),
             }
         }
     }
-    let donors: Vec<(Addr, RpcClient<LogReq, LogResp>)> = old.map_or_else(Vec::new, |o| {
-        locked
-            .iter()
-            .map(|(i, _)| (o.logs[*i], RpcClient::new(o.logs[*i])))
-            .collect()
-    });
     let avoid: Vec<MachineId> = old.map_or_else(Vec::new, |o| o.logs.iter().map(|a| a.0).collect());
     while logs.len() < 3 {
         let taken: Vec<usize> = logs.iter().filter_map(|a| cx.az_of(*a)).collect();
@@ -528,7 +575,7 @@ async fn step4(
             Some(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
             Some(other) => panic!("master: log mới trả {other:?} cho InitSegment"),
         }
-        if old.is_some() && !copy_history(&rpc, &donors, g, old_gen, rv, cx.p.bugs.d14).await? {
+        if old.is_some() && !copy_history(&rpc, &mut donors, g, old_gen, rv, cx.p.bugs.d14).await? {
             continue;
         }
         logs.push(a);
