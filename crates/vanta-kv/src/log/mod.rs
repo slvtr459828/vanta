@@ -138,6 +138,14 @@ pub async fn run_genesis(listener: Listener, bugs: BugFlags) {
     run_inner(listener, bugs, true).await;
 }
 
+/// Log của máy hiện tại có nghi ngờ segment `generation` không, tính lại từ đĩa (`recover` không cắt, không xoá). Oracle "kẹt hợp lệ"
+/// của harness (06b): chạy trong một process tạm trên máy của log, không phải trong chính log.
+pub async fn suspicious_on_disk(generation: Gen) -> vanta_rt::IoResult<bool> {
+    Ok(recover::recover(BugFlags::default())
+        .await?
+        .suspicious(generation))
+}
+
 async fn run_inner(listener: Listener, bugs: BugFlags, genesis: bool) {
     let (tx, rx) = mpsc::channel(256);
     let Ok(st) = recover::recover(bugs).await else {

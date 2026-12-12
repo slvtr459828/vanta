@@ -66,6 +66,9 @@ pub struct GenRecord {
 pub struct Probe {
     /// `hits[k-1]`: số master đã chết đúng ở điểm vào bước `k` (`die_at == k`), nhãn crash của cổng A3.
     pub hits: [Cell<u64>; 8],
+    /// Số lần bước 2 xong mà không log nào dùng được vì mọi log đã trả lời đều nghi ngờ (recovery phải thoát chờ log khác; 06b: tỷ lệ
+    /// seed phải chờ vì chỉ còn log nghi ngờ).
+    pub susp_only: Cell<u64>,
     /// Số lần một master vào bước `k >= 2` khi một gen CAO HƠN đã `read` thành công (zombie: bị fence mà vẫn chạy).
     pub zombie: Cell<u64>,
     /// Gen lớn nhất `read` thành công ở bước 1.
@@ -319,13 +322,20 @@ async fn step2(cx: &Ctx, old: &CoreState) -> Result<Vec<(usize, Version)>, Stop>
         });
     }
     drop(tx);
-    let (mut got, mut replied) = (Vec::new(), 0);
+    let (mut got, mut replied, mut susp) = (Vec::new(), 0, false);
     let mut deadline = None;
     let out = loop {
         let wait = deadline.map_or(Duration::from_millis(3_600_000), |d| d - now());
         match select2(Box::pin(rx.recv()), Box::pin(sleep(wait))).await {
             Either::Left(Some((i, res))) => {
                 replied += 1;
+                susp |= matches!(
+                    res,
+                    LockRes::Ok {
+                        suspicious: true,
+                        ..
+                    }
+                );
                 match res {
                     // D8 (đột biến): log nghi ngờ cũng tham gia `RV`.
                     LockRes::Ok { end, suspicious } if !suspicious || cx.p.bugs.d8 => {
@@ -346,6 +356,9 @@ async fn step2(cx: &Ctx, old: &CoreState) -> Result<Vec<(usize, Version)>, Stop>
         }
     };
     done.set(true);
+    if susp && matches!(&out, Ok(g) if g.is_empty()) {
+        cx.probe.susp_only.set(cx.probe.susp_only.get() + 1);
+    }
     out
 }
 

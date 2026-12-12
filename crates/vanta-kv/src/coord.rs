@@ -282,6 +282,20 @@ async fn boot(id: u8, bugs: BugFlags, ev: Events) -> Result<Core, IoError> {
     })
 }
 
+/// File coordinator của máy hiện tại phân loại ra sao khi khởi động, tính từ đĩa (không ghi). Oracle "kẹt hợp lệ" của harness
+/// (06b): chạy trong một process tạm trên máy của coordinator. File chưa có là `Fresh`.
+pub async fn boot_on_disk() -> Result<BootKind, IoError> {
+    if !disk::list()?.iter().any(|n| n == FILE) {
+        return Ok(BootKind::Fresh);
+    }
+    let image = durable_image(&disk::open(FILE, false)?).await?;
+    Ok(match classify(&image, false) {
+        Boot::Ready(_) => BootKind::Ready,
+        Boot::Fresh => BootKind::Fresh,
+        Boot::Corrupt => BootKind::Corrupt,
+    })
+}
+
 impl Core {
     fn push(&self, e: Event) {
         self.ev.borrow_mut().push(e);

@@ -31,19 +31,21 @@
 //! Transaction chạy trong task phụ (`spawn`) của process client (ví dụ transaction "ngủ" của `kv-bank`) chết cùng
 //! process: không tính cho liveness của slot, và ở lúc heal bị giết như mọi thứ của client.
 use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::rc::Rc;
 
 use vanta_kv::client::{Client, Error, Transaction};
+use vanta_kv::coord::BootKind;
 use vanta_kv::core_state::CoreState;
 use vanta_kv::master::GenRecord;
 use vanta_kv::msg::{LogReq, LogResp, PxReq, PxResp};
 use vanta_kv::rpc::RpcClient;
 use vanta_kv::types::{Batch, Gen, Mutation, Version};
-use vanta_kv::{BugFlags, RPC_TIMEOUT, coord};
+use vanta_kv::{BugFlags, RPC_TIMEOUT, coord, log};
 use vanta_rt::sim::{
     self, AzId, Cut, Domain, FaultConfig, Targets, create_az, create_machine, spawn_process_on,
 };
-use vanta_rt::sync::oneshot;
+use vanta_rt::sync::{Either, oneshot, select2};
 use vanta_rt::{
     Duration, Instant, MachineId, ProcessId, Stream, kill, now, process_alive, restart, sleep,
     spawn, spawn_in, with_rng,
@@ -610,6 +612,8 @@ pub struct History {
     /// `None` nếu heal quá hạn; khi đó `stuck` nói kẹt ở bước nào.
     pub(crate) fin: Option<Fin>,
     pub(crate) stuck: Option<String>,
+    /// Heal quá hạn nhưng kẹt là hợp lệ (xem `valid_stuck`): `check_kv` không tính là vi phạm, `stats` đếm riêng.
+    pub(crate) valid_stuck: bool,
     /// Số lần `expire` của resolver đã chạy (số đo; không vào digest).
     pub(crate) expires: u32,
     /// Số đo của recovery (nhãn crash bước 1-8, zombie, crash chủ ý): không vào digest.
@@ -658,6 +662,8 @@ fn recovery_stats(f: &Fleet) -> Vec<(&'static str, u64)> {
         .map(|(k, h)| (*k, h.get()))
         .collect();
     v.extend([
+        ("susp_only", p.susp_only.get()),
+        ("susp_only_seeds", u64::from(p.susp_only.get() > 0)),
         ("zombie_master", p.zombie.get()),
         ("gens_opened", p.opened_gen.get()),
         ("core_crashes", c.core_crashes),
@@ -747,6 +753,7 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
     let fin = ctx
         .heal_phase(Box::pin(heal(Rc::clone(&c), Rc::clone(&stage))))
         .await;
+    let valid_stuck = fin.is_none() && valid_stuck(&c.fleet).await;
     let stuck = fin.is_none().then(|| {
         format!(
             "heal phase did not finish within T: stuck at step '{}', slots without a new commit {:?}; {}",
@@ -760,9 +767,57 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         gens: c.fleet.probe().chosen(),
         fin,
         stuck,
+        valid_stuck,
         expires: c.fleet.env.expires.get(),
         rec: recovery_stats(&c.fleet),
     }
+}
+
+/// Chạy `f` trong một process tạm trên máy `m` (đĩa của máy là thứ cần đọc), chờ tối đa 2 s; `None` nếu quá hạn hoặc không dựng
+/// được process.
+async fn on_machine<T: 'static>(m: MachineId, f: impl Future<Output = T> + 'static) -> Option<T> {
+    let pid = spawn_process_on(m).ok()?;
+    let (tx, rx) = oneshot::channel();
+    spawn_in(pid, async move {
+        let _ = tx.send(f.await);
+    })
+    .ok()?;
+    let r = match select2(rx, Box::pin(sleep(Duration::from_secs(2)))).await {
+        Either::Left(Ok(v)) => Some(v),
+        _ => None,
+    };
+    let _ = kill(pid);
+    r
+}
+
+/// Oracle "kẹt hợp lệ" (06b), tính TỪ TRẠNG THÁI ĐĨA (không từ nhật ký fault) lúc heal quá hạn: kẹt là hợp lệ nếu mọi log của
+/// `CoreState` chốt cuối đều nghi ngờ (recovery không có RV an toàn, ADR-0017 R3), hoặc đa số coordinator `Corrupt` (không đủ
+/// quorum; ngân sách fault chặn ở 1 nên nhánh này chỉ đúng với đột biến D2/D3 hay khi ngân sách bị phá).
+async fn valid_stuck(f: &Fleet) -> bool {
+    let Some(core) = f.probe().confirmed() else {
+        return false;
+    };
+    let mut all_suspect = true;
+    for l in core.logs {
+        let r = on_machine(l.0, log::suspicious_on_disk(core.generation)).await;
+        if !matches!(r, Some(Ok(true))) {
+            all_suspect = false;
+            break;
+        }
+    }
+    if all_suspect {
+        return true;
+    }
+    let mut corrupt = 0;
+    for a in f.coords {
+        if matches!(
+            on_machine(a.0, coord::boot_on_disk()).await,
+            Some(Ok(BootKind::Corrupt))
+        ) {
+            corrupt += 1;
+        }
+    }
+    corrupt >= 2
 }
 
 /// Phần `check` chung: liveness của heal, log tới barrier, storage phục vụ đúng barrier; rồi `f(txns, log)` là phần riêng
@@ -772,6 +827,9 @@ pub(crate) fn check_kv(
     f: impl FnOnce(&[Txn], &[GenRecord], &[Batch]) -> Verdict,
 ) -> Verdict {
     let Some(fin) = &h.fin else {
+        if h.valid_stuck {
+            return Verdict::Pass;
+        }
         return Verdict::LivenessViolation(
             h.stuck
                 .clone()
@@ -808,6 +866,7 @@ pub(crate) fn stats(h: &History) -> Vec<(&'static str, u64)> {
         ),
         ("resolver_expires", u64::from(h.expires)),
     ];
+    v.push(("valid_stuck", u64::from(h.valid_stuck)));
     v.extend(h.rec.iter().copied());
     v
 }

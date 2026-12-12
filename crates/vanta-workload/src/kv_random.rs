@@ -402,9 +402,25 @@ mod tests {
             expires: 0,
             rec: Vec::new(),
             stuck: Some("heal phase did not finish within T: stuck at step 'barrier'".into()),
+            valid_stuck: false,
         };
         let v = KvRandom::<OK>::check(&h);
         assert_eq!(v.kind(), "liveness");
         assert!(v.message().contains("stuck at step 'barrier'"), "{v:?}");
+    }
+
+    #[test]
+    fn valid_stuck_is_not_a_violation_but_is_counted() {
+        let h = History {
+            txns: Vec::new(),
+            gens: Vec::new(),
+            fin: None,
+            expires: 0,
+            rec: Vec::new(),
+            stuck: Some("heal phase did not finish within T".into()),
+            valid_stuck: true,
+        };
+        assert_eq!(KvRandom::<OK>::check(&h).kind(), "pass");
+        assert!(KvRandom::<OK>::stats(&h).contains(&("valid_stuck", 1)));
     }
 }
