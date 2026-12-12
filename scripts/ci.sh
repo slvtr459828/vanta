@@ -75,13 +75,14 @@ step "codec-fuzz-kv: 10^4 seed (mọi message của đường transaction M1: de
 "$VSIM" run --workload codec-fuzz-kv --seeds 0..10000
 # kv-random (M1 phase 05): crash storage/client, partition tường minh giữa vai trò, liveness trong heal. Như `register`: workload
 # không dùng đĩa nên `--min-fault-hits` (áp cho cả 16 loại) không dùng được; tự kiểm >= 100 lần chạm ở 10^4 cho đúng các loại
-# nó chạm (không có crash máy/chết im lặng; `sync_error` bật từ phase 05a của M2a: coordinator và log tự crash khi `sync` lỗi). `process_crash` chỉ đếm crash do lịch fault (kill client lúc heal không đếm).
+# nó chạm (`sync_error` bật từ phase 05a của M2a: coordinator và log tự crash khi `sync` lỗi; crash máy, chết im lặng, mất AZ và
+# partition AZ bật từ phase 06b). `process_crash` chỉ đếm crash do lịch fault (kill client lúc heal không đếm).
 # Điểm crash CÓ NHÃN (`crash_point()` trong vanta-kv): xem cổng bên dưới. `--liveness-k 3`: k=2 qua 1500 seed, k=1 đỏ 1/300
 # (review phase 05) nên 3 là mức đã đo xanh ở 10^4.
 step "kv-random: 10^4 seed, fault on (đường commit M1 + crash storage/client + liveness heal; coverage gate)"
 KV_OUT=$("$VSIM" run --workload kv-random --seeds 0..10000 --liveness-k 3) || { echo "$KV_OUT"; exit 1; }
 echo "$KV_OUT" | sed -n '1,3p'
-for k in process_crash sync_error latency_tail conn_drop partition_sym partition_asym heal partition_blocked rechunk; do
+for k in process_crash machine_crash silent_peer_death az_loss az_partition sync_error latency_tail conn_drop partition_sym partition_asym heal partition_blocked rechunk; do
   echo "$KV_OUT" | awk -v k="$k" '$1==k && $2>=100 {ok=1} END {exit !ok}' || { echo "FAIL: kv-random chạm $k < 100 lần"; exit 1; }
 done
 echo "$KV_OUT" | grep '^crash await points'
@@ -111,7 +112,7 @@ for W in kv-bank kv-write-skew kv-register; do
   step "$W: 10^3 seed, fault on (witness + bất biến riêng + recovery; coverage gate)"
   W_OUT=$("$VSIM" run --workload "$W" --seeds 0..1000 --liveness-k 3) || { echo "$W_OUT"; exit 1; }
   echo "$W_OUT" | sed -n '1,3p'
-  for k in process_crash sync_error latency_tail conn_drop partition_sym partition_asym heal partition_blocked rechunk \
+  for k in process_crash machine_crash silent_peer_death az_loss az_partition sync_error latency_tail conn_drop partition_sym partition_asym heal partition_blocked rechunk \
     crash_step_1 crash_step_2 crash_step_3 crash_step_4 crash_step_5 crash_step_6 crash_step_7 crash_step_8 zombie_master; do
     echo "$W_OUT" | awk -v k="$k" '$1==k && $2>=10 {ok=1} END {exit !ok}' || { echo "FAIL: $W chạm $k < 10 lần"; exit 1; }
   done
