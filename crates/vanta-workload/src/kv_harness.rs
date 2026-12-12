@@ -41,8 +41,7 @@ use vanta_kv::rpc::RpcClient;
 use vanta_kv::types::{Batch, Gen, Mutation, Version};
 use vanta_kv::{BugFlags, RPC_TIMEOUT, coord};
 use vanta_rt::sim::{
-    self, AzId, Cut, Domain, FaultConfig, Targets, create_az, create_machine,
-    spawn_process_on,
+    self, AzId, Cut, Domain, FaultConfig, Targets, create_az, create_machine, spawn_process_on,
 };
 use vanta_rt::sync::oneshot;
 use vanta_rt::{

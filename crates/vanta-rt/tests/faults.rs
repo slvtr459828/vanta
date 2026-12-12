@@ -854,7 +854,11 @@ fn az_partition_cuts_across_azs_and_counts_as_az_partition() {
         let (a, b) = (AzId(1), AzId(2));
         sim::partition(Domain::Az(a), Domain::Az(b), Cut::Both).unwrap();
         assert_eq!(count(FaultKind::AzPartition), 1);
-        assert_eq!(count(FaultKind::PartitionSym), 0, "đếm riêng, không đếm đôi");
+        assert_eq!(
+            count(FaultKind::PartitionSym),
+            0,
+            "đếm riêng, không đếm đôi"
+        );
         assert!(sim::link_between(ms[0], ms[2]).partitioned);
         assert!(sim::link_between(ms[2], ms[1]).partitioned);
         assert!(!sim::link_between(ms[0], ms[1]).partitioned, "cùng AZ");

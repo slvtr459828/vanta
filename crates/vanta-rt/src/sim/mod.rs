@@ -278,7 +278,9 @@ impl World {
             return LOOPBACK;
         }
         let az = |m: MachineId| self.machines[m.0 as usize].az;
-        let by_machine = self.links.get(&(Domain::Machine(from), Domain::Machine(to)));
+        let by_machine = self
+            .links
+            .get(&(Domain::Machine(from), Domain::Machine(to)));
         let by_az = self.links.get(&(Domain::Az(az(from)), Domain::Az(az(to))));
         Link {
             partitioned: by_machine.is_some_and(|l| l.partitioned)

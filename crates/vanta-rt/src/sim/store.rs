@@ -572,7 +572,11 @@ mod tests {
         assert_eq!(d.live_files(), 2);
         d.sync_dir();
         assert_eq!(d.live_files(), 1, "a giải phóng ngay, b còn handle");
-        assert_eq!(rd(&d, b, 0, 4), (4, vec![2; 4]), "handle đang mở vẫn đọc được");
+        assert_eq!(
+            rd(&d, b, 0, 4),
+            (4, vec![2; 4]),
+            "handle đang mở vẫn đọc được"
+        );
         d.release(b);
         assert_eq!(d.live_files(), 0);
         d.write(a, 0, b"late", W); // write tới muộn của op đang bay: bỏ
