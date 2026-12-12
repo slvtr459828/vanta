@@ -221,11 +221,16 @@ async fn role_main(
             };
             match proxy::run(listener, p, bugs).await {
                 Ok(()) => {}
-                // Log đã sang gen khác (recovery): proxy hết quyền, chết như mọi vai trò bị thay.
+                // Log đã sang gen khác (recovery): proxy hết quyền, chết như mọi vai trò bị thay. `Gap` cũng vậy: log
+                // dựng lại từ đĩa trong cùng gen (máy mất điện, bit rot cắt đuôi) mất batch đã 3/3 ack; proxy không còn
+                // gì để gửi lại, chết để master phát hiện (`Hb`) và recovery khoá các log (log đó nghi ngờ, ADR-0017 R3).
                 Err(ProxyError::Log { resp, .. })
-                    if matches!(*resp, LogResp::Locked { .. } | LogResp::WrongGen { .. }) =>
+                    if matches!(
+                        *resp,
+                        LogResp::Locked { .. } | LogResp::WrongGen { .. } | LogResp::Gap { .. }
+                    ) =>
                 {
-                    let _ = crash_self("proxy bị fence").await;
+                    let _ = crash_self("proxy bị fence hoặc log mất batch đã ack").await;
                 }
                 Err(e) => panic!("proxy generation {generation} thoát: {e:?}"),
             }

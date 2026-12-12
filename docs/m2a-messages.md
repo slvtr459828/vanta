@@ -57,7 +57,8 @@ Ngữ nghĩa `Append` (so với `end` của segment gen đó):
 - `v ≤ end` và đúng danh tính `(gen, prev, v)` ⇒ **ack lại, không ghi** (proxy gửi lại sau mất kết nối). Thiếu bước này là D17.
 - `prev > end` ⇒ `Gap{end}`; proxy gửi lại từ `end`. **Proxy giữ batch tới khi 3/3 ack.** Hiện thực (phase 03): mỗi batch chờ 3/3
   trước batch kế nên proxy không còn batch cũ nào để gửi lại; `Gap` nghĩa là log mất batch đã 3/3 ack, proxy thoát với `ProxyError::Log`
-  (lỗi có kiểu), không gửi lại. Gửi lại từ `end` chỉ có nghĩa khi proxy có nhiều batch đang bay (không có ở M2a).
+  (lỗi có kiểu), không gửi lại; worker cho process proxy chết (như bị fence) để master phát hiện và recovery khoá các log (06b: log dựng
+  lại từ đĩa sau khi máy mất điện có thể bị bit rot cắt đuôi). Gửi lại từ `end` chỉ có nghĩa khi proxy có nhiều batch đang bay (không có ở M2a).
 - `prev < end` mà khác danh tính ⇒ `Conflict` (lỗi có kiểu, thay `AppendDiverged` của M1; là bug giao thức, không im lặng).
 - `prev == end` ⇒ ghi, sync, kiểm `gen ≥ locked_gen` **ngay trước ack**, rồi `Ack`.
 - Log restart trong một gen **vẫn nhận `Append`** theo các luật trên. An toàn dựa vào bản ghi khoá bền cộng kiểm chuỗi `prev`
