@@ -82,6 +82,12 @@ pub struct FaultConfig {
     pub partition_len_max: Duration,
     /// Tỉ lệ partition một chiều (bất đối xứng); còn lại cắt cả hai chiều.
     pub partition_asym_ppm: u32,
+    /// Chu kỳ trung bình của mất cả một AZ (`sim::lose_az`) và của partition giữa hai AZ. `Driver` KHÔNG xếp lịch hai
+    /// loại này (cần fault budget và dựng lại của workload, xem `docs/fault-model.md` mục M2a): chỉ harness đọc.
+    pub az_loss_every: Duration,
+    pub az_partition_every: Duration,
+    /// Độ dài tối đa một partition AZ (harness rút đều trong `[len/4, len]`).
+    pub az_partition_len: Duration,
 }
 
 impl FaultConfig {
@@ -107,6 +113,9 @@ impl FaultConfig {
             partition_len_min: Duration::ZERO,
             partition_len_max: Duration::ZERO,
             partition_asym_ppm: 0,
+            az_loss_every: Duration::ZERO,
+            az_partition_every: Duration::ZERO,
+            az_partition_len: Duration::ZERO,
         }
     }
 
@@ -133,7 +142,7 @@ impl Default for FaultConfig {
 
 // ---------------------------------------------------------------- bộ đếm
 
-pub const FAULT_KINDS: usize = 16;
+pub const FAULT_KINDS: usize = 18;
 
 /// Loại sự kiện fault, để đếm coverage. Một dòng của bảng M0 trong `docs/fault-model.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +175,10 @@ pub enum FaultKind {
     /// Một gói dữ liệu bị chia thành nhiều khúc hoặc gộp với khúc đang chờ trong `recv_q` (chỉ đổi ranh giới `recv`).
     /// Thêm ở CUỐI: không đổi chỉ số các loại cũ.
     Rechunk,
+    /// Mất điện cả một AZ (`sim::lose_az`). Mỗi máy trong AZ vẫn đếm thêm một `MachineCrash`.
+    AzLoss,
+    /// Partition giữa hai AZ (`sim::partition` với hai `Domain::Az`).
+    AzPartition,
 }
 
 impl FaultKind {
@@ -186,6 +199,8 @@ impl FaultKind {
         FaultKind::PartitionBlocked,
         FaultKind::SilentPeerDeath,
         FaultKind::Rechunk,
+        FaultKind::AzLoss,
+        FaultKind::AzPartition,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -205,6 +220,8 @@ impl FaultKind {
             FaultKind::PartitionBlocked => "partition_blocked",
             FaultKind::SilentPeerDeath => "silent_peer_death",
             FaultKind::Rechunk => "rechunk",
+            FaultKind::AzLoss => "az_loss",
+            FaultKind::AzPartition => "az_partition",
         }
     }
 }

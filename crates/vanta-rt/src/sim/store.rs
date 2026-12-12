@@ -45,6 +45,10 @@ struct FileData {
     vis_len: u64,
     /// Ảnh bền vững đã bị `flip_bit` ít nhất một lần (chỉ để checker quan sát, không vào digest).
     flipped: bool,
+    /// Số `File` đang mở file này (`acquire`/`release`): `remove` không ảnh hưởng handle đang mở (`docs/disk-contract.md`).
+    handles: u32,
+    /// Đã giải phóng (không tên nào còn trỏ tới và không handle nào): dữ liệu bỏ, write tới muộn của op đang bay bị bỏ.
+    freed: bool,
 }
 
 pub(crate) struct Disk {
@@ -97,18 +101,14 @@ fn fold_durable(
     durable.resize(len, 0);
 }
 
-fn apply_dir(dir: &mut BTreeMap<String, FileId>, op: &DirOp) {
+/// Áp một thay đổi thư mục lên `dir` bền vững. Trả file bị mất tên vì nó (xoá, hoặc bị ghi đè): ứng viên giải phóng.
+fn apply_dir(dir: &mut BTreeMap<String, FileId>, op: &DirOp) -> Option<FileId> {
     match op {
-        DirOp::Create(n, id) => {
-            dir.insert(n.clone(), *id);
-        }
-        DirOp::Remove(n) => {
-            dir.remove(n);
-        }
+        DirOp::Create(n, id) => dir.insert(n.clone(), *id).filter(|old| old != id),
+        DirOp::Remove(n) => dir.remove(n),
         DirOp::Rename(a, b) => {
-            if let Some(id) = dir.remove(a) {
-                dir.insert(b.clone(), id);
-            }
+            let id = dir.remove(a)?;
+            dir.insert(b.clone(), id).filter(|old| *old != id)
         }
     }
 }
@@ -182,13 +182,55 @@ impl Disk {
     }
 
     pub(crate) fn sync_dir(&mut self) {
-        for op in self.dir_pending.drain(..) {
-            apply_dir(&mut self.dir, &op);
+        let mut displaced = Vec::new();
+        for op in std::mem::take(&mut self.dir_pending) {
+            displaced.extend(apply_dir(&mut self.dir, &op));
+        }
+        for f in displaced {
+            self.reap(f);
         }
     }
 
     pub(crate) fn lookup(&self, path: &str) -> Option<FileId> {
         self.visible_dir().get(path).copied()
+    }
+
+    // ---- vòng đời FileData: giải phóng khi không còn tên bền vững nào, không tên pending nào và không handle nào. Logs
+    // `Retire` xoá segment liên tục và recovery tạo file mới liên tục; không giải phóng thì RAM đĩa sim chỉ tăng.
+
+    pub(crate) fn acquire(&mut self, f: FileId) {
+        self.files[f].handles += 1;
+    }
+
+    pub(crate) fn release(&mut self, f: FileId) {
+        self.files[f].handles -= 1;
+        self.reap(f);
+    }
+
+    /// Giải phóng `f` nếu không còn gì trỏ tới nó. Tên pending (`Create`) vẫn giữ file: crash có thể làm nó sống lại hoặc
+    /// mất; `Remove` pending cũng chưa tính vì tên bền vững vẫn còn trong `dir`.
+    fn reap(&mut self, f: FileId) {
+        let fd = &self.files[f];
+        if fd.freed
+            || fd.handles > 0
+            || self.dir.values().any(|id| *id == f)
+            || self
+                .dir_pending
+                .iter()
+                .any(|op| matches!(op, DirOp::Create(_, id) if *id == f))
+        {
+            return;
+        }
+        self.files[f] = FileData {
+            freed: true,
+            ..FileData::default()
+        };
+    }
+
+    /// Số file còn giữ dữ liệu (chưa giải phóng): test RAM không phình.
+    #[cfg(test)]
+    pub(crate) fn live_files(&self) -> usize {
+        self.files.iter().filter(|f| !f.freed).count()
     }
 
     // ---- dữ liệu
@@ -203,8 +245,8 @@ impl Disk {
 
     /// Một write HOÀN TẤT: vào danh sách pending (kèm `SetLen` nếu nối dài), nhìn thấy ngay.
     pub(crate) fn write(&mut self, f: FileId, off: u64, data: &[u8], who: Who) {
-        if data.is_empty() {
-            return;
+        if data.is_empty() || self.files[f].freed {
+            return; // write tới muộn của op đang bay vào file đã giải phóng: không ai đọc được nữa
         }
         let end = off + data.len() as u64;
         if end > self.files[f].vis_len {
@@ -222,6 +264,9 @@ impl Disk {
     }
 
     pub(crate) fn set_len(&mut self, f: FileId, n: u64, who: Who) {
+        if self.files[f].freed {
+            return;
+        }
         let seq = self.take_seq();
         let fd = &mut self.files[f];
         fd.vis_len = n;
@@ -325,10 +370,17 @@ impl Disk {
             fold_durable(&mut fd.durable, unit, &ops, &mut data_survives);
             fd.vis_len = fd.durable.len() as u64;
         }
+        // File bị mất tên vì thay đổi sống sót, hoặc chưa từng có tên bền vững (`Create` mất): ứng viên giải phóng.
+        let mut maybe_free = Vec::new();
         for op in std::mem::take(&mut self.dir_pending) {
             if dir_survives(&op) {
-                apply_dir(&mut self.dir, &op);
+                maybe_free.extend(apply_dir(&mut self.dir, &op));
+            } else if let DirOp::Create(_, id) = op {
+                maybe_free.push(id);
             }
+        }
+        for f in maybe_free {
+            self.reap(f);
         }
     }
 
@@ -373,6 +425,7 @@ mod tests {
     fn flush_makes_prefix_durable_only() {
         let mut d = Disk::new(512);
         let f = d.open("a", true).unwrap();
+        d.sync_dir(); // tên bền vững: file không bị giải phóng khi crash
         d.write(f, 0, b"AAAA", W);
         let mark = d.next_seq(); // sync bắt đầu bây giờ
         d.write(f, 0, b"BBBB", W); // hoàn tất sau khi sync bắt đầu: không được chốt
@@ -424,6 +477,7 @@ mod tests {
     fn older_version_may_survive_newer_lost_and_torn_at_unit() {
         let mut d = Disk::new(4);
         let f = d.open("a", true).unwrap();
+        d.sync_dir();
         d.write(f, 0, b"AAAAAAAA", W); // 2 sector: seq 2 (SetLen seq1)
         d.write(f, 0, b"BBBBBBBB", W); // seq 3
         // sống: SetLen, bản A (cả hai sector), và chỉ sector 0 của bản B => sector 1 là A (bản cũ), sector 0 là B.
@@ -498,5 +552,66 @@ mod tests {
         let f = d.open("a", true).unwrap();
         d.write(f, 0, b"x", (ProcessId::ROOT, 3));
         assert_eq!(d.pending_writers("a"), vec![(ProcessId::ROOT, 3)]);
+    }
+
+    #[test]
+    fn durable_remove_frees_the_file_but_not_while_a_handle_is_open() {
+        let mut d = Disk::new(512);
+        let (a, b) = (d.open("a", true).unwrap(), d.open("b", true).unwrap());
+        d.acquire(b); // `b` còn handle
+        d.write(a, 0, &[1; 4096], W);
+        d.write(b, 0, &[2; 4096], W);
+        let m = d.next_seq();
+        d.flush(a, m);
+        d.flush(b, m);
+        d.sync_dir();
+        assert_eq!(d.live_files(), 2);
+        d.remove("a").unwrap();
+        d.remove("b").unwrap();
+        // chưa `sync_dir`: tên bền vững còn nên crash có thể làm file sống lại
+        assert_eq!(d.live_files(), 2);
+        d.sync_dir();
+        assert_eq!(d.live_files(), 1, "a giải phóng ngay, b còn handle");
+        assert_eq!(rd(&d, b, 0, 4), (4, vec![2; 4]), "handle đang mở vẫn đọc được");
+        d.release(b);
+        assert_eq!(d.live_files(), 0);
+        d.write(a, 0, b"late", W); // write tới muộn của op đang bay: bỏ
+        assert_eq!(d.len(a), 0);
+    }
+
+    #[test]
+    fn lost_create_and_rename_overwrite_free_the_displaced_file() {
+        let mut d = Disk::new(512);
+        let a = d.open("a", true).unwrap();
+        d.crash(|_, _| false, |_| false); // Create chưa sync_dir: mất, file không còn ai trỏ tới
+        assert_eq!(d.live_files(), 0);
+        let (x, y) = (d.open("x", true).unwrap(), d.open("y", true).unwrap());
+        d.sync_dir();
+        d.rename("x", "y").unwrap(); // ghi đè y
+        d.sync_dir();
+        assert_eq!(d.live_files(), 1);
+        assert_eq!(d.lookup("y"), Some(x));
+        let _ = (a, y);
+    }
+
+    #[test]
+    fn retire_churn_keeps_live_files_bounded() {
+        let mut d = Disk::new(512);
+        for i in 0..200 {
+            let f = d.open(&format!("seg-{i}"), true).unwrap();
+            d.acquire(f);
+            d.write(f, 0, &[7; 1024], W);
+            d.sync_dir();
+            if i >= 2 {
+                d.remove(&format!("seg-{}", i - 2)).unwrap();
+                d.sync_dir();
+                let old = d.lookup(&format!("seg-{}", i - 2));
+                assert!(old.is_none());
+            }
+            if i >= 2 {
+                d.release(i - 2); // handle của segment đã xoá trả về (FileId = thứ tự tạo)
+            }
+        }
+        assert!(d.live_files() <= 3, "live = {}", d.live_files());
     }
 }

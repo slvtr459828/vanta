@@ -808,6 +808,100 @@ fn silent_peer_death_gives_no_signal() {
     });
 }
 
+// ---------------------------------------------------------------- mất AZ, partition AZ
+
+/// AZ1 có hai máy, AZ2 một máy; mỗi máy một process.
+fn two_azs() -> ([MachineId; 3], [ProcessId; 3]) {
+    let (a1, a2) = (sim::create_az().unwrap(), sim::create_az().unwrap());
+    let ms = [
+        create_machine(a1).unwrap(),
+        create_machine(a1).unwrap(),
+        create_machine(a2).unwrap(),
+    ];
+    (ms, ms.map(|m| spawn_process_on(m).unwrap()))
+}
+
+#[test]
+fn az_loss_crashes_every_machine_of_the_az_and_only_it() {
+    run_cfg(1, Config::default(), async {
+        let (ms, ps) = two_azs();
+        sim::lose_az(AzId(1)).unwrap();
+        assert_eq!(count(FaultKind::AzLoss), 1);
+        assert_eq!(count(FaultKind::MachineCrash), 2, "hai máy của AZ1");
+        assert!(!vanta_rt::process_alive(ps[0]) && !vanta_rt::process_alive(ps[1]));
+        assert!(vanta_rt::process_alive(ps[2]), "AZ2 không đụng tới");
+        // dựng lại từng máy rồi từng process
+        for (m, p) in ms.iter().zip(ps).take(2) {
+            sim::restart_machine(*m).unwrap();
+            vanta_rt::restart(p).unwrap();
+        }
+        assert!(vanta_rt::process_alive(ps[0]) && vanta_rt::process_alive(ps[1]));
+    });
+}
+
+#[test]
+#[should_panic(expected = "az 0")]
+fn az_loss_refuses_the_harness_az() {
+    run_cfg(1, Config::default(), async {
+        let _ = sim::lose_az(AzId(0));
+    });
+}
+
+#[test]
+fn az_partition_cuts_across_azs_and_counts_as_az_partition() {
+    run_cfg(1, Config::default(), async {
+        let (ms, _) = two_azs();
+        let (a, b) = (AzId(1), AzId(2));
+        sim::partition(Domain::Az(a), Domain::Az(b), Cut::Both).unwrap();
+        assert_eq!(count(FaultKind::AzPartition), 1);
+        assert_eq!(count(FaultKind::PartitionSym), 0, "đếm riêng, không đếm đôi");
+        assert!(sim::link_between(ms[0], ms[2]).partitioned);
+        assert!(sim::link_between(ms[2], ms[1]).partitioned);
+        assert!(!sim::link_between(ms[0], ms[1]).partitioned, "cùng AZ");
+        // heal cặp machine không mở partition AZ
+        sim::partition(Domain::Machine(ms[0]), Domain::Machine(ms[2]), Cut::Both).unwrap();
+        sim::heal(Domain::Machine(ms[0]), Domain::Machine(ms[2])).unwrap();
+        assert!(sim::link_between(ms[0], ms[2]).partitioned);
+        sim::heal(Domain::Az(a), Domain::Az(b)).unwrap();
+        assert!(!sim::link_between(ms[0], ms[2]).partitioned);
+        assert!(!sim::link_between(ms[2], ms[1]).partitioned);
+    });
+}
+
+#[test]
+fn az_partition_holds_packets_until_heal_even_after_a_healed_pair_record() {
+    run_cfg(1, Config::default(), async {
+        let (ms, ps) = two_azs();
+        // bản ghi cặp machine đã heal TRƯỚC khi partition AZ bật: không được che nó
+        sim::partition(Domain::Machine(ms[0]), Domain::Machine(ms[2]), Cut::Both).unwrap();
+        sim::heal(Domain::Machine(ms[0]), Domain::Machine(ms[2])).unwrap();
+        let (got_tx, got_rx) = vanta_rt::sync::oneshot::channel::<()>();
+        drop(on(ps[2], async move {
+            let c = net::listen(PORT).unwrap().accept().await.unwrap();
+            let _ = c.recv().await;
+            let _ = got_tx.send(());
+        }));
+        let m2 = ms[2];
+        let cli = on(ps[0], async move {
+            let c = net::connect((m2, PORT)).await.unwrap();
+            sleep(Duration::from_millis(10)).await;
+            c.send(IoBuf::from_slice(b"x")).await.0.unwrap();
+        });
+        sleep(Duration::from_millis(5)).await;
+        sim::partition(Domain::Az(AzId(1)), Domain::Az(AzId(2)), Cut::Both).unwrap();
+        sleep(Duration::from_millis(50)).await;
+        assert!(
+            matches!(
+                select2(Box::pin(got_rx), Box::pin(sleep(Duration::from_millis(1)))).await,
+                Either::Right(())
+            ),
+            "gói bị giữ lại trong lúc AZ bị cắt"
+        );
+        sim::heal(Domain::Az(AzId(1)), Domain::Az(AzId(2))).unwrap();
+        cli.await.unwrap();
+    });
+}
+
 // ---------------------------------------------------------------- driver
 
 fn driver_cfg() -> FaultConfig {
@@ -1032,6 +1126,7 @@ fn heavy_cfg() -> FaultConfig {
         partition_len_min: Duration::from_millis(2),
         partition_len_max: Duration::from_millis(10),
         partition_asym_ppm: 500_000,
+        ..FaultConfig::none()
     }
 }
 
@@ -1177,6 +1272,10 @@ fn every_fault_kind_fires_in_an_integrated_run() {
         }
     }
     for (k, n) in FaultKind::ALL.iter().zip(total) {
+        // Hai loại AZ không có Driver: chỉ harness điều khiển (xem `az_loss_*` và `az_partition_*` bên dưới).
+        if matches!(k, FaultKind::AzLoss | FaultKind::AzPartition) {
+            continue;
+        }
         assert!(n >= 100, "{}: chỉ {n} lần trong 200 seed", k.name());
     }
 }

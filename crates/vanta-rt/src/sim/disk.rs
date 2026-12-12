@@ -23,10 +23,22 @@ const READ_LAT: (Duration, Duration) = (Duration::from_micros(50), Duration::fro
 const WRITE_LAT: (Duration, Duration) = (Duration::from_micros(100), Duration::from_micros(100));
 const SYNC_LAT: (Duration, Duration) = (Duration::from_micros(500), Duration::from_micros(500));
 
-/// File trên đĩa của một machine. Không `Clone`; chia sẻ bằng `Rc` nếu cần. Drop không có hiệu ứng.
+/// File trên đĩa của một machine. Không `Clone`; chia sẻ bằng `Rc` nếu cần. Drop trả handle: file đã bị `remove` bền
+/// vững mà không còn handle nào thì đĩa giải phóng dữ liệu (`store::Disk::release`).
 pub struct File {
     machine: MachineId,
     id: FileId,
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        // Ngoài executor (teardown) hoặc `bk` đang mượn: bỏ qua, chỉ chậm giải phóng RAM của một file.
+        crate::exec::try_cur(|e| {
+            if let Ok(mut w) = e.bk().try_borrow_mut() {
+                w.machines[self.machine.0 as usize].disk.release(self.id);
+            }
+        });
+    }
 }
 
 impl File {
@@ -291,10 +303,9 @@ fn meta<R>(
 /// Mở file trong thư mục (phẳng) của machine. `create`: tạo nếu chưa có. Tạo chỉ bền vững sau `sync_dir`.
 pub fn open(path: &str, create: bool) -> IoResult<File> {
     meta(1, path, |d, machine| {
-        Ok(File {
-            machine,
-            id: d.open(path, create)?,
-        })
+        let id = d.open(path, create)?;
+        d.acquire(id);
+        Ok(File { machine, id })
     })
 }
 

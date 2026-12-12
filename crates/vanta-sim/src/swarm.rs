@@ -142,6 +142,19 @@ pub fn swarm(seed: u64, window: Duration) -> FaultConfig {
         f.rechunk_ppm = ppm(&mut r, 50_000, 800_000);
     }
 
+    // 13: mất cả một AZ (nhóm thêm ở 06b, CUỐI: không đổi tham số các nhóm cũ). Harness xếp lịch theo fault budget
+    // (`docs/fault-model.md`, M2a), `Driver` không đụng tới.
+    let mut r = Rng::new(seed, 13);
+    if r.pct(40) {
+        f.az_loss_every = Duration::from_nanos(r.range(w / 5, w * 2));
+    }
+    // 14: partition giữa hai AZ, tự heal sau `[len/4, len]`
+    let mut r = Rng::new(seed, 14);
+    if r.pct(40) {
+        f.az_partition_every = Duration::from_nanos(r.range(w / 5, w * 2));
+        f.az_partition_len = Duration::from_nanos(r.range(w / 100, w / 10));
+    }
+
     f.enabled = any_on(&f);
     f
 }
@@ -161,12 +174,14 @@ fn any_on(f: &FaultConfig) -> bool {
         || f.crash_machine_every.as_nanos() > 0
         || f.crash_process_every.as_nanos() > 0
         || f.partition_every.as_nanos() > 0
+        || f.az_loss_every.as_nanos() > 0
+        || f.az_partition_every.as_nanos() > 0
 }
 
 /// Ablation (`vsim run --disable-fault`): ép các loại fault trong `kinds` về 0 trên cấu hình đã rút (hàm thuần, không rút
 /// gì, không đổi cấu hình khi `kinds` rỗng). "Tắt" = đặt núm điều khiển của loại đó về 0 như `docs/fault-model.md` (với
 /// `survive_ppm`/`dir_survive_ppm` = 0 là mất hết dữ liệu chưa bền vững, tức đĩa không lỗi, KHÔNG phải "không mất gì").
-/// Loại dẫn xuất tắt theo núm sinh ra nó: `SilentPeerDeath` theo crash máy; `Heal`, `PartitionBlocked` theo cả partition;
+/// Loại dẫn xuất tắt theo núm sinh ra nó: `SilentPeerDeath` theo MỌI cách mất máy (crash máy và mất AZ); `Heal`, `PartitionBlocked` theo cả partition;
 /// `PartitionSym` thì mọi partition thành bất đối xứng, `PartitionAsym` thì thành đối xứng, cả hai thì không có partition.
 pub fn disable(f: &mut FaultConfig, kinds: &[FaultKind]) {
     if kinds.is_empty() {
@@ -175,6 +190,12 @@ pub fn disable(f: &mut FaultConfig, kinds: &[FaultKind]) {
     let has = |k| kinds.contains(&k);
     if has(FaultKind::MachineCrash) || has(FaultKind::SilentPeerDeath) {
         f.crash_machine_every = Duration::ZERO;
+    }
+    if has(FaultKind::AzLoss) || has(FaultKind::SilentPeerDeath) {
+        f.az_loss_every = Duration::ZERO;
+    }
+    if has(FaultKind::AzPartition) || has(FaultKind::Heal) || has(FaultKind::PartitionBlocked) {
+        f.az_partition_every = Duration::ZERO;
     }
     if has(FaultKind::ProcessCrash) {
         f.crash_process_every = Duration::ZERO;
@@ -264,7 +285,7 @@ mod tests {
     #[test]
     fn each_fault_is_on_in_a_reasonable_fraction() {
         let n = 2000u32;
-        let mut on = [0u32; 13];
+        let mut on = [0u32; 15];
         let mut enabled = 0;
         for s in 0..u64::from(n) {
             let f = swarm(s, W);
@@ -283,6 +304,8 @@ mod tests {
                 f.crash_process_every.as_nanos() > 0,
                 f.partition_every.as_nanos() > 0,
                 f.rechunk_ppm > 0,
+                f.az_loss_every.as_nanos() > 0,
+                f.az_partition_every.as_nanos() > 0,
             ];
             for (c, b) in on.iter_mut().zip(flags) {
                 *c += u32::from(b);

@@ -244,18 +244,21 @@ impl World {
         self.machines[m.0 as usize].disk.pending_writers(path)
     }
 
-    /// Bật/tắt cờ partition của một chiều, giữ `base`/`jitter` hiệu lực hiện tại (cặp machine: tra như `link`).
+    /// Bật/tắt cờ partition của MỘT bản ghi (một chiều), giữ `base`/`jitter` hiệu lực hiện tại (cặp machine: tra như `link`).
+    /// Chỉ ghi bản ghi của chính cặp `(from, to)`: cờ partition của cặp AZ chứa nó không được chép vào bản ghi machine
+    /// (nếu chép, `on = true` lúc AZ đang cắt sẽ không ghi gì, và heal AZ sau đó mở nhầm cặp machine vẫn đang bị cắt).
     fn set_partitioned(&mut self, from: Domain, to: Domain, on: bool) {
-        let cur = match (from, to) {
+        let own = self.links.get(&(from, to)).copied();
+        let base = match (from, to) {
             (Domain::Machine(a), Domain::Machine(b)) => self.link(a, b),
-            _ => self.links.get(&(from, to)).copied().unwrap_or(DEFAULT_LINK),
+            _ => own.unwrap_or(DEFAULT_LINK),
         };
-        if cur.partitioned != on || self.links.contains_key(&(from, to)) {
+        if own.is_some() || on {
             self.links.insert(
                 (from, to),
                 Link {
                     partitioned: on,
-                    ..cur
+                    ..base
                 },
             );
         }
@@ -267,17 +270,21 @@ impl World {
         self.next_op
     }
 
-    /// Đặc tính hiệu lực của đường `from -> to`: loopback; rồi cặp machine; rồi cặp AZ; rồi mặc định.
+    /// Đặc tính hiệu lực của đường `from -> to`: loopback; rồi `base`/`jitter` của bản ghi cặp machine, cặp AZ, mặc định
+    /// (theo thứ tự). Đường bị cắt nếu BẤT KỲ bản ghi nào áp lên nó đang cắt: bản ghi cặp machine đã heal không được che
+    /// partition AZ đang bật (và ngược lại).
     pub(crate) fn link(&self, from: MachineId, to: MachineId) -> Link {
         if from == to {
             return LOOPBACK;
         }
         let az = |m: MachineId| self.machines[m.0 as usize].az;
-        self.links
-            .get(&(Domain::Machine(from), Domain::Machine(to)))
-            .or_else(|| self.links.get(&(Domain::Az(az(from)), Domain::Az(az(to)))))
-            .copied()
-            .unwrap_or(DEFAULT_LINK)
+        let by_machine = self.links.get(&(Domain::Machine(from), Domain::Machine(to)));
+        let by_az = self.links.get(&(Domain::Az(az(from)), Domain::Az(az(to))));
+        Link {
+            partitioned: by_machine.is_some_and(|l| l.partitioned)
+                || by_az.is_some_and(|l| l.partitioned),
+            ..by_machine.or(by_az).copied().unwrap_or(DEFAULT_LINK)
+        }
     }
 }
 
@@ -374,8 +381,10 @@ pub fn crash_machine(m: MachineId) -> Result<(), Dead> {
     crash_machines(&[m])
 }
 
-/// Mất cả AZ = crash mọi machine trong AZ (theo `MachineId` tăng dần). AZ chứa machine 0 (harness) không mất được.
+/// Mất cả AZ = crash mọi machine trong AZ (theo `MachineId` tăng dần). AZ0 chứa machine 0 (harness) không mất được: chỉ
+/// AZ1 trở đi (M2a: AZ1-3).
 pub fn lose_az(az: AzId) -> Result<(), Dead> {
+    assert!(az != AzId(0), "az 0 (harness/ROOT) cannot be lost");
     let ms: Vec<MachineId> = cur(|e| {
         let w = e.bk().borrow();
         w.machines
@@ -385,6 +394,7 @@ pub fn lose_az(az: AzId) -> Result<(), Dead> {
             .map(|(i, _)| MachineId(u32::try_from(i).expect("fits")))
             .collect()
     });
+    ctl(|e| faults::fault(e, FaultKind::AzLoss, u64::from(az.0), ms.len() as u64))?;
     crash_machines(&ms)
 }
 
@@ -476,10 +486,10 @@ pub fn partition(a: Domain, b: Domain, cut: Cut) -> Result<(), Dead> {
             }
         }
         e.event(TAG_TOPO, 4, domain_code(a) ^ domain_code(b).rotate_left(17));
-        let kind = if cut == Cut::Both {
-            FaultKind::PartitionSym
-        } else {
-            FaultKind::PartitionAsym
+        let kind = match (a, b, cut) {
+            (Domain::Az(_), Domain::Az(_), _) => FaultKind::AzPartition,
+            (_, _, Cut::Both) => FaultKind::PartitionSym,
+            _ => FaultKind::PartitionAsym,
         };
         faults::fault(e, kind, domain_code(a), domain_code(b));
     })
@@ -547,4 +557,123 @@ pub fn disk_pending_writers(machine: MachineId, path: &str) -> Vec<(ProcessId, u
 /// Dữ liệu của file đó (và chỉ file đó) có thể mất hợp lệ: một bản sao, rot không sửa được, chỉ phát hiện được.
 pub fn disk_flipped(machine: MachineId, path: &str) -> bool {
     cur(|e| e.bk().borrow().is_flipped(machine, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// m0 (AZ0), m1 và m2 (AZ1), m3 (AZ2): hai cặp khác AZ (m1-m3, m2-m3) và một cặp cùng AZ (m1-m2).
+    fn world() -> World {
+        let mut w = World::new(512);
+        w.azs = 3;
+        for az in [1, 1, 2] {
+            w.machines.push(Machine {
+                az: AzId(az),
+                up: true,
+                epoch: 0,
+                disk: store::Disk::new(512),
+            });
+        }
+        w
+    }
+
+    const M: fn(u32) -> Domain = |i| Domain::Machine(MachineId(i));
+    const AZ: fn(u32) -> Domain = |i| Domain::Az(AzId(i));
+
+    fn cut(w: &World, a: u32, b: u32) -> (bool, bool) {
+        (
+            w.link(MachineId(a), MachineId(b)).partitioned,
+            w.link(MachineId(b), MachineId(a)).partitioned,
+        )
+    }
+
+    fn both(w: &mut World, a: Domain, b: Domain, on: bool) {
+        w.set_partitioned(a, b, on);
+        w.set_partitioned(b, a, on);
+    }
+
+    #[test]
+    fn az_partition_cuts_only_cross_az_pairs() {
+        let mut w = world();
+        both(&mut w, AZ(1), AZ(2), true);
+        assert_eq!(cut(&w, 1, 3), (true, true));
+        assert_eq!(cut(&w, 2, 3), (true, true));
+        assert_eq!(cut(&w, 1, 2), (false, false), "cùng AZ không bị cắt");
+        assert_eq!(cut(&w, 0, 3), (false, false), "AZ khác không dính vào");
+        assert_eq!(w.link(MachineId(1), MachineId(1)), LOOPBACK);
+        both(&mut w, AZ(1), AZ(2), false);
+        assert_eq!(cut(&w, 1, 3), (false, false));
+    }
+
+    #[test]
+    fn healed_machine_pair_record_does_not_mask_an_az_partition() {
+        let mut w = world();
+        // cặp machine từng bị cắt rồi heal (bản ghi `partitioned: false` còn nằm trong bảng), sau đó AZ bị cắt
+        both(&mut w, M(1), M(3), true);
+        both(&mut w, M(1), M(3), false);
+        both(&mut w, AZ(1), AZ(2), true);
+        assert_eq!(cut(&w, 1, 3), (true, true));
+        assert_eq!(cut(&w, 2, 3), (true, true));
+    }
+
+    #[test]
+    fn healing_the_machine_pair_during_an_az_partition_keeps_it_cut() {
+        let mut w = world();
+        both(&mut w, AZ(1), AZ(2), true);
+        both(&mut w, M(1), M(3), true);
+        both(&mut w, M(1), M(3), false); // heal cặp trong lúc AZ đang cắt
+        assert_eq!(cut(&w, 1, 3), (true, true));
+        both(&mut w, AZ(1), AZ(2), false);
+        assert_eq!(cut(&w, 1, 3), (false, false));
+    }
+
+    #[test]
+    fn healing_the_az_during_a_machine_partition_keeps_the_pair_cut() {
+        let mut w = world();
+        both(&mut w, M(1), M(3), true);
+        both(&mut w, AZ(1), AZ(2), true); // AZ chồng lên cặp machine đang cắt
+        both(&mut w, AZ(1), AZ(2), false);
+        assert_eq!(cut(&w, 1, 3), (true, true), "cặp machine vẫn bị cắt");
+        assert_eq!(cut(&w, 2, 3), (false, false));
+        both(&mut w, M(1), M(3), false);
+        assert_eq!(cut(&w, 1, 3), (false, false));
+    }
+
+    #[test]
+    fn machine_partition_started_during_an_az_partition_survives_the_az_heal() {
+        let mut w = world();
+        both(&mut w, AZ(1), AZ(2), true);
+        both(&mut w, M(1), M(3), true); // cờ AZ đã bật, vẫn phải ghi bản ghi của cặp machine
+        both(&mut w, AZ(1), AZ(2), false);
+        assert_eq!(cut(&w, 1, 3), (true, true));
+        assert_eq!(cut(&w, 2, 3), (false, false));
+    }
+
+    #[test]
+    fn one_way_cuts_combine_per_direction() {
+        let mut w = world();
+        w.set_partitioned(AZ(1), AZ(2), true); // chỉ AZ1 -> AZ2
+        w.set_partitioned(M(3), M(1), true); // chỉ m3 -> m1
+        assert_eq!(cut(&w, 1, 3), (true, true));
+        assert_eq!(cut(&w, 2, 3), (true, false));
+        w.set_partitioned(AZ(1), AZ(2), false);
+        assert_eq!(cut(&w, 1, 3), (false, true));
+        assert_eq!(cut(&w, 2, 3), (false, false));
+    }
+
+    #[test]
+    fn partition_keeps_base_and_jitter_of_the_pair_record() {
+        let mut w = world();
+        let slow = Link {
+            base: Duration::from_millis(5),
+            jitter: Duration::from_millis(1),
+            partitioned: false,
+        };
+        w.links.insert((M(1), M(3)), slow);
+        both(&mut w, AZ(1), AZ(2), true);
+        let l = w.link(MachineId(1), MachineId(3));
+        assert!(l.partitioned);
+        assert_eq!((l.base, l.jitter), (slow.base, slow.jitter));
+    }
 }
