@@ -255,7 +255,9 @@ pub fn print_run(
     let mut cov_ok = true;
     for k in FaultKind::ALL {
         let (h, s) = (a.kind_hits[k as usize], a.kind_seeds[k as usize]);
-        let bad = gate.min_fault_hits.is_some_and(|m| h < m);
+        // Mất AZ và partition AZ chỉ có ở workload kv (topology AZ1-3): smoke/durablelog luôn 0 hit. Cổng ci.sh của kv tự kiểm hai loại này.
+        let az = matches!(k, FaultKind::AzLoss | FaultKind::AzPartition);
+        let bad = !az && gate.min_fault_hits.is_some_and(|m| h < m);
         cov_ok &= !bad;
         println!(
             "{:<20} {h:>10} {s:>8}{}",
