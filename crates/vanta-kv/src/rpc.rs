@@ -202,6 +202,10 @@ struct Progress {
     sent: Cell<u64>,
     /// Số frame hợp lệ đã nhận (kể cả ping/pong).
     received: Cell<u64>,
+    /// Một `call` trên kết nối này đã hết hạn mà chưa có frame nào về kể từ lúc đó. Giữ "đang nợ reply" sau khi `call`
+    /// bỏ cuộc: nếu không, `owed()` về `false` giữa hai `call` (timeout `call` < `STALL`) và watchdog không bao giờ thấy đủ
+    /// `STALL` im lặng, nên kết nối tới máy đã mất điện (peer chết im lặng) sống mãi (06b, AZ loss).
+    unanswered: Cell<bool>,
 }
 
 /// Writer của một kết nối (dùng chung client và server): lấy frame từ hàng đợi, `send` từng cái. Dừng khi hàng đợi
@@ -255,7 +259,10 @@ async fn watchdog(
         } else {
             stuck_for = stuck_for + WATCH_TICK;
         }
-        if p.received.get() != received || !owed() {
+        if p.received.get() != received {
+            p.unanswered.set(false);
+        }
+        if p.received.get() != received || !(owed() || p.unanswered.get()) {
             received = p.received.get();
             (silent_for, pinged) = (Duration::ZERO, false);
         } else {
@@ -404,7 +411,11 @@ impl<Q: Message, R: Message + 'static> RpcClient<Q, R> {
         // Kết nối chết im lặng do watchdog lo (độc lập với `call`), không phải việc của timeout ở đây.
         match select2(orx, &mut timer).await {
             Either::Left(Ok(r)) => r,
-            Either::Left(Err(_)) | Either::Right(()) => Err(ticket.settle()),
+            Either::Left(Err(_)) => Err(ticket.settle()),
+            Either::Right(()) => {
+                conn.progress.unanswered.set(true);
+                Err(ticket.settle())
+            }
         }
     }
 }
