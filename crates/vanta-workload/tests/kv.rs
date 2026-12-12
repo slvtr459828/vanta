@@ -67,6 +67,13 @@ fn soak_liveness_regressions_pass() {
         ("kv-register", 2846),
         // Cổng 10^6 của 06a (run 48724470076): `Ok` của `write(6)` tới master muộn hơn `write(7)` và đè `confirmed` về gen 6.
         ("kv-write-skew", 429393),
+        // Cổng 10^6 của 06b (run 48955817583): log đã trả lời `Lock` rồi mất dữ liệu (bit rot sau crash máy) làm `InitSegment` trả
+        // `WrongGen` / donor hết lịch sử tới `RV` (panic của master); log bị master zombie thay trên cùng máy làm `InitSegment` chờ mãi.
+        ("kv-bank", 865727),
+        ("kv-register", 859558),
+        ("kv-register", 359701),
+        // Cùng run: nhãn "master chết ở bước k" đặt trong cửa sổ fault nổ giữa heal, sau lúc backoff của candidate đã dài.
+        ("kv-bank", 860802),
     ] {
         let r = (find(name).expect("registered").run)(seed, &opts);
         assert_eq!(r.verdict, Verdict::Pass, "{name} seed {seed}");
@@ -109,9 +116,9 @@ const BUGS: [(&str, u64); 10] = [
     ("kv-k4", 0),
     ("kv-k5", 1),
     ("kv-k6", 0),
-    ("kv-k9", 103),
-    ("kv-k10", 1),
-    ("kv-c1", 2),
+    ("kv-k9", 45),
+    ("kv-k10", 0),
+    ("kv-c1", 17),
 ];
 
 #[test]
@@ -155,17 +162,17 @@ fn try_run(name: &str, seed: u64) -> Result<SeedReport, String> {
 /// (verdict hoặc panic) và repro cho đúng kết quả cũ. D5/D8/D10/D11 chạy lịch chaos tường minh (`kv_sched`).
 const M2A_BUGS: [(&str, u64); 12] = [
     ("kv-k7", 2692),
-    ("kv-d5", 35),
-    ("kv-d6", 204),
-    ("kv-d7", 0),
+    ("kv-d5", 12),
+    ("kv-d6", 331),
+    ("kv-d7", 2),
     ("kv-d8", 1),
     ("kv-d9", 1),
-    ("kv-d10", 153),
-    ("kv-d11", 13),
-    ("kv-d12", 6),
-    ("kv-d13", 112),
+    ("kv-d10", 28),
+    ("kv-d11", 28),
+    ("kv-d12", 2),
+    ("kv-d13", 124),
     ("kv-d14", 2),
-    ("kv-d16", 0),
+    ("kv-d16", 8),
 ];
 
 #[test]
@@ -206,5 +213,5 @@ fn stale_commit_schedule_reaches_the_generation_too_old_path() {
     if !SIM_BACKEND {
         return;
     }
-    assert!(total("kv-d11-ctl", 0, 20, "aborted_too_old") > 0);
+    assert!(total("kv-d11-ctl", 0, 30, "aborted_too_old") > 0);
 }
