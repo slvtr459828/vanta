@@ -114,6 +114,10 @@ fn every_fault_kind_is_reachable_through_swarm() {
         crash_sites.extend(r.crash_sites.iter().map(|(s, _)| *s));
     }
     for k in FaultKind::ALL {
+        // smoke không có topology AZ: mất AZ và partition AZ chỉ chạm được ở workload kv (`scripts/ci.sh` kiểm ở đó).
+        if matches!(k, FaultKind::AzLoss | FaultKind::AzPartition) {
+            continue;
+        }
         assert!(
             total[k as usize] >= 10,
             "{}: {} lần/600 seed",
