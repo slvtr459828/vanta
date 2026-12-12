@@ -33,7 +33,7 @@ Validation Log), `../../docs/adr/0016-coordinator-la-quorum-register.md` (C1–C
 | 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Done | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
 | 5b | Checker R6 và catalog recovery | A3 | Code xong, chờ 10⁶ CI | 1.5w | [phase-05b](./phase-05b-checker-catalog-recovery.md) |
 | 6a | Master tự động, R5, `LogStuck` (cổng chỉ crash process) | A4 | Done | 1.5w | [phase-06a](./phase-06a-master-tu-dong.md) |
-| 6b | Crash máy, mất AZ, fault budget, cổng thời gian (pause tuỳ chọn) | A4 | Pending | 2w | [phase-06b](./phase-06b-crash-may-mat-az.md) |
+| 6b | Crash máy, mất AZ, fault budget, cổng thời gian (pause tuỳ chọn) | A4 | Đo xong ở 10⁴ (chờ 10⁶) | 2w | [phase-06b](./phase-06b-crash-may-mat-az.md) |
 | 7 | Soak, determinism, golden, cổng ra M2a | — | Pending | 1.2w | [phase-07](./phase-07-cong-ra.md) |
 
 Tổng base ≈ 18.4w (0.6 + 0.6 + 3 + 2.5 + 1.5 + 4 + 1.5 + 1.5 + 2 + 1.2), cộng 25% dự phòng ≈ 23w: vẫn trong 19–24w của
@@ -187,6 +187,7 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
   message 38/39/80/81); 06b sẽ là 14 → 15.
   **Thực tế (phase 05b):** 14 → 16 (hai vòng sửa harness ở cổng 10⁶ đổi lịch recovery); 06b sẽ là 16 → 17.
   **Thực tế (phase 06a):** 16 → 17 (bỏ kicker, master tự động, failure detector); 06b sẽ là 17 → 18.
+  **Thực tế (phase 06b):** 17 → 18.
 - **Đo lại ms/seed sau phase 03 (`kv-random`, 300 seed, `user+sys`/300, trung vị 5 lần xen kẽ với build M1 trên main, máy tải cao, load avg ~13-22):**
   M1 155 ms, M2a phase 03 245 ms (tỉ lệ 1,58×; từng cặp 1,33-2,2×). Số tuyệt đối đo trên máy đang tải gấp đôi hôm đo phase 00 (M1
   hôm đó 75,5 ms), nên chỉ tỉ lệ đáng tin: 1,58 × 75,5 ≈ 119 ms, dưới ngưỡng 200 (và dưới 130,7 của spike). txn/seed ≈ 794 (100 seed).
@@ -234,6 +235,7 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
   kv-random 62,1 / kv-bank 75,2 / kv-register 42,2 / kv-write-skew 47,4 ms; 06a (`b76e8d6`, run 48709467687) 161,8 / 145,8 / 148,7 / 152,4 ms.
   Tỉ lệ kv-random (cùng phép đo các phase trước) **2,61×** → 75,5 × 2,61 ≈ **197 ms < 200**, sát ngưỡng. Workload khác tỉ lệ cao hơn
   (1,9–3,5×) vì M1 rẻ hơn ở chúng; ngưỡng vẫn theo kv-random như đã chốt. Phase 06b gần như chắc vượt 200: phải hỏi người dùng trước khi làm.
+- **Đo ms/seed sau phase 06b (run 48949655476, `d48b842`, user time/seed, 4 workload gate × 10⁴):** kv-random 150,3 / kv-bank 165,0 / kv-register 134,0 / kv-write-skew 159,0 ms. Tỉ lệ kv-random **2,42×** → 75,5 × 2,42 ≈ **182,8 ms < 200** (dưới ngưỡng dừng; tăng bao nhiêu so với 06a là do khác máy runner và oracle kẹt hợp lệ, không phải ngưỡng bị nới).
 - **Đo ms/seed sau phase 05a (kv-random, 300 seed, `-j 2`, user+sys, 7 lượt xen kẽ với binary M1 6d757fa, máy có tải 5–10 từ tiến trình khác):** M1 77,6 ms/seed, M2a 173,8 ms/seed, tỉ lệ **2,24×** (trung vị theo cặp 2,22×); 75,5 × 2,24 = **169 ms < 200 ms**. Lần đo trước khi giảm kích (máy rảnh): 3,18× (M1 56,1, M2a 178,4 ms/seed, 23,5 gen/seed), chạm ngưỡng dừng. Lưu ý: ở lần đo rảnh M1 chỉ 16,8 s/300 seed; so M2a lượt nhanh nhất lần này (45,8 s) với mốc rảnh đó ra 2,7× (≈ 205 ms), nên con số nằm sát ngưỡng và phụ thuộc tải máy. `polls/seed` 59.944 (M1) → ~140.000 (M2a): chi phí còn lại chủ yếu là hạ tầng recovery chạy cả khi ít kích, không phải số gen.
 
 ## Rủi ro chính
