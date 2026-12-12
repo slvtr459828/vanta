@@ -50,7 +50,7 @@ use vanta_rt::{
     Duration, Instant, MachineId, ProcessId, Stream, kill, now, process_alive, restart, sleep,
     spawn, spawn_in, with_rng,
 };
-use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict};
+use vanta_sim::{Ctx, HistHasher, HistoryHash, OneFault, Verdict};
 
 use crate::history::{Op, Outcome, Recorder, Txn, feed_log};
 use crate::kv_fleet::{Fleet, init};
@@ -337,6 +337,94 @@ async fn crasher<S: Scenario>(c: Rc<Cluster<S>>, f: FaultConfig, end: Instant) {
     }
 }
 
+/// Lần tiêm duy nhất của cổng thời gian (`--one-fault`): sau `at`, chờ gen ổn định rồi tiêm; ghi `(giờ, gen)` vào `Fleet::strike`.
+/// Mất AZ chọn AZ đang chứa master của gen chốt (xấu nhất: master cùng log/proxy) và bật lại khi gen mới `Opened` (tối đa 8 s).
+async fn strike<S: Scenario>(c: Rc<Cluster<S>>, t: Rc<Topo>, kind: OneFault, at: Duration) {
+    sleep(at).await;
+    let f = &c.fleet;
+    let core = loop {
+        if let Some(core) = f.stable_core() {
+            break core;
+        }
+        sleep(Duration::from_millis(1)).await;
+    };
+    let before = f.counters.borrow().core_crashes;
+    let row =
+        t.az.iter()
+            .position(|r| r.contains(&core.master.0))
+            .expect("master nằm ở AZ1-3");
+    let when = now().as_nanos();
+    let hit = match kind {
+        OneFault::Master => f.crash_master(),
+        OneFault::Log => {
+            let a = core.logs[usize::try_from(below(3)).expect("small")];
+            if let Some(pid) = f.pid_of(a) {
+                f.crash_core(pid, false);
+            }
+            f.counters.borrow().core_crashes > before
+        }
+        OneFault::Az => f.lose(Some(t.az_ids[row]), &t.az[row]),
+    };
+    if !hit {
+        return;
+    }
+    f.strike.set(Some((when, core.generation)));
+    if kind == OneFault::Az {
+        let until = now() + Duration::from_secs(8);
+        while f.probe().opened_gen.get() <= core.generation && now() < until {
+            sleep(Duration::from_millis(10)).await;
+        }
+        f.restore(&t.az[row]);
+    }
+}
+
+/// Số đo của cổng thời gian từ history và `Probe`: gen mới `G` = gen đầu tiên được chốt sau lần tiêm; mỗi bước là hiệu hai mốc.
+/// Không có lần tiêm, không có gen mới, hoặc không có commit ack của gen mới thì chỉ `gate_ns = u64::MAX` (∞, không loại seed).
+fn gate_stats<S: Scenario>(c: &Cluster<S>) -> Vec<(&'static str, u64)> {
+    let inf = vec![("gate_ns", u64::MAX)];
+    let Some((t0, old)) = c.fleet.strike.get() else {
+        return inf;
+    };
+    let p = c.fleet.probe();
+    let Some(g) = p
+        .chosen()
+        .into_iter()
+        .filter(|r| r.generation > old && r.at_ns >= t0)
+        .min_by_key(|r| r.generation)
+    else {
+        return inf;
+    };
+    // Commit ack đầu tiên của gen mới: `cv > RV` của nó (gen cũ bị khoá, không ack được version trên RV).
+    let ack = c
+        .rec
+        .snapshot()
+        .iter()
+        .filter(|t| matches!(t.outcome, Outcome::Committed(cv, _) if cv > g.rv))
+        .filter_map(|t| t.response)
+        .filter(|r| *r >= g.at_ns)
+        .min();
+    let (Some(ack), Some(s1), Some(s2), Some(s4), Some(s5), Some(s6)) = (
+        ack,
+        p.step_at(g.generation, 1),
+        p.step_at(g.generation, 2),
+        p.step_at(g.generation, 4),
+        p.step_at(g.generation, 5),
+        p.step_at(g.generation, 6),
+    ) else {
+        return inf;
+    };
+    vec![
+        ("gate_ns", ack - t0),
+        ("gate_detect_ns", s1.saturating_sub(t0)),
+        ("gate_read_ns", s2 - s1),
+        ("gate_lock_ns", s4 - s2),
+        ("gate_copy_ns", s5 - s4),
+        ("gate_recruit_ns", s6 - s5),
+        ("gate_write_ns", g.at_ns - s6),
+        ("gate_open_ns", ack - g.at_ns),
+    ]
+}
+
 /// Loại miền lỗi của `domain_loop`.
 #[derive(Clone, Copy)]
 enum Blast {
@@ -614,6 +702,8 @@ pub struct History {
     pub(crate) stuck: Option<String>,
     /// Heal quá hạn nhưng kẹt là hợp lệ (xem `valid_stuck`): `check_kv` không tính là vi phạm, `stats` đếm riêng.
     pub(crate) valid_stuck: bool,
+    /// Cổng thời gian (`--one-fault`): số đo `*_ns` của lần tiêm duy nhất; rỗng khi không chạy chế độ đó.
+    pub(crate) gate: Vec<(&'static str, u64)>,
     /// Số lần `expire` của resolver đã chạy (số đo; không vào digest).
     pub(crate) expires: u32,
     /// Số đo của recovery (nhãn crash bước 1-8, zombie, crash chủ ý): không vào digest.
@@ -692,7 +782,13 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
     c.fleet.fault_cfg.set(Some(ctx.faults));
     // "Master chết ở bước k" là crash process: theo núm `crash_process_every`. Không có thì crash master một lần giữa giai
     // đoạn lỗi để `--faults off` vẫn đo được heal có kèm một recovery (hệ tự phát hiện, không ai kích).
-    if ctx.faults.crash_process_every.as_nanos() > 0 {
+    let topo = Rc::new(topo);
+    if let Some(kind) = ctx.one_fault {
+        // Cổng thời gian: đúng một lần tiêm giữa cửa sổ fault, không gì khác (`faults` là `none()`).
+        let (cc, t) = (Rc::clone(&c), Rc::clone(&topo));
+        let half = Duration::from_nanos(ctx.fault_window.as_nanos() / 2);
+        let _ = spawn(strike(cc, t, kind, half));
+    } else if ctx.faults.crash_process_every.as_nanos() > 0 {
         c.fleet.chaos.set(true);
     } else {
         let (f, half) = (
@@ -721,7 +817,6 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         crasher(cc, faults, end).await;
         let _ = done2_tx.send(());
     });
-    let topo = Rc::new(topo);
     let domains: Vec<_> = [Blast::Machine, Blast::Az, Blast::Cut]
         .into_iter()
         .map(|b| {
@@ -768,6 +863,11 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         fin,
         stuck,
         valid_stuck,
+        gate: if ctx.one_fault.is_some() {
+            gate_stats(&c)
+        } else {
+            Vec::new()
+        },
         expires: c.fleet.env.expires.get(),
         rec: recovery_stats(&c.fleet),
     }
@@ -867,6 +967,7 @@ pub(crate) fn stats(h: &History) -> Vec<(&'static str, u64)> {
         ("resolver_expires", u64::from(h.expires)),
     ];
     v.push(("valid_stuck", u64::from(h.valid_stuck)));
+    v.extend(h.gate.iter().copied());
     v.extend(h.rec.iter().copied());
     v
 }

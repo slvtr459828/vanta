@@ -5,7 +5,7 @@ use vanta_rt::{BuggifySite, Config, CrashSite, Duration, Fx64, LivenessKind, Run
 
 use crate::hist::{HistHasher, HistoryHash};
 use crate::swarm;
-use crate::workload::{Ctx, Verdict, Workload};
+use crate::workload::{Ctx, OneFault, Verdict, Workload};
 
 /// Tuỳ chọn một seed. Chỉ là số/cờ: cùng `(workload, seed, opts)` => cùng `SeedReport` (verdict, digest).
 /// `repro` PHẢI dùng cùng `opts` với lần chạy gốc.
@@ -21,6 +21,8 @@ pub struct Opts {
     pub liveness_k: u64,
     /// Dung lượng nạp trước (byte) cho workload có hỗ trợ; 0 = không nạp.
     pub preload_bytes: u64,
+    /// Cổng thời gian: đúng một fault tường minh, không fault ngẫu nhiên (ghi đè `faults`).
+    pub one_fault: Option<OneFault>,
     pub poll_budget: u64,
     pub time_budget: Duration,
 }
@@ -33,6 +35,7 @@ impl Default for Opts {
             trace: false,
             liveness_k: 10,
             preload_bytes: 0,
+            one_fault: None,
             poll_budget: 2_000_000,
             time_budget: Duration::from_secs(60),
         }
@@ -68,7 +71,7 @@ pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
         panic!("run_seed cần build --cfg vanta_sim (RUSTFLAGS=\"--cfg vanta_sim\")");
     }
     let plan = swarm::plan(seed, W::FAULT_WINDOW);
-    let faults = if opts.faults {
+    let faults = if opts.faults && opts.one_fault.is_none() {
         let mut f = plan.faults;
         swarm::disable(&mut f, &opts.disable);
         f
@@ -88,6 +91,7 @@ pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
         fault_window: W::FAULT_WINDOW,
         heal_budget: Duration::from_nanos(W::HEAL_BASE.as_nanos().saturating_mul(opts.liveness_k)),
         preload_bytes: opts.preload_bytes,
+        one_fault: opts.one_fault,
         heal_took: Default::default(),
     };
     let heal_took = ctx.heal_took.clone();

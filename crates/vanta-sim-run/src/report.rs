@@ -40,7 +40,12 @@ pub struct Agg {
     crash: BTreeMap<CrashSite, u64>,
     untracked: u64,
     stats: BTreeMap<&'static str, u64>,
+    /// Số đo thời gian theo seed (tên kết thúc `_ns`, ví dụ `gate_ns`): không cộng được, cần phân vị. `u64::MAX` = chưa xong (∞).
+    series: BTreeMap<&'static str, Vec<u64>>,
 }
+
+/// Cổng thời gian 06b: p99 của `gate_ns` (fault -> commit ack đầu tiên của gen mới) phải dưới ngưỡng này.
+const GATE_P99_NS: u64 = 5_000_000_000;
 
 impl Agg {
     pub fn add(&mut self, o: &SeedOutcome) {
@@ -80,7 +85,11 @@ impl Agg {
         }
         self.untracked += r.crash_untracked;
         for (name, n) in &r.stats {
-            *self.stats.entry(name).or_default() += n;
+            if name.ends_with("_ns") {
+                self.series.entry(name).or_default().push(*n);
+            } else {
+                *self.stats.entry(name).or_default() += n;
+            }
         }
     }
 }
@@ -202,6 +211,45 @@ pub fn print_run(
             println!("  {name:<28} {v:>12}");
         }
     }
+    let mut gate_ok = true;
+    if opts.one_fault.is_some() {
+        println!("\n== cổng thời gian (one-fault, {n} seed; seed không xong hoặc fail tính là ∞)");
+        println!("{:<20} {:>12} {:>12} {:>12}", "bước", "p50", "p99", "max");
+        let show = |v: u64| {
+            if v == u64::MAX {
+                "∞".to_string()
+            } else {
+                format!("{:.1}ms", v as f64 / 1e6)
+            }
+        };
+        for (name, vals) in &a.series {
+            // Seed panic/watchdog không có số đo: ∞, không loại khỏi mẫu.
+            let mut v = vals.clone();
+            v.resize(n as usize, u64::MAX);
+            v.sort_unstable();
+            let p = |q: f64| v[((v.len() as f64 - 1.0) * q).round() as usize];
+            println!(
+                "{name:<20} {:>12} {:>12} {:>12}",
+                show(p(0.5)),
+                show(p(0.99)),
+                show(v[v.len() - 1])
+            );
+            if *name == "gate_ns" {
+                gate_ok = p(0.99) < GATE_P99_NS;
+            }
+        }
+        if !a.series.contains_key("gate_ns") {
+            gate_ok = false;
+        }
+        println!(
+            "{}",
+            if gate_ok {
+                "TIME GATE ok (p99 < 5 s)"
+            } else {
+                "TIME GATE FAIL (p99 >= 5 s hoặc không có số đo)"
+            }
+        );
+    }
     println!("\n== coverage ({n} seeds, faults {faults})");
     println!("{:<20} {:>10} {:>8}", "fault kind", "hits", "seeds");
     let mut cov_ok = true;
@@ -256,5 +304,5 @@ pub fn print_run(
     if !cov_ok {
         println!("\nCOVERAGE GATE FAIL");
     }
-    fails == 0 && cov_ok
+    fails == 0 && cov_ok && gate_ok
 }

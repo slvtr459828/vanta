@@ -55,6 +55,8 @@ pub(crate) struct Fleet {
     domain_busy: Cell<bool>,
     /// Cấu hình fault của seed khi cửa sổ fault đang mở (`None` ngoài cửa sổ): để tắt bit flip sau `Corrupt` đầu tiên.
     pub(crate) fault_cfg: Cell<Option<FaultConfig>>,
+    /// Cổng thời gian (`--one-fault`): `(giờ sim ns lúc tiêm, gen đã chốt lúc đó)` của lần tiêm duy nhất.
+    pub(crate) strike: Cell<Option<(u64, Gen)>>,
     /// Còn được phép dặn master chết ở bước ngẫu nhiên (cửa sổ fault); tắt khi heal.
     pub(crate) chaos: Cell<bool>,
     pub(crate) counters: RefCell<Counters>,
@@ -112,6 +114,7 @@ impl Fleet {
             down: RefCell::default(),
             domain_busy: Cell::new(false),
             fault_cfg: Cell::new(None),
+            strike: Cell::new(None),
             chaos: Cell::new(false),
             counters: RefCell::default(),
         })

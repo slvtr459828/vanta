@@ -69,6 +69,8 @@ pub struct Probe {
     /// Số lần bước 2 xong mà không log nào dùng được vì mọi log đã trả lời đều nghi ngờ (recovery phải thoát chờ log khác; 06b: tỷ lệ
     /// seed phải chờ vì chỉ còn log nghi ngờ).
     pub susp_only: Cell<u64>,
+    /// `(gen, bước, giờ sim ns)` mỗi lần master vào một bước: ngân sách từng bước của cổng thời gian 06b.
+    steps: RefCell<Vec<(Gen, u8, u64)>>,
     /// Số lần một master vào bước `k >= 2` khi một gen CAO HƠN đã `read` thành công (zombie: bị fence mà vẫn chạy).
     pub zombie: Cell<u64>,
     /// Gen lớn nhất `read` thành công ở bước 1.
@@ -94,6 +96,15 @@ impl Probe {
     /// `CoreState` gen lớn nhất đã ghi thành công vào register (chưa chắc đã `Opened`); không bao giờ lùi gen.
     pub fn confirmed(&self) -> Option<CoreState> {
         self.confirmed.borrow().clone()
+    }
+
+    /// Giờ sim (ns) master của `generation` vào bước `k` lần đầu.
+    pub fn step_at(&self, generation: Gen, k: u8) -> Option<u64> {
+        self.steps
+            .borrow()
+            .iter()
+            .find(|s| s.0 == generation && s.1 == k)
+            .map(|s| s.2)
     }
 
     /// Các gen đã chốt (`write` ok) kèm RV và thời điểm.
@@ -142,6 +153,9 @@ impl Probe {
 
     /// Điểm vào bước `k`: ghi tiến độ, đếm zombie. `true` = master phải chết ở đây (`die_plan == k`, nhãn crash).
     fn enter(&self, generation: Gen, k: u8) -> bool {
+        self.steps
+            .borrow_mut()
+            .push((generation, k, now().as_nanos()));
         if k >= 2 && self.max_read_gen.get() > generation {
             self.zombie.set(self.zombie.get() + 1);
         }

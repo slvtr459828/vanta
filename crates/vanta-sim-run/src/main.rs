@@ -22,13 +22,16 @@ fn usage() -> &'static str {
     "vsim: harness mô phỏng tất định (build với RUSTFLAGS=\"--cfg vanta_sim\")
 
   vsim run --workload W --seeds A..B [-j N] [--faults on|off] [--watchdog SECS] [--liveness-k K] [--preload-bytes B]
+           [--one-fault master|log|az]
            [--min-fault-hits N] [--min-crash-sites N]
            [--disable-fault KIND[,KIND...]]
       Mỗi seed chạy trên một thread MỚI, thread thoát khi xong seed (tối đa N thread cùng lúc). In tóm tắt +
       báo cáo coverage. Thoát 1 nếu có seed fail/panic/quá watchdog hoặc coverage dưới ngưỡng.
       --disable-fault: ablation, ép các loại fault (tên như cột coverage: machine_crash, partition_sym, ...) về 0
       sau khi swarm rút cấu hình; bật thì repro phải dùng cùng cờ.
-  vsim repro --workload W --seed S [--faults on|off] [--liveness-k K] [--preload-bytes B] [--disable-fault KINDS] [--trace]
+      --one-fault: cổng thời gian (06b), thay fault ngẫu nhiên bằng đúng một lần tiêm giữa cửa sổ fault; in p50/p99/max
+      của `gate_ns` và từng bước (seed không xong tính là ∞), thoát 1 nếu p99 của `gate_ns` >= 5 s. Dùng kèm --preload-bytes.
+  vsim repro --workload W --seed S [--faults on|off] [--liveness-k K] [--preload-bytes B] [--one-fault K] [--disable-fault KINDS] [--trace]
       Chạy lại một seed: cùng verdict + digest 100% (phải cùng --faults/--liveness-k với lần chạy gốc).
   vsim determinism --workload W --seeds A..B [-j N] [--other-binary PATH]
       Chạy dải seed, rồi chạy lại ở PROCESS MỚI (env sạch + nhiễu, -j khác, ASLR) và so digest từng seed.

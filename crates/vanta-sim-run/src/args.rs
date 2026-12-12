@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::str::FromStr;
 
 use vanta_rt::sim::FaultKind;
-use vanta_sim::Opts;
+use vanta_sim::{OneFault, Opts};
 use vanta_workload::find;
 
 const VALUED: &[&str] = &[
@@ -17,6 +17,7 @@ const VALUED: &[&str] = &[
     "--watchdog",
     "--liveness-k",
     "--preload-bytes",
+    "--one-fault",
     "--min-fault-hits",
     "--min-crash-sites",
     "--other-binary",
@@ -90,6 +91,11 @@ impl Flags {
         }
         if let Some(b) = self.num::<u64>("--preload-bytes")? {
             o.preload_bytes = b;
+        }
+        if let Some(k) = self.str("--one-fault") {
+            o.one_fault = Some(
+                OneFault::parse(k).ok_or(format!("--one-fault master|log|az, không phải {k}"))?,
+            );
         }
         if let Some(list) = self.str("--disable-fault") {
             for name in list.split(',') {

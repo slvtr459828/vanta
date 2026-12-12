@@ -73,6 +73,29 @@ pub trait Workload: 'static {
     }
 }
 
+/// Lịch MỘT fault tường minh của cổng thời gian (06b): không fault ngẫu nhiên, đúng một lần tiêm giữa cửa sổ fault. Workload nào
+/// không hỗ trợ thì bỏ qua (`Ctx::one_fault` chỉ là con số/cờ như `preload_bytes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OneFault {
+    /// Crash process master của `CoreState` đã chốt.
+    Master,
+    /// Crash process của một log của `CoreState` đã chốt.
+    Log,
+    /// Mất cả AZ đang chứa master (bật lại sau khi gen mới mở).
+    Az,
+}
+
+impl OneFault {
+    pub fn parse(s: &str) -> Option<OneFault> {
+        match s {
+            "master" => Some(OneFault::Master),
+            "log" => Some(OneFault::Log),
+            "az" => Some(OneFault::Az),
+            _ => None,
+        }
+    }
+}
+
 /// Ngữ cảnh một seed, đưa cho `Workload::run`. Clone rẻ (số + một `Rc`).
 #[derive(Clone)]
 pub struct Ctx {
@@ -84,6 +107,8 @@ pub struct Ctx {
     pub heal_budget: Duration,
     /// `--preload-bytes`: dung lượng nạp trước, 0 = không.
     pub preload_bytes: u64,
+    /// `--one-fault`: thay lịch fault ngẫu nhiên bằng đúng một lần tiêm (cổng thời gian 06b). `faults` khi đó là `none()`.
+    pub one_fault: Option<OneFault>,
     pub(crate) heal_took: Rc<Cell<Option<u64>>>,
 }
 

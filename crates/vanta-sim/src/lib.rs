@@ -10,4 +10,4 @@ mod workload;
 
 pub use hist::{HistHasher, HistoryHash};
 pub use run::{Entry, Opts, SeedReport, run_seed};
-pub use workload::{Ctx, Verdict, Workload};
+pub use workload::{Ctx, OneFault, Verdict, Workload};

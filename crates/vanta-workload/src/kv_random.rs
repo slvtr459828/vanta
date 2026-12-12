@@ -403,6 +403,7 @@ mod tests {
             rec: Vec::new(),
             stuck: Some("heal phase did not finish within T: stuck at step 'barrier'".into()),
             valid_stuck: false,
+            gate: Vec::new(),
         };
         let v = KvRandom::<OK>::check(&h);
         assert_eq!(v.kind(), "liveness");
@@ -419,6 +420,7 @@ mod tests {
             rec: Vec::new(),
             stuck: Some("heal phase did not finish within T".into()),
             valid_stuck: true,
+            gate: Vec::new(),
         };
         assert_eq!(KvRandom::<OK>::check(&h).kind(), "pass");
         assert!(KvRandom::<OK>::stats(&h).contains(&("valid_stuck", 1)));
