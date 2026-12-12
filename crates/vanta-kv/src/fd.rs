@@ -34,10 +34,11 @@ pub const NET_P999: Duration = Duration::from_millis(40);
 pub const K: u64 = 4;
 /// Ngưỡng nghi một process không còn sống: `K × NET_P999`.
 pub const T_FD: Duration = Duration::from_millis(40 * K);
-/// Phần thời gian chờ phát hiện cộng vào `HEAL_BASE` của workload kv (ms): một recovery có thể đang chờ ở heal start vì
-/// master chết cuối cửa sổ lỗi, mà hệ phải mất `T_FD` để nghi, `2 × T_FD` stagger của candidate cuối (`i = 2`) rồi mới
-/// tuyển master mới. `HEAL_BASE = heal ổn định đo ở --faults off + DETECT_MS`, `T = liveness_k × HEAL_BASE`.
-pub const DETECT_MS: u64 = 3 * 40 * K;
+/// Phần thời gian chờ phát hiện cộng vào `HEAL_BASE` của workload kv (ms): lúc heal bắt đầu một master có thể vừa chết, và hệ
+/// phải chờ trước khi recovery (~35 ms) chạy. Cận tệ nhất của candidate (`run_candidate`): `T_FD` để nghi + `i × T_FD` stagger
+/// của candidate cuối (`i = 2`) + jitter `T_FD << min(fails - 1, 4)` của `wait` khi `fails >= 5` (tối đa `16 × T_FD`) =
+/// `19 × T_FD`. `HEAL_BASE = heal ổn định đo ở --faults off + DETECT_MS`, `T = liveness_k × HEAL_BASE`.
+pub const DETECT_MS: u64 = 19 * 40 * K;
 /// Chu kỳ gửi `Hb`.
 pub const HB_PERIOD: Duration = Duration::from_millis(40);
 /// Cổng candidate trên máy đầu mỗi AZ.
