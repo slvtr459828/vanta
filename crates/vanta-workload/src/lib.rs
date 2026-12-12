@@ -25,7 +25,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 65] = [
+pub static WORKLOADS: [Entry; 66] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -107,6 +107,8 @@ pub static WORKLOADS: [Entry; 65] = [
     Entry::of::<kv_random::KvRandom<{ kv_random::D11_CTL }>>(false),
     // Mutant M2a phase 06a (liveness, fixture CỐ Ý fail, không golden): D16 candidate không backoff.
     Entry::of::<kv_random::KvRandom<{ kv_random::D16 }>>(false),
+    // Ablation D8 phase 06b: không lịch tường minh, chỉ fault ngẫu nhiên (mất AZ, crash máy, bit flip). Fixture, không golden.
+    Entry::of::<kv_random::KvRandom<{ kv_random::D8_RAND }>>(false),
     // Coordinator quorum register chạy riêng (M2a phase 04, gate A2): bản đúng (golden) và ba đột biến D1/D2/D3 (fixture
     // CỐ Ý fail, không golden).
     Entry::of::<coord_register::CoordRegister<{ coord_register::OK }>>(true),

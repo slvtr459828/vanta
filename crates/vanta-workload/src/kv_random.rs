@@ -66,6 +66,8 @@ pub const D10_CTL: u8 = 24;
 pub const D11_CTL: u8 = 25;
 /// Mutant của M2a phase 06a (liveness): candidate không chờ theo thứ tự và không backoff (`fd`), các candidate đè nhau.
 pub const D16: u8 = 26;
+/// Ablation của M2a phase 06b: đột biến D8 nhưng KHÔNG lịch `LogRot`; chỉ có fault ngẫu nhiên của swarm (crash máy, mất AZ, bit flip).
+pub const D8_RAND: u8 = 27;
 
 /// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
 pub struct KvRandom<const BUG: u8>;
@@ -179,6 +181,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         D10_CTL => "kv-d10-ctl",
         D11_CTL => "kv-d11-ctl",
         D16 => "kv-d16",
+        D8_RAND => "kv-d8-rand",
         _ => "kv-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
@@ -203,7 +206,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             d12: BUG == D12,
             d5: BUG == D5,
             d7: BUG == D7,
-            d8: BUG == D8,
+            d8: BUG == D8 || BUG == D8_RAND,
             d9: BUG == D9,
             d10: BUG == D10,
             d11: BUG == D11,
