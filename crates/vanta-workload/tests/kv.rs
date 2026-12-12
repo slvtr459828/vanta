@@ -109,9 +109,9 @@ const BUGS: [(&str, u64); 10] = [
     ("kv-k4", 0),
     ("kv-k5", 1),
     ("kv-k6", 0),
-    ("kv-k9", 101),
-    ("kv-k10", 0),
-    ("kv-c1", 1),
+    ("kv-k9", 103),
+    ("kv-k10", 1),
+    ("kv-c1", 2),
 ];
 
 #[test]
@@ -154,16 +154,16 @@ fn try_run(name: &str, seed: u64) -> Result<SeedReport, String> {
 /// nhất ở dải đã đo). K7 p thấp (2/10^4) nên bảng này KHÔNG quét các seed nhỏ hơn như `BUGS`; test chỉ khẳng định seed đó đỏ
 /// (verdict hoặc panic) và repro cho đúng kết quả cũ. D5/D8/D10/D11 chạy lịch chaos tường minh (`kv_sched`).
 const M2A_BUGS: [(&str, u64); 12] = [
-    ("kv-k7", 1728),
-    ("kv-d5", 2),
-    ("kv-d6", 299),
-    ("kv-d7", 1),
+    ("kv-k7", 2692),
+    ("kv-d5", 35),
+    ("kv-d6", 204),
+    ("kv-d7", 0),
     ("kv-d8", 1),
-    ("kv-d9", 3),
-    ("kv-d10", 112),
-    ("kv-d11", 2),
+    ("kv-d9", 1),
+    ("kv-d10", 153),
+    ("kv-d11", 13),
     ("kv-d12", 6),
-    ("kv-d13", 167),
+    ("kv-d13", 112),
     ("kv-d14", 2),
     ("kv-d16", 0),
 ];
