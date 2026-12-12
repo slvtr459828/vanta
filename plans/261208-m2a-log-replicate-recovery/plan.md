@@ -220,6 +220,7 @@ vòng dự phòng; (3) vẫn vượt thì **báo người dùng** (thêm runner 
     khi barrier chạy, và `T` cũ (1500 ms) không có chỗ cho phần phát hiện. D16 vẫn bắt (15,11%).
   - Đo (10^4 seed mỗi workload, GitHub, lỗi bật): `heal_max` 2165 / 1412 / 2028 / 2002 ms (`kv-random` / `kv-bank` / `kv-write-skew` / `kv-register`) so với `T` = 2940 / 2700 / 3420 / 3060 ms. Dư của `kv-random` chỉ 1,36×:
     nếu soak 10^6 lộ liveness của `kv-random`, nghĩ tới `DETECT` lớn hơn trước khi nghi ADR.
+  - **Cập nhật 06b (cổng 10⁶ vòng 1): `DETECT` = 19 × `T_fd` = 3040 ms.** Cận tệ nhất của candidate từ lúc master chết: `T_fd` (nghi) + `i × T_fd` (stagger, i ≤ 2) + jitter `T_fd << min(fails − 1, 4)` (≤ 16 × `T_fd` khi `fails ≥ 5`); bản `3 × T_fd` ở trên bỏ qua jitter nên sai khi nhiều recovery hỏng liên tiếp (kv-bank 860802: jitter 2,2 s). `T = k_live × (heal ổn định + 3040)`, `k_live` = 3 giữ nguyên. Chi tiết: `phase-06b-crash-may-mat-az.md` mục Vòng sửa 1.
   - ms/seed (wall, trung vị 10 shard GitHub, 10^4 seed) so với 05b (run 48565167518, trung vị 10 shard × 10^5): `kv-random` 36,2 vs 27,5 ms (1,32×); `kv-bank` 38,0 vs 30,4 (1,25×); `kv-write-skew` 34,9 vs 27,4 (1,27×);
     `kv-register` 34,4 vs 26,9 (1,28×); đều dưới ngưỡng dừng 1,5×.
   - `SEED_EPOCH` 16 → 17; **06b sẽ là 17 → 18**.

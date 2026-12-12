@@ -5,7 +5,7 @@
   (`lose_az`, `partition`, `link()`, `set_partitioned`, `FaultKind`).
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Gate A4b đo xong ở 10⁴ (xem Kết quả), chờ chạy 10⁶ · Effort: 2w (+ pause tuỳ chọn 1w, không tính vào ước lượng)
+- Ưu tiên: P1 · Trạng thái: Gate A4b đo xong ở 10⁴ (xem Kết quả); cổng 10⁶ vòng 1 đỏ 4/4·10⁶, đã sửa (xem Vòng sửa 1), chờ soak 10⁴ rồi 10⁶ lại · Effort: 2w (+ pause tuỳ chọn 1w, không tính vào ước lượng)
 - Bật crash máy, mất 1 AZ, partition theo AZ trên master tự động của 06a; đo cổng thời gian. Phase này cũng cập nhật
   `docs/fault-model.md` (mục M2a, fault budget) cùng phase 07.
   <!-- Red Team: 06b gồm crash máy, mất AZ, partition AZ, fault budget, cổng thời gian, ablation D8, coverage - 2026-12-08 -->
@@ -111,3 +111,25 @@ Mọi số đo là `soak` trên GitHub Actions (`ubuntu-24.04`), `--liveness-k 3
   1593–1715, `zombie_master` 840 (đều ≥ 10).
 - **Bảng seed pin của test fixture** đo lại sau epoch 18 (`crates/vanta-workload/tests/kv.rs`): seed đỏ thấp nhất đổi do lịch fault đổi, không do bug bị che.
 - **`T`, `--liveness-k`, checker: không đổi.** Không có công thức `T` mới.
+
+## Vòng sửa 1/3 của cổng 10⁶ (run 48955817583: 4 seed đỏ / 4·10⁶, 0 safety)
+Repro local từng seed (`vsim repro --liveness-k 3`). Hai seed panic cần crash máy và bit flip (`--disable-fault machine_crash` hoặc `bit_flip` thì qua; tắt `az_loss` thì 859558 vẫn panic, 865727 qua); hai seed liveness không có crash máy, mất AZ hay bit flip ("fault hits": chỉ `sync_error`, `process_crash`, partition), nên liveness không phải lỗi riêng của fault mới.
+
+- **kv-bank 865727 (panic `master.rs:447` "donor không đủ lịch sử tới RV") và kv-register 859558 (panic `master.rs:501` `WrongGen` cho `InitSegment`): một nguyên nhân.**
+  Log trả `LockedOk{end >= RV, không nghi ngờ}`, rồi process chết và dựng lại từ đĩa, lúc đó segment `of_gen` có một byte sai giữa vùng đã `sync`
+  (bit flip sau crash máy: 859558 đọc lại thấy 212 record hợp lệ rồi byte sai ở offset 11738 của file 12334 byte, `own_susp`, `end` 6614028 < `RV` 6652722; 865727 donor `end` 2336233 < `RV` 3737707, `own_susp`).
+  `InitSegment` thấy `prefix_rv > end` của tiền tố nên trả `WrongGen`, `Fetch` của donor trả `Batches` rỗng; master assert. Assert **đúng cho D9** (`RV = max` làm `RV` vượt `end` đã khoá, mutant D9 bắt bằng chính panic này), nhưng
+  **sai trước tình huống hợp lệ mới**: log mất dữ liệu SAU `Lock` (bit rot ≤ 1 miền lỗi, fault budget cho phép; R3 đã coi log đó là nghi ngờ ở lần `Lock` kế) trong khi log khác của `Lock` vẫn có `end >= RV` (mọi commit đã ack nằm trên cả ba log).
+  Sửa (`master.rs`, không đổi ADR): phân biệt bằng `end` đã khoá. `InitSegment` trả `WrongGen` (gen ≤ g) hoặc `Fetch` donor hết lịch sử với `end_đã_khoá >= RV` ⇒ log mất dữ liệu sau `Lock`: bỏ khỏi tập giữ và khỏi donor, tuyển log thay, chép từ donor còn lại.
+  `end_đã_khoá < RV` ⇒ giữ nguyên assert (D9). Hết donor thì `Stop::Exit` (master thoát, recovery kế `Lock` lại, log đó khi ấy là log nghi ngờ; nếu mọi log nghi ngờ thì oracle kẹt hợp lệ nhận ra, như 06b). Không có dữ liệu đã ack nào bị che: `RV` vẫn là `min(end)` của log không nghi ngờ lúc `Lock`, bản chép lấy từ log còn đủ tới `RV`, và log mất dữ liệu không được giữ.
+- **kv-register 359701 (liveness kẹt ở "a stable generation"): master gen 17 kẹt vĩnh viễn ở bước 4.**
+  Gen 14 (core ghi dở, `Rejected` ở `write` nhưng đã tới một coordinator nên gen 15, 16, 17 đọc lại nó làm `old`) có log trên máy 1. Master gen 15 (zombie, đã bị `read(17)` vượt) tuyển log thay ở máy 1 lúc 10,177 s;
+  `worker::recruit` giết log gen 14 trên máy đó (một log sống mỗi máy, gen thấp bị thay). Master 17 đã `Lock` log đó lúc 10,16 s, rồi `InitSegment` tới nó: `call` lặp vô hạn (RPC lỗi → `revive` → thử lại), và `revive` bị worker từ chối vì máy đã có log gen cao hơn.
+  Master không hỏng, không chết, `Hb` đều, nên candidate chỉ nghi sau `stall` = 2000 ms << min(fails, 3) = 16 s ≫ `T` 3,06 s. Sửa: `call` ở bước 4 giới hạn `NEW_LOG_TRIES` lần (mỗi lần gồm `revive`); hết thì coi log không dùng được (như trên: bỏ khỏi tập giữ và donor, tuyển log thay). Donor im lặng liên tiếp `NEW_LOG_TRIES × số donor` lần thì `Stop::Exit`.
+- **kv-bank 860802 (liveness kẹt ở "clients commit a new transaction"): chậm hơn `T` do harness, không kẹt thật.**
+  Heal bắt đầu 10,19 s; master gen 20 chết đúng lúc `enter(6)` ở 10,527 s do nhãn `die_plan` đặt TRONG cửa sổ fault nhưng chưa master nào chạm bước đó, nên nổ giữa heal (cửa sổ fault đã tắt, vi phạm fault budget). Lúc đó chuỗi 9 gen hỏng liên tiếp (12–20) đã đẩy `fails` của candidate lên ≥ 5,
+  jitter `T_fd << 4` = 2,56 s, gen 21 chỉ tuyển được ở 12,751 s, mở lúc 12,88 s, sát `T` = 2,7 s tính từ heal. Sửa (`kv_harness::heal`): xoá `die_plan` khi vào heal. Chỉ sửa harness cho seed này đã qua (digest khác).
+  **Công thức `T` (nới, có chứng minh):** `DETECT` cũ = `3 × T_fd` bỏ qua jitter `wait` của candidate. Cận tệ nhất từ lúc master chết tới lúc candidate tuyển (`fd::run_candidate`): nghi sau `T_fd` + stagger `i × T_fd` (i ≤ 2) + jitter `below(T_fd << min(fails − 1, 4))` ≤ `16 × T_fd` khi `fails ≥ 5` = `19 × T_fd` = **3040 ms**
+  (cũ 480 ms). `DETECT_MS` = `19 × 40 × K`; `T = k_live × (heal ổn định + DETECT)`: kv-random 10,6 s, kv-bank 10,4 s, kv-write-skew 11,1 s, kv-register 10,7 s. `--liveness-k` (3) không đổi. Chỉ seed kẹt/chậm chạy tới `T`, seed khoẻ không đổi chi phí; D16 (stuck "barrier and log pull") 23/200 cả trước lẫn sau, không phụ thuộc `T`.
+- **Hệ quả cho catalog:** D9 vẫn bắt bằng panic (`log trả WrongGen cho InitSegment: RV vượt end đã khoá`, 11/100 seed). D7 chuyển từ panic sang liveness (55/100 seed liveness, 0 panic): `Fetch` của donor mất segment (D7 đổi tên segment trong RAM) không còn phân biệt được với log mất header do bit rot (cũng `WrongGen`), nên master thoát và recovery kẹt thay vì assert.
+- `SEED_EPOCH` 18 → 19 (master tạo `RpcClient` donor trước `InitSegment`, đổi lịch tác vụ; golden 4 workload kv, allocs, bảng seed pin `tests/kv.rs` đo lại: k9 45, k10 0, c1 17, d5 12, d6 331, d7 2, d10 28, d11 28, d12 2, d13 124, d16 8; `kv-d11-ctl` chạm `aborted_too_old` ở dải 0..30). Bốn seed thêm vào `soak_liveness_regressions_pass`.
