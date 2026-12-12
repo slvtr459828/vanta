@@ -654,6 +654,9 @@ pub(crate) struct Fin {
 pub(crate) async fn heal<S: Scenario>(c: Rc<Cluster<S>>, stage: Rc<Cell<&'static str>>) -> Fin {
     c.live.healing.set(true);
     c.fleet.chaos.set(false);
+    // Nhãn "master chết ở bước k" đã đặt trong cửa sổ fault mà chưa master nào chạm tới bước đó: hết cửa sổ là hết fault, không để
+    // nó nổ giữa heal (một master chết lúc heal đã chạy được 0,3 s phải chờ phát hiện + backoff, không nằm trong ngân sách `T`).
+    c.fleet.probe().die_plan.set(0);
     stage.set("a stable generation: every core role alive and opened");
     // Hai lần quan sát cách nhau một nhịp cùng một gen khoẻ: recovery đang chạy hoặc vai trò vừa chết thì chưa tính.
     let mut seen: Option<Gen> = None;
