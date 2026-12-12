@@ -20,6 +20,8 @@ viết ở phase 07, chưa có ở thời điểm phase 05 xong).
 | Rớt kết nối | `net::reset_connection` | `conn_drop_ppm` | `ConnDrop` | B6 |
 | Partition đối xứng / bất đối xứng, có heal | `sim::partition`/`heal`, `net::deliver` | `partition_every`, `partition_len_*`, `partition_asym_ppm` (driver) | `PartitionSym`, `PartitionAsym`, `Heal`, `PartitionBlocked` | B7, B9 |
 | Peer chết im lặng | `crash_machine` bỏ socket không báo | `crash_machine_every` (driver) | `SilentPeerDeath`, `MachineCrash` | B8 |
+| Mất cả AZ (M2a) | `sim::lose_az` (crash mọi máy của AZ1-3; AZ0 chứa ROOT bị assert) | `az_loss_every` (harness, không phải driver) | `AzLoss` (+ `MachineCrash` mỗi máy) | D8 (ablation) |
+| Partition giữa hai AZ (M2a) | `sim::partition(Domain::Az, Domain::Az)` | `az_partition_every`, `az_partition_len` (harness) | `AzPartition` | D8, D12 |
 | Chia/gộp khúc `recv` | `net::apply` -> `net::rechunk` (lúc gói tới nơi) | `rechunk_ppm` | `Rechunk` | workload M0 cũ (coi một `recv` là một tin): smoke 470/1000, durablelog 484/1000 seed fail |
 
 Nguồn của cột Bug: ablation trong `bug-catalog.md` (nguyên nhân THẬT, đo bằng `--disable-fault`), không phải dự đoán lúc thiết kế: B4 cần process crash (để recovery đọc đuôi pending) cộng machine crash hoặc `sync` lỗi của incarnation cũ, không cần `SubsetLoss`/`TornWrite`; B7 do partition (crash không cần); B8 do mọi cái chết im lặng; C1 cần `TornWrite` + `SubsetLoss` + crash.
@@ -178,12 +180,40 @@ Công bố cho M1 (ADR-0015, `docs/roadmap.md`). Mỗi vai trò là một proces
   theo cùng cadence `crash_process_every`.
 - Crash có chủ đích "master chết khi vào bước k" (k = 1..8, nhãn `crash_step_k`) và đếm zombie master (`zombie_master`): in qua `Workload::stats`.
 - `SyncError` bật: coordinator và log tự crash khi `sync` lỗi. Coordinator được dựng lại ngay; log của `CoreState` chốt được dựng lại tại
-  chỗ từ đĩa sau một độ trễ ngẫu nhiên; log của gen chưa chốt do master tuyển lại. `MachineCrash` vẫn tắt (06b).
+  chỗ từ đĩa sau một độ trễ ngẫu nhiên; log của gen chưa chốt do master tuyển lại. Crash máy và mất AZ bật ở phase 06b (mục dưới).
 - `--faults off` thay lịch kích ngẫu nhiên bằng đúng một lần kích master giữa cửa sổ fault (hiệu chỉnh `T`).
+
+**M2a phase 06b: crash máy, mất AZ, partition AZ và fault budget (`kv_harness::domain_loop`, `kv_fleet::Fleet`):**
+`FaultKind::AzLoss`/`AzPartition` ở CUỐI enum; `FaultConfig` thêm `az_loss_every`, `az_partition_every`, `az_partition_len`
+(swarm nhóm 13, 14, cuối danh sách nên tham số các nhóm cũ không đổi; `SEED_EPOCH` 18). `Driver` không xếp lịch hai loại mới và không còn
+crash máy của kv (harness đưa cho nó cấu hình `crash_machine_every = 0`); harness tự chạy ba vòng (máy, AZ, cặp AZ) trên máy của AZ1-3.
+Máy/AZ tắt 200..2000 ms rồi bật lại: `restart_machine`, dựng lại worker (kèm candidate), storage và coordinator của máy đó.
+
+*Fault budget (một seed của workload gate không bao giờ vượt):*
+1. **Một miền lỗi (máy, AZ, process) hỏng tại một thời điểm.** `Fleet::domain_busy` loại trừ nhau giữa máy, mất AZ và partition AZ; crash
+   process lõi/coordinator do `crasher` chỉ chạy khi không có miền nào mở (`may_crash_core`).
+2. **Không fault mới tới khi `write(g+1)` thành công hoặc recovery bị bỏ.** Miền nào làm chết một vai trò lõi của gen chốt `g` thì treo
+   (`core_down_since = g`) cho tới khi có gen lớn hơn `Opened` và mọi vai trò lõi sống; miền chỉ đụng coordinator/worker/storage thì chỉ
+   giữ 200 ms (quiesce coordinator). Recovery bị bỏ = seed hết cửa sổ fault.
+3. **≤ 1 coordinator `Corrupt` mỗi seed.** Bit flip là nguồn duy nhất làm hỏng file coordinator; harness đếm `Boot::Corrupt` (stats
+   `coord_corrupt`) và tắt `bitflip_ppm` (`set_faults`) ngay sau cái đầu tiên, trong phần còn lại của cửa sổ fault. (Một bit lật mỗi
+   file mỗi lần crash chỉ hỏng một slot trong hai nên `Corrupt` gần như không xảy ra; ngân sách chỉ là chặn cho bản sau.)
+4. **Máy/AZ đã mất được dựng lại TRƯỚC heal**: mọi vòng của `domain_loop` kết thúc (đã bật máy lại) trước khi `fault_phase` tắt fault.
+5. **Placement**: không đặt hai log của cùng gen trên một máy (luật của 05a: worker giữ một log sống mỗi máy, master xếp vai trò vào
+   AZ chưa dùng trước). Hai log cùng AZ vẫn có thể xảy ra khi AZ khác đang tắt, nên mất một AZ có thể mất hai log; recovery chịu bằng
+   `Lock` và cờ nghi ngờ.
+
+*Hệ quả hạ tầng đã sửa cùng phase (lộ ra khi máy mất điện thật):*
+- `link()`/`set_partitioned`: bản ghi cặp máy đã heal không che partition AZ; test cho từng thứ tự heal.
+- `FileData` được giải phóng khi `Remove` bền (đếm handle mở): `Retire` không làm RAM đĩa sim phình.
+- `rpc`: một `call` hết hạn giữ kết nối ở trạng thái "đang nợ reply" tới khi có frame về. Trước đó `call` (120 ms) hết hạn sớm hơn `STALL`
+  (200 ms) nên watchdog không bao giờ thấy đủ im lặng, và kết nối tới máy đã mất điện sống mãi (client kẹt `peek` hàng giây sau khi AZ về).
+- `worker`: proxy nhận `Gap` từ log (log dựng lại từ đĩa mất batch đã ack vì bit rot cắt đuôi) chết như bị fence thay vì panic, để master
+  phát hiện qua `Hb` và recovery khoá các log (log đó nghi ngờ).
 
 **Không (M1, đã đổi một phần ở trên):**
 - crash sequencer, commit proxy, resolver, log;
-- crash máy (`crash_machine`, `SilentPeerDeath`) và mất AZ;
+- crash máy (`crash_machine`, `SilentPeerDeath`) và mất AZ (bật ở 06b);
 - fault đĩa (cụm M1 không dùng `Disk`).
 
 **Lý do:** log và resolver chỉ nằm trong RAM, nên crash chúng làm mất commit đã ack, kết quả đó là hiển nhiên chứ không phải bug. Sequencer và proxy chết giữa batch để lại lỗ hổng trong chuỗi version `(prev, v)` (ADR-0015 V1); lấp lỗ hổng cần khoá thế hệ cũ và chọn điểm phục hồi, tức recovery theo epoch. Không có recovery, cụm dừng hẳn và phần lớn seed chết sớm, nên gate sẽ vô nghĩa. Giữ vùng "Không" hẹp và công bố rõ để một seed sạch có nghĩa xác định.
