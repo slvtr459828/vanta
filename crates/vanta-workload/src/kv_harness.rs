@@ -7,8 +7,10 @@
 //! coordinator (`kv_fleet`). Gen 1 và mọi gen sau do master recovery R3 dựng (`vanta_kv::master`): hệ tự phát hiện và tự phục hồi (candidate
 //! `vanta_kv::fd`), harness chỉ đọc `CoreState`. Vai trò đổi máy theo gen nên `Driver` chạy với mọi machine (trừ machine 0) làm
 //! đích partition và KHÔNG có đích process: crash process do `crasher` (client, storage, coordinator, vai trò lõi của
-//! `CoreState` hiện tại). `MachineCrash` TẮT (06b); `SyncError` bật. Không sửa `Driver`.
+//! `CoreState` hiện tại). Crash máy, mất AZ và partition giữa hai AZ do `domain_loop` (06b); `SyncError` bật. Không sửa `Driver`.
 //!
+//! - **Miền lỗi** (`domain_loop`): một máy, một AZ (AZ1-3) tắt rồi bật lại, hoặc hai AZ mất liên lạc. Mỗi lần chỉ một miền,
+//!   không chồng với crash lõi chưa qua gen mới; máy bật lại TRƯỚC heal (docs/fault-model.md, mục M2a).
 //! - **Storage crash** => restart ngay, rỗng, kéo lại từ log của gen hiện tại; đọc chờ `applied >= rv` trong lúc đó.
 //! - **Client crash** => transaction đang dở là `Unknown` (invoke đã ghi trước RPC đầu); client thay thế dùng `cid` MỚI
 //!   nên marker và trường `client` của history không trùng client cũ.
@@ -39,7 +41,7 @@ use vanta_kv::rpc::RpcClient;
 use vanta_kv::types::{Batch, Gen, Mutation, Version};
 use vanta_kv::{BugFlags, RPC_TIMEOUT, coord};
 use vanta_rt::sim::{
-    self, AzId, Cut, Domain, FaultConfig, FaultKind, Targets, create_az, create_machine,
+    self, AzId, Cut, Domain, FaultConfig, Targets, create_az, create_machine,
     spawn_process_on,
 };
 use vanta_rt::sync::oneshot;
@@ -47,7 +49,7 @@ use vanta_rt::{
     Duration, Instant, MachineId, ProcessId, Stream, kill, now, process_alive, restart, sleep,
     spawn, spawn_in, with_rng,
 };
-use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, swarm};
+use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict};
 
 use crate::history::{Op, Outcome, Recorder, Txn, feed_log};
 use crate::kv_fleet::{Fleet, init};
@@ -183,6 +185,7 @@ pub(crate) struct Cluster<S: Scenario> {
 pub(crate) struct Topo {
     /// Ba máy của mỗi AZ1-3.
     az: [[MachineId; 3]; 3],
+    az_ids: [AzId; 3],
     clients: Vec<MachineId>,
     pub(crate) machines: Vec<MachineId>,
 }
@@ -201,6 +204,7 @@ pub(crate) fn topology() -> Topo {
     machines.extend(&clients);
     Topo {
         az: rows,
+        az_ids: azs,
         clients,
         machines,
     }
@@ -329,6 +333,88 @@ async fn crasher<S: Scenario>(c: Rc<Cluster<S>>, f: FaultConfig, end: Instant) {
         }
         sleep(gap).await;
         c.crash_one();
+    }
+}
+
+/// Loại miền lỗi của `domain_loop`.
+#[derive(Clone, Copy)]
+enum Blast {
+    /// Một máy của AZ1-3 tắt (`crash_machine_every`).
+    Machine,
+    /// Cả AZ1-3 tắt (`az_loss_every`).
+    Az,
+    /// Hai AZ trong AZ1-3 mất liên lạc (`az_partition_every`, `az_partition_len`).
+    Cut,
+}
+
+/// Miền lỗi dài nhất (tắt hoặc cắt): không mở miền mới khi còn ít hơn khoảng này tới hết cửa sổ fault, để mọi miền đã
+/// đóng (máy bật lại, partition heal) trước khi `fault_phase` tắt fault.
+const MAX_DOWN: Duration = Duration::from_secs(2);
+
+/// Ngân sách lỗi M2a (docs/fault-model.md): mỗi lần chỉ một miền (máy, AZ, process) hỏng, và chỉ khi `Fleet::try_open_domain`
+/// (không crash lõi treo, gen ổn định); máy/AZ tắt được bật lại và dựng lại worker/coordinator/storage TRƯỚC heal. Chạy
+/// tới `end`; mọi miền do nó mở đã đóng khi trả về.
+async fn domain_loop<S: Scenario>(
+    c: Rc<Cluster<S>>,
+    t: Rc<Topo>,
+    f: FaultConfig,
+    blast: Blast,
+    end: Instant,
+) {
+    let every = match blast {
+        Blast::Machine => f.crash_machine_every,
+        Blast::Az => f.az_loss_every,
+        Blast::Cut => f.az_partition_every,
+    }
+    .as_nanos();
+    if every == 0 {
+        return;
+    }
+    let three = || usize::try_from(below(3)).expect("small");
+    loop {
+        let gap = Duration::from_nanos(1 + below(2 * every));
+        if now() + gap + MAX_DOWN >= end {
+            return;
+        }
+        sleep(gap).await;
+        if !c.fleet.try_open_domain() {
+            continue;
+        }
+        let down = Duration::from_millis(200 + below(1800));
+        match blast {
+            Blast::Machine => {
+                let m = t.az[three()][three()];
+                if c.fleet.lose(None, &[m]) {
+                    sleep(down).await;
+                    c.fleet.restore(&[m]);
+                }
+            }
+            Blast::Az => {
+                let i = three();
+                if c.fleet.lose(Some(t.az_ids[i]), &t.az[i]) {
+                    sleep(down).await;
+                    c.fleet.restore(&t.az[i]);
+                }
+            }
+            Blast::Cut => {
+                let i = three();
+                let j = (i + 1 + usize::from(below(2) == 0)) % 3;
+                let (a, b) = (Domain::Az(t.az_ids[i]), Domain::Az(t.az_ids[j]));
+                let cut = if below(1_000_000) >= u64::from(f.partition_asym_ppm) {
+                    Cut::Both
+                } else if below(2) == 0 {
+                    Cut::AtoB
+                } else {
+                    Cut::BtoA
+                };
+                let len = f.az_partition_len.as_nanos().max(1);
+                if sim::partition(a, b, cut).is_ok() {
+                    sleep(Duration::from_nanos(1 + below(len))).await;
+                    let _ = sim::heal(a, b);
+                }
+            }
+        }
+        c.fleet.close_domain();
     }
 }
 
@@ -577,6 +663,7 @@ fn recovery_stats(f: &Fleet) -> Vec<(&'static str, u64)> {
         ("gens_opened", p.opened_gen.get()),
         ("core_crashes", c.core_crashes),
         ("coord_crashes", c.coord_crashes),
+        ("coord_corrupt", c.coord_corrupt),
     ]);
     v
 }
@@ -589,12 +676,15 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
     preload(&c, ctx.preload_bytes).await;
     c.start_clients();
 
-    // M2a không crash máy (docs/fault-model.md, 06b): `Driver` dùng `Targets.machines` cho cả crash máy lẫn partition, nên
-    // tắt `MachineCrash` và giữ mọi machine làm đích partition. Crash process do `crasher` (đích đổi theo gen nên không
-    // đưa cho `Driver`); `SyncError` bật: coordinator và log tự crash khi `sync` lỗi, harness chỉ dựng lại coordinator
-    // (init của máy); vai trò chết khác do master/candidate phát hiện và thay (phase 06a).
+    // Crash máy và mất AZ do harness (`domain_loop`, một miền một lúc, rồi bật lại): `Driver` dùng `Targets.machines` cho cả
+    // crash máy lẫn partition nên được đưa bản cấu hình không có crash máy, giữ mọi machine làm đích partition. Crash
+    // process do `crasher` (đích đổi theo gen nên không đưa cho `Driver`); `SyncError` bật: coordinator và log tự crash
+    // khi `sync` lỗi, harness chỉ dựng lại coordinator (init của máy); vai trò chết khác do master/candidate phát hiện
+    // và thay (phase 06a).
     let mut ctx = ctx;
-    swarm::disable(&mut ctx.faults, &[FaultKind::MachineCrash]);
+    let domain_faults = ctx.faults;
+    ctx.faults.crash_machine_every = Duration::ZERO;
+    c.fleet.fault_cfg.set(Some(ctx.faults));
     // "Master chết ở bước k" là crash process: theo núm `crash_process_every`. Không có thì crash master một lần giữa giai
     // đoạn lỗi để `--faults off` vẫn đo được heal có kèm một recovery (hệ tự phát hiện, không ai kích).
     if ctx.faults.crash_process_every.as_nanos() > 0 {
@@ -626,6 +716,19 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         crasher(cc, faults, end).await;
         let _ = done2_tx.send(());
     });
+    let topo = Rc::new(topo);
+    let domains: Vec<_> = [Blast::Machine, Blast::Az, Blast::Cut]
+        .into_iter()
+        .map(|b| {
+            let (tx, rx) = oneshot::channel();
+            let (cc, t) = (Rc::clone(&c), Rc::clone(&topo));
+            let _ = spawn(async move {
+                domain_loop(cc, t, domain_faults, b, end).await;
+                let _ = tx.send(());
+            });
+            rx
+        })
+        .collect();
     ctx.fault_phase(
         Targets {
             machines: topo.machines.clone(),
@@ -636,6 +739,10 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
     .await;
     let _ = done_rx.await;
     let _ = done2_rx.await;
+    for rx in domains {
+        let _ = rx.await;
+    }
+    c.fleet.fault_cfg.set(None);
 
     let stage = Rc::new(Cell::new("not started"));
     let fin = ctx

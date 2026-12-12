@@ -27,6 +27,9 @@ pub fn crash_process(_pid: ProcessId) -> Result<(), Dead> {
 pub fn crash_machine(_m: MachineId) -> Result<(), Dead> {
     needs_sim()
 }
+pub fn lose_az(_az: AzId) -> Result<(), Dead> {
+    needs_sim()
+}
 pub fn restart_machine(_m: MachineId) -> Result<(), Dead> {
     needs_sim()
 }
