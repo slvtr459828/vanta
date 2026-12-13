@@ -49,6 +49,8 @@ Plan chi tiết: `plans/261205-m1-duong-transaction/plan.md`. Ngữ cảnh đã 
 - **KHÔNG làm:** replicate, persist, recovery, SQL, nhiều proxy/resolver/storage, crash các vai trò lõi của đường commit.
 
 ## M2a — Log replicate + coordinator + recovery theo thế hệ
+**Trạng thái: ĐÓNG 2026-12-13, mọi mục cổng ra đạt.** Bảng kết quả: `plans/261208-m2a-log-replicate-recovery/plan.md` mục "Kết quả exit gate M2a". Pause process (`FaultKind::Pause`) không làm, dời M3.
+
 Ngữ cảnh đã chốt: `plans/reports/brainstorm-261208-m2-phan-tan-recovery.md` (gồm Red Team Review và Validation Log). Quyết định: ADR-0016 (coordinator, C1–C5), ADR-0017 (R1–R6).
 
 - Log tier: 3 log server, bền trên `Disk`, ack commit khi đủ 3/3, giao cho storage theo `KCV`, mỗi gen một segment (R1).
@@ -63,9 +65,9 @@ Ngữ cảnh đã chốt: `plans/reports/brainstorm-261208-m2-phan-tan-recovery.
 - **A1 — replicate 3/3 tĩnh, chưa recovery:** ack 3/3, `KCV`, batch rỗng cho GRV, worker và sổ vai trò, đổi panic của M1 (proxy, client) thành lỗi có kiểu, harness ở AZ riêng, port và tên file theo vai trò + gen. Bug zombie dựng bằng message trễ dài. Cổng: N seed sạch, chưa crash vai trò lõi.
 - **A2 — register chạy riêng:** C1–C5 với workload register riêng (nhiều ứng viên đua, coordinator crash, đĩa hỏng). Cổng: N seed sạch, catalog gồm "write thiếu điều kiện phase 2" và "reset khi hỏng".
 - **A3 — recovery do harness kích:** R3 đủ 8 bước, `Sequencer::from(last)`, `Resolver::from(last)`, checker R6 (`(gen, RV)` trong history). Cổng: N seed sạch với crash mọi vai trò lõi, catalog gồm khoá không tuần tự, khoá không bền, storage thấy version > RV, cắt log từ zombie, `RV` tính cả log nghi ngờ.
-- **A4 — master tự động:** R5, crash máy, mất AZ, partition theo AZ, cổng thời gian phục hồi. Pause process thật (`FaultKind::Pause`, sửa executor và digest) là **tuỳ chọn**: làm nếu còn ngân sách, không thì dời sang M3. Cổng: như cổng ra M2a bên dưới.
+- **A4 — master tự động:** R5, crash máy, mất AZ, partition theo AZ, cổng thời gian phục hồi. Pause process thật (`FaultKind::Pause`, sửa executor và digest) là **tuỳ chọn**: không làm ở M2a, **dời M3**. Cổng: như cổng ra M2a bên dưới.
 
-- **Fault mới (mỗi fault đi kèm một bug chứng minh):** crash sequencer/proxy/resolver/log/coordinator, crash máy, mất AZ, partition theo AZ; pause tuỳ chọn (A4).
+- **Fault mới (mỗi fault đi kèm một bug chứng minh):** crash sequencer/proxy/resolver/log/coordinator, crash máy, mất AZ, partition theo AZ; pause dời M3 (không làm ở M2a).
 - **Cổng ra M2a:**
   - N seed sạch mỗi workload gate với partition, crash, mất AZ. Commit đã ack không bao giờ mất.
   - **Thời gian phục hồi:** đo trong sim, từ lúc tiêm fault tới commit ack đầu tiên của thế hệ mới, ở profile trễ đã khai báo, lịch sử ≤ 64 MiB. p99 < 5 s giả lập. Có workload lịch sử dài riêng để chạm giới hạn này. Ngân sách chia theo bước: phát hiện (`T_fd`), khoá, chép, ghi register; báo số đo từng bước.

@@ -27,7 +27,7 @@ viết ở phase 07, chưa có ở thời điểm phase 05 xong).
 Nguồn của cột Bug: ablation trong `bug-catalog.md` (nguyên nhân THẬT, đo bằng `--disable-fault`), không phải dự đoán lúc thiết kế: B4 cần process crash (để recovery đọc đuôi pending) cộng machine crash hoặc `sync` lỗi của incarnation cũ, không cần `SubsetLoss`/`TornWrite`; B7 do partition (crash không cần); B8 do mọi cái chết im lặng; C1 cần `TornWrite` + `SubsetLoss` + crash.
 
 **Hoãn (không hiện thực, không có chỗ trong `FaultConfig`)**: misdirected write, latent sector error, đĩa đầy (-> M3);
-băng thông giới hạn (-> M3); pause process (-> M2a bước A4, tuỳ chọn; không kịp thì M3; spec bên dưới).
+băng thông giới hạn (-> M3); pause process (**dời M3**, không làm ở M2a; spec bên dưới).
 
 ## Hai loại fault, một công tắc
 
@@ -218,10 +218,10 @@ Máy/AZ tắt 200..2000 ms rồi bật lại: `restart_machine`, dựng lại wo
 
 **Lý do:** log và resolver chỉ nằm trong RAM, nên crash chúng làm mất commit đã ack, kết quả đó là hiển nhiên chứ không phải bug. Sequencer và proxy chết giữa batch để lại lỗ hổng trong chuỗi version `(prev, v)` (ADR-0015 V1); lấp lỗ hổng cần khoá thế hệ cũ và chọn điểm phục hồi, tức recovery theo epoch. Không có recovery, cụm dừng hẳn và phần lớn seed chết sớm, nên gate sẽ vô nghĩa. Giữ vùng "Không" hẹp và công bố rõ để một seed sạch có nghĩa xác định.
 
-**Xét lại ở M2:** khi có log replicate, coordinator và recovery theo epoch, đưa vào crash sequencer/proxy/resolver/log, crash máy và mất AZ, cùng pause process (spec bên dưới). Mỗi fault mới vẫn cần một bug chứng minh.
+**Xét lại ở M2 (đã làm, cổng ra M2a đạt 2026-12-13):** log replicate, coordinator và recovery theo epoch đã cho phép crash sequencer/proxy/resolver/log, crash máy và mất AZ (các mục M2a ở trên). Pause process **không làm ở M2a, dời M3** (spec bên dưới giữ nguyên). Mỗi fault mới vẫn cần một bug chứng minh.
 
-## Pause process: SPEC CHỐT, HOÃN HIỆN THỰC (M2)
-Chưa có trong code (F10; chưa bug nào cần). Khi hiện thực ở M2, ngữ nghĩa là:
+## Pause process: SPEC CHỐT, HOÃN HIỆN THỰC (M3)
+Chưa có trong code (F10; chưa bug nào cần). M2a đóng không có pause (dời M3: D12 chưa đo dưới pause, xem trade-off ở `plans/261208-m2a-log-replicate-recovery/plan.md`). Khi hiện thực ở M3, ngữ nghĩa là:
 - **Đồng hồ vẫn chạy**: đồng hồ toàn cục và đồng hồ cục bộ của process (offset/trôi phase 03) tiếp tục; pause không dừng thời gian.
 - **Task không được poll**: mọi task của process bị loại khỏi hàng đợi sẵn sàng; wake trong lúc pause chỉ đặt cờ `queued`.
 - **Timer dồn lại, kích hoạt hàng loạt khi resume**: timer đến hạn trong lúc pause không bị bỏ, không bị dời; ngay khi resume
