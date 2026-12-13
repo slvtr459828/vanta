@@ -2,6 +2,8 @@
 # Digest chéo kiến trúc do `cross-arch.yml` lo. Máy local dùng chung không đủ CPU cho 10^4 seed × 6 workload, nên chạy ở đây.
 name: determinism
 on:
+  push:
+    branches: [worktree-agent-a07d66cc3c35d08f1]   # TẠM: workflow mới chưa có trên main nên chưa dispatch được; xoá khi merge
   workflow_dispatch:
     inputs:
       workloads:
@@ -22,15 +24,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        workload: ${{ fromJSON(inputs.workloads) }}
+        workload: ${{ fromJSON(inputs.workloads || '["kv-random", "kv-bank", "kv-write-skew", "kv-register", "coord-register", "log-server"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install || rustup show
       - name: determinism
         env:
           WORKLOAD: ${{ matrix.workload }}
-          RELEASE_SEEDS: ${{ inputs.release_seeds }}
-          DR_SEEDS: ${{ inputs.dr_seeds }}
+          RELEASE_SEEDS: ${{ inputs.release_seeds || '10000' }}
+          DR_SEEDS: ${{ inputs.dr_seeds || '1000' }}
         run: |
           set -o pipefail
           # Cờ giống ci.sh: workload kv-* chạy với --liveness-k 3, coord-register/log-server dùng mặc định.
