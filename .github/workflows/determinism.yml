@@ -2,8 +2,6 @@
 # Digest chéo kiến trúc do `cross-arch.yml` lo. Máy local dùng chung không đủ CPU cho 10^4 seed × 6 workload, nên chạy ở đây.
 name: determinism
 on:
-  push:
-    branches: [worktree-agent-a07d66cc3c35d08f1]   # TẠM: workflow mới chưa có trên main nên chưa dispatch được; xoá khi merge
   workflow_dispatch:
     inputs:
       workloads:
