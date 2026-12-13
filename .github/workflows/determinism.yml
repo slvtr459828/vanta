@@ -1,0 +1,48 @@
+# Cổng determinism của exit gate M2a (phase 07 mục 5), chạy tay: process mới ở release (10^4 seed) và debug vs release (10^3 seed).
+# Digest chéo kiến trúc do `cross-arch.yml` lo. Máy local dùng chung không đủ CPU cho 10^4 seed × 6 workload, nên chạy ở đây.
+name: determinism
+on:
+  workflow_dispatch:
+    inputs:
+      workloads:
+        description: "JSON mảng workload"
+        default: '["kv-random", "kv-bank", "kv-write-skew", "kv-register", "coord-register", "log-server"]'
+      release_seeds:
+        description: "số seed của so sánh process mới (release)"
+        default: "10000"
+      dr_seeds:
+        description: "số seed của so sánh debug vs release"
+        default: "1000"
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        workload: ${{ fromJSON(inputs.workloads) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install || rustup show
+      - name: determinism
+        env:
+          WORKLOAD: ${{ matrix.workload }}
+          RELEASE_SEEDS: ${{ inputs.release_seeds }}
+          DR_SEEDS: ${{ inputs.dr_seeds }}
+        run: |
+          set -o pipefail
+          # Cờ giống ci.sh: workload kv-* chạy với --liveness-k 3, coord-register/log-server dùng mặc định.
+          K=(); case "$WORKLOAD" in kv-*) K=(--liveness-k 3) ;; esac
+          # Một lệnh dr-script build cả hai profile (target/sim) và so debug vs release; sau đó dùng lại binary release.
+          /usr/bin/time -v scripts/determinism-dr.sh "$WORKLOAD" "0..$DR_SEEDS" "${K[@]}" 2>&1 | tee dr.txt
+          RELEASE=target/sim/release/vsim
+          /usr/bin/time -v "$RELEASE" determinism --workload "$WORKLOAD" --seeds "0..$RELEASE_SEEDS" "${K[@]}" 2>&1 | tee rel.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: determinism-${{ matrix.workload }}
+          path: |
+            dr.txt
+            rel.txt
