@@ -5,7 +5,7 @@
   (`lose_az`, `partition`, `link()`, `set_partitioned`, `FaultKind`).
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Gate A4b đo xong ở 10⁴ (xem Kết quả); cổng 10⁶ vòng 1 đỏ 4/4·10⁶, đã sửa (xem Vòng sửa 1), chờ soak 10⁴ rồi 10⁶ lại · Effort: 2w (+ pause tuỳ chọn 1w, không tính vào ước lượng)
+- Ưu tiên: P1 · Trạng thái: Done (cổng A4b đạt 2026-12-12; pause tuỳ chọn chưa làm) · Effort: 2w (+ pause tuỳ chọn 1w, không tính vào ước lượng)
 - Bật crash máy, mất 1 AZ, partition theo AZ trên master tự động của 06a; đo cổng thời gian. Phase này cũng cập nhật
   `docs/fault-model.md` (mục M2a, fault budget) cùng phase 07.
   <!-- Red Team: 06b gồm crash máy, mất AZ, partition AZ, fault budget, cổng thời gian, ablation D8, coverage - 2026-12-08 -->
@@ -134,3 +134,11 @@ Repro local từng seed (`vsim repro --liveness-k 3`). Hai seed panic cần cras
 - **Hệ quả cho catalog:** D9 vẫn bắt bằng panic (`log trả WrongGen cho InitSegment: RV vượt end đã khoá`, 11/100 seed). D7 chuyển từ panic sang liveness (55/100 seed liveness, 0 panic): `Fetch` của donor mất segment (D7 đổi tên segment trong RAM) không còn phân biệt được với log mất header do bit rot (cũng `WrongGen`), nên master thoát và recovery kẹt thay vì assert.
 - `SEED_EPOCH` 18 → 19 (master tạo `RpcClient` donor trước `InitSegment`, đổi lịch tác vụ; golden 4 workload kv, allocs, bảng seed pin `tests/kv.rs` đo lại: k9 45, k10 0, c1 17, d5 12, d6 331, d7 2, d10 28, d11 28, d12 2, d13 124, d16 8; `kv-d11-ctl` chạm `aborted_too_old` ở dải 0..30). Bốn seed thêm vào `soak_liveness_regressions_pass`.
 - **Kiểm trên GitHub sau vòng sửa 1 (HEAD `5e16c50`, epoch 19):** soak 10⁴ × 4 workload (run 48982496447) xanh; ci 48982252896 và cross-arch 48982252927 xanh. Catalog N=1000 × 10 shard `--liveness-k 3`: run 48982499394 mọi mutant đỏ (kv-d5..d14, d16: 10/10 shard; kv-k7 3/10); run 48982502169 coord-register-d1/d2 10/10, d3 9/10, log-server-d4/d17/d18 10/10, bốn `-ctl` 0/10 (sạch). Cổng thời gian `kv-random --preload-bytes 67108864 --one-fault master|log|az` (runs 48982505405, 48982508251, 48982510944) xanh.
+
+## Kết quả cổng A4b (2026-12-12)
+- **Đạt** ở `23988d2`: soak 10⁶ × 4 workload (run 48985631524, 40/40 shard xanh, `--liveness-k 3`); ci 48982252896, cross-arch
+  48982252927, soak 10⁴ 48982496447, catalog 48982499394/48982502169, cổng thời gian 48982505405/48982508251/48982510944 ở `5e16c50`
+  (`23988d2` chỉ thêm docs).
+- Dùng 1/3 vòng sửa: soak 10⁶ ở `5bd231a` (run 48955817583) đỏ 4 seed (2 panic master, 2 liveness), nguyên nhân và sửa ở mục Vòng sửa 1.
+  `SEED_EPOCH` 19; phase 07 nếu đổi digest sẽ là 19 → 20.
+- `FaultKind::Pause` (tuỳ chọn) chưa làm.

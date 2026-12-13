@@ -33,7 +33,7 @@ Validation Log), `../../docs/adr/0016-coordinator-la-quorum-register.md` (C1–C
 | 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Done | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
 | 5b | Checker R6 và catalog recovery | A3 | Code xong, chờ 10⁶ CI | 1.5w | [phase-05b](./phase-05b-checker-catalog-recovery.md) |
 | 6a | Master tự động, R5, `LogStuck` (cổng chỉ crash process) | A4 | Done | 1.5w | [phase-06a](./phase-06a-master-tu-dong.md) |
-| 6b | Crash máy, mất AZ, fault budget, cổng thời gian (pause tuỳ chọn) | A4 | Đo xong ở 10⁴ (chờ 10⁶) | 2w | [phase-06b](./phase-06b-crash-may-mat-az.md) |
+| 6b | Crash máy, mất AZ, fault budget, cổng thời gian (pause tuỳ chọn) | A4 | Done | 2w | [phase-06b](./phase-06b-crash-may-mat-az.md) |
 | 7 | Soak, determinism, golden, cổng ra M2a | — | Pending | 1.2w | [phase-07](./phase-07-cong-ra.md) |
 
 Tổng base ≈ 18.4w (0.6 + 0.6 + 3 + 2.5 + 1.5 + 4 + 1.5 + 1.5 + 2 + 1.2), cộng 25% dự phòng ≈ 23w: vẫn trong 19–24w của
