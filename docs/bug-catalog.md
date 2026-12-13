@@ -502,3 +502,31 @@ không có trong log cuối: `match_log` đã báo `committed at (cv, idx) but t
 **`Grv(0)` (sửa sau phase 05b).** `proxy::submit` trả `PxResp::Grv(0)` làm reply bỏ đi khi hết `COMMIT_WAIT`; `Client::begin` từng nhận nó như read version. Bản đúng không bao giờ đọc ở rv=0:
 `COMMIT_WAIT` (240 ms) > `RPC_TIMEOUT` (120 ms) nên `call` của client đã timeout và reply muộn bị loại theo `corr_id`; 4 gate x 10^4 không có một vi phạm real-time nào. Checker bắt nếu có
 (`witness_tests.rs::real_time_violation_reader_at_rv_zero_after_ack`; lịch D10 đối chứng từng bị 68/400 seed đỏ khi tôi nhận `Grv(0)`). Sửa: `Client::begin` coi `Grv(0)` là `Error::Reset` (route lại), không đổi format.
+
+### Số đo cổng ra M2a (phase 07, `SEED_EPOCH` 19)
+
+Đo lại ở epoch 19 trên GitHub Actions (`soak`, `ubuntu-24.04`, 1 shard × 10^4 seed, run 49131464536 và 49131468210) cho bug chưa có số ở epoch này: M1 (`kv-noresolver`, K1-K6, K9, K10, C1) và
+bản log server của bug M0/M1 (LB4, LB5, LB11, K8). D1-D14, D16-D18 và K7 đo ở 06b (run 48982499394, 48982502169) cùng code. "Seed đỏ nhỏ nhất" là nhỏ nhất trong các dòng `FAIL` vsim in (tối đa 20-30 dòng đầu).
+
+| Bug | fixture | seed đỏ / 10^4 | p | loại | seed đỏ nhỏ nhất |
+|---|---|---|---|---|---|
+| NoResolver | `kv-noresolver` | 8489 | 84,89% | safety | 0 |
+| K1 | `kv-k1` | 8536 | 85,36% | safety | 0 |
+| K2 | `kv-k2` | 6477 | 64,77% | safety | 0 |
+| K3 | `kv-k3` | 2518 | 25,18% | safety | 9 |
+| K4 | `kv-k4` | 9477 | 94,77% | safety | 0 |
+| K5 | `kv-k5` | 3424 | 34,24% | safety | 1 |
+| K6 | `kv-k6` | 9138 | 91,38% | safety | 0 |
+| K9 | `kv-k9` | 371 | 3,71% | safety | 45 |
+| K10 | `kv-k10` | 4329 | 43,29% | safety | 0 |
+| C1 (kết hợp) | `kv-c1` | 984 | 9,84% | safety | 17 |
+| LB4 | `log-server-lb4` | 250 | 2,50% | 246 safety + 4 liveness | 3 |
+| LB5 | `log-server-lb5` | 3277 | 32,77% | 139 safety + 3138 panic | 3 |
+| LB11 | `log-server-lb11` | 83 | 0,83% | 37 safety + 46 panic | 144 |
+| K8 (log server) | `log-server-k8` | 9996 | 99,96% | safety | 0 |
+
+Mọi bug dưới ngân sách (đơn ≤ 10^4, kết hợp ≤ 10^5). K7 (`kv-k7`, 2/10^4, seed nhỏ nhất 2692, run 48982499394) là bug M1 sát ngân sách nhất; vẫn bắt trong 10^4. Số của bảng đổi nhiều so với phase 06b M1 (epoch 11) vì
+topology M2a (3 log, recovery, fault mới) làm đổi lịch; không bug nào cần tinh chỉnh fault hay workload.
+
+Bản đúng `coord-register` và `log-server`, 10^5 seed (10 shard × 10^4, fault bật, `--min-crash-sites 10`, run 49131366434): sạch 100000/100000 cả hai. `log-server`: kẹt hợp lệ (`stuck`, đếm theo lần chuyển gen) 703/10^5 seed
+(≤ 0,70%), `susp_seed` 9007 (~9%, như phase 02).
