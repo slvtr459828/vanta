@@ -1,7 +1,7 @@
 ---
 title: "M2a — Log replicate 3/3, coordinator, recovery theo thế hệ"
 description: "Log bền trên Disk ack 3/3, coordinator là quorum register theo generation, sequencer kiêm master chạy recovery chép lịch sử ≤ RV; một proxy, một resolver; chịu crash mọi vai trò, crash máy, mất 1 AZ."
-status: pending
+status: done
 priority: P1
 effort: 19-24w
 branch: main
@@ -31,10 +31,10 @@ Validation Log), `../../docs/adr/0016-coordinator-la-quorum-register.md` (C1–C
 | 3 | Replicate 3/3 tĩnh, GRV qua append, đẩy KCV | A1 | Done | 2.5w | [phase-03](./phase-03-replicate-tinh-worker.md) |
 | 4 | Coordinator register chạy riêng | A2 | Done | 1.5w | [phase-04](./phase-04-coordinator-register.md) |
 | 5a | Worker, sổ vai trò, recovery do harness kích, heal | A3 | Done | 4w | [phase-05a](./phase-05a-recovery-harness.md) |
-| 5b | Checker R6 và catalog recovery | A3 | Code xong, chờ 10⁶ CI | 1.5w | [phase-05b](./phase-05b-checker-catalog-recovery.md) |
+| 5b | Checker R6 và catalog recovery | A3 | Done | 1.5w | [phase-05b](./phase-05b-checker-catalog-recovery.md) |
 | 6a | Master tự động, R5, `LogStuck` (cổng chỉ crash process) | A4 | Done | 1.5w | [phase-06a](./phase-06a-master-tu-dong.md) |
 | 6b | Crash máy, mất AZ, fault budget, cổng thời gian (pause tuỳ chọn) | A4 | Done | 2w | [phase-06b](./phase-06b-crash-may-mat-az.md) |
-| 7 | Soak, determinism, golden, cổng ra M2a | — | Pending | 1.2w | [phase-07](./phase-07-cong-ra.md) |
+| 7 | Soak, determinism, golden, cổng ra M2a | — | Done | 1.2w | [phase-07](./phase-07-cong-ra.md) |
 
 Tổng base ≈ 18.4w (0.6 + 0.6 + 3 + 2.5 + 1.5 + 4 + 1.5 + 1.5 + 2 + 1.2), cộng 25% dự phòng ≈ 23w: vẫn trong 19–24w của
 roadmap nhưng sát cận trên (trước red team ≈ 21w). Lý do tăng: log server viết mới (+0.5w), worker/registry/heal/harness
@@ -338,3 +338,32 @@ Severity breakdown: 6 Critical, 9 High, 0 Medium
 #### Impact on Phases
 - Phase 00: so dự báo CPU-h với trần 1.500.
 - Phase 06b: ngưỡng kẹt hợp lệ chốt ≤ 1% (không còn là đề xuất).
+
+## Kết quả exit gate M2a
+Code sản phẩm (`crates/`) giống hệt từ `23988d2` tới `8212175` và tới branch cổng ra (chỉ khác docs, workflow `determinism.yml`, `scripts/determinism-dr.sh`); `SEED_EPOCH` 19, `FORMAT_EPOCH` 2.
+Mọi số đo là GitHub Actions `ubuntu-24.04` (4 vCPU), release `--cfg vanta_sim`, `--liveness-k 3` cho workload `kv-*`. Chi tiết bug: `docs/bug-catalog.md` (mục "Số đo cổng ra M2a").
+
+| # | Mục cổng ra | Kết quả | Bằng chứng |
+|---|---|---|---|
+| 1 | 10⁶ seed sạch × 4 workload gate, mọi fault M2a, `--liveness-k 3`; `coord-register` và `log-server` 10⁵ | ĐẠT | soak 10⁶ [48985631524](https://github.com/slvtr459828/vanta/actions/runs/48985631524) (`23988d2`, 40/40 shard xanh): `kv-random` pass=10⁶ fail=0 (46,0 CPU-h), `kv-bank` pass=10⁶ (50,0), `kv-write-skew` pass=10⁶ (44,3), `kv-register` pass=10⁶ (40,3). `coord-register` và `log-server` 10⁵ (10 shard × 10⁴, `--min-crash-sites 10`) [49131366434](https://github.com/slvtr459828/vanta/actions/runs/49131366434): pass=10⁵ fail=0 cả hai (0,24 và 0,93 CPU-h). |
+| 2 | Catalog M2a (LB4, LB5, LB11, K8, D1–D14, D16–D18, ablation D8 dưới mất AZ) trong ngân sách; catalog M1 vẫn bắt | ĐẠT | D1–D3, D4/D17/D18, D5–D14, D16, K7: 10⁴ seed mỗi fixture, `SEED_EPOCH` 19, [48982499394](https://github.com/slvtr459828/vanta/actions/runs/48982499394) và [48982502169](https://github.com/slvtr459828/vanta/actions/runs/48982502169) (4 `-ctl` sạch); đủ bảng ở phase 06b. Ablation D8 dưới mất AZ: 5/10⁵ đỏ và 0/10⁵ khi tắt AZ ([48949642355](https://github.com/slvtr459828/vanta/actions/runs/48949642355), [48950800591](https://github.com/slvtr459828/vanta/actions/runs/48950800591), đo trước vòng sửa 06b; D8 vẫn bắt 4044/10⁴ sau sửa). Đo lại ở epoch 19 cho bug chưa có số: [49131464536](https://github.com/slvtr459828/vanta/actions/runs/49131464536): `kv-noresolver` 8489, K1 8536, K2 6477, K3 2518, K4 9477, K5 3424, K6 9138, K9 371, K10 4329, C1 984 (đều /10⁴, seed đỏ nhỏ nhất ≤ 45); [49131468210](https://github.com/slvtr459828/vanta/actions/runs/49131468210): LB4 250, LB5 3277, LB11 83 (seed 144), K8 (`log-server-k8`) 9996 (/10⁴). K7 2/10⁴ (seed 2692). Không bug nào vượt ngân sách (đơn ≤ 10⁴, kết hợp ≤ 10⁵). Tỷ lệ bắt bug giữ kín (`hidden-*`): chỉ đọc bảng M0/M1 của `docs/bug-catalog.md`, không đo lại (như M1). |
+| 3 | Cổng thời gian phục hồi p99 < 5 s, lịch sử ≤ 64 MiB | ĐẠT | `--preload-bytes 67108864 --one-fault K --seeds 0..1000`, 1000/1000 seed hoàn tất, không có ∞. Crash master [48982505405](https://github.com/slvtr459828/vanta/actions/runs/48982505405): p50 162,9 ms, p99 288,5 ms, max 303,6 ms. Crash 1 log [48982508251](https://github.com/slvtr459828/vanta/actions/runs/48982508251): 1712,1 / 1878,5 / 1913,1 ms. Mất AZ của master [48982510944](https://github.com/slvtr459828/vanta/actions/runs/48982510944): 2036,8 / 2133,1 / 2158,7 ms (lớn nhất; `Copy` 64 MiB chiếm ~1,6 s, phát hiện ~0,3 s). Ngân sách từng bước p50 (phát hiện / khoá / chép / ghi register): master 125,8 / 1,0 / 4,7 / 2,2 ms; log 169,5 / 30,0 / 1391,4 / 2,2; AZ 316,3 / 30,0 / 1630,0 / 2,3. Chạy ở `5e16c50`, code không đổi tới nay. |
+| 4 | D2: golden byte fixture mọi message M2a mới, khoá `FORMAT_EPOCH` = 2, decode toàn phần, `codec-fuzz-kv` xanh | ĐẠT | `FORMAT_EPOCH` = 2 (`crates/vanta-io/src/codec.rs`), đã chốt: gỡ ghi chú "pin nháp" trong `docs/m2a-messages.md`. `golden_fixture_pins_every_byte` (`crates/vanta-kv/src/msg/tests.rs`): 51 pin, mọi frame mang epoch 2, phủ đủ 48 `kind` của `*_KINDS` (1, 2, 10–15, 20–24, 30–35, 38, 39, 40–42, 50–60, 70–76, 80, 81, 90–93), gồm `Hb` 90, `LogStuck` 92, `Recruit` 80, `Recruited` 81, `Lock`/`Fetch`/`InitSegment`/`Retire`/`Copy` và các phản hồi 55–60, coordinator 70–76. `vsim run --workload codec-fuzz-kv --seeds 0..10000`: pass=10⁴ fail=0, trong ci [49131389571](https://github.com/slvtr459828/vanta/actions/runs/49131389571) (xanh, test `vanta-kv` chạy bảng pin). |
+| 5 | Determinism: process mới 10⁴ seed release, debug vs release 10³, digest aarch64 | ĐẠT | Workflow mới `determinism` [49131389636](https://github.com/slvtr459828/vanta/actions/runs/49131389636) (6/6 job xanh). Process mới release 10⁴ seed (`-j4` vs `-j1`, env sạch): `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register`, `coord-register`, `log-server` đều khớp 10000/10000, lệch 0. Debug vs release 10³ seed: cả 6 workload khớp 1000/1000, lệch 0. Digest chéo kiến trúc `cross-arch.yml` [49131389536](https://github.com/slvtr459828/vanta/actions/runs/49131389536) (`ubuntu-24.04` == `ubuntu-24.04-arm`; `arch-digests.sh` phủ mọi workload golden gồm 4 `kv-*`, `coord-register`, `log-server`), và [48982252927](https://github.com/slvtr459828/vanta/actions/runs/48982252927) ở `23988d2`. |
+| 6 | `golden/digests.txt`, `golden/allocs.txt` có workload M2a | ĐẠT | `vsim golden`: ok 220 digest, epoch 19; `vsim allocs`: ok 220 dòng (trong ci [49131389571](https://github.com/slvtr459828/vanta/actions/runs/49131389571)). Mỗi file có 20 dòng cho từng `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register`, `coord-register`, `log-server`, `codec-fuzz-kv`; `digests.txt` 223 dòng (220 + `epoch 19` + 2 dòng chú thích), `allocs.txt` 222. |
+| 7 | Coverage fault và nhãn crash; kẹt hợp lệ ≤ 1% | ĐẠT | Cộng 10 shard của [48985631524](https://github.com/slvtr459828/vanta/actions/runs/48985631524) (10⁶ seed mỗi workload; ngưỡng ≥ 100 hit/10⁴ seed): fault M2a `kv-random` mỗi 10⁴ seed: `machine_crash` 8104, `az_loss` 1664, `az_partition` 1793, `silent_peer_death` 65382, `process_crash` 23618, `sync_error` 197415 (3 workload còn lại cùng cỡ, thấp nhất `az_loss` 1663). Nhãn recovery: `crash_step_1..8` 1577–1599/10⁴, `zombie_master` 901/10⁴ (ngưỡng 10). 8 điểm `crash_point()` có nhãn (cổng của `kv-random`): thấp nhất `client.rs:372` = 1320/10⁶ = 13/10⁴ (≥ 10). Ngoài cổng `kv-random`: `kv-write-skew` thấp nhất `client.rs:366` = 361/10⁶ (4/10⁴), vẫn > 0. Kẹt hợp lệ: `valid_stuck` 0/10⁶ seed ở cả 4 workload (ngưỡng ≤ 1%); `susp_only_seeds` 0; `coord_corrupt` 0. `log-server` (workload đơn vai trò): `stuck` 703 lần chuyển gen / 10⁵ seed (≤ 0,70%). |
+
+**CPU-h thực tế** (user time `/usr/bin/time -v` cộng mọi job; sys thêm ≈ 0,6 CPU-h mỗi run 10⁶, bỏ qua):
+
+| Cổng | Plan sau giảm (CPU-h) | Thực tế (CPU-h) | Run |
+|---|---|---|---|
+| 05b | 224 | 311,5 | 3 vòng 10⁶: [48284058429](https://github.com/slvtr459828/vanta/actions/runs/48284058429) 38,5 (đỏ, 9 seed liveness), [48340571392](https://github.com/slvtr459828/vanta/actions/runs/48340571392) 145,1 (đỏ, 20 seed panic), [48565167518](https://github.com/slvtr459828/vanta/actions/runs/48565167518) 127,8 (đóng) |
+| 06a | 224 | 341,2 | 2 vòng 10⁶: [48724470076](https://github.com/slvtr459828/vanta/actions/runs/48724470076) 167,4 (đỏ), [48752042328](https://github.com/slvtr459828/vanta/actions/runs/48752042328) 173,8 (đóng) |
+| 06b | 224 | 349,9 | 2 vòng 10⁶: [48955817583](https://github.com/slvtr459828/vanta/actions/runs/48955817583) 170,0 (đỏ), [48985631524](https://github.com/slvtr459828/vanta/actions/runs/48985631524) 179,9 (đóng; cũng là mục 1 của 07) |
+| Cổng thời gian, catalog, ablation, soak 10⁴, ms/seed của 06b | 6 | 26,8 | cổng thời gian 7,2 (6 run); catalog 7,7; soak 10⁴ 1,8; ablation D8 8,5; ms/seed 1,7 |
+| 07 (phần chạy mới) | 214 | 10,1 | `coord-register`+`log-server` 10⁵ 1,2; catalog M1/LB/K8 4,6; determinism 4,4. 10⁶ × 4 dùng lại [48985631524](https://github.com/slvtr459828/vanta/actions/runs/48985631524), không cộng lần hai |
+| **Tổng đã đo** | **≈ 985** | **≈ 1.039** | = 105% bảng sau giảm, 69% trần 1.500 |
+
+Cổng 02, 03, 04, 05a (bảng ước 92 CPU-h) và CPU của CI mỗi PR không cộng lại; cộng ước lượng 92 vào thì ≈ 1.131 (75% trần). Vượt bảng sau giảm +5% chủ yếu do 05b/06a/06b mỗi cổng chạy lại **N đầy đủ** ở vòng sửa (bảng giả định vòng sửa 10⁵): 3 + 2 + 2 vòng 10⁶ thay vì 2 × 3. Số đo ms/seed CPU ở 10⁶ (user+sys/10⁶): `kv-random` 165,6, `kv-bank` 179,8, `kv-register` 145,0, `kv-write-skew` 159,3 ms (10⁴ ở 06b: 150,3 / 165,0 / 134,0 / 159,0). Chỉ số kế hoạch theo kv-random 75,5 × (165,6 / 62,1) ≈ 201 ms, nhỉnh trên ngưỡng dừng 200 ở số đo 10⁶ (cổng đã xong, không còn quyết định tiếp; ghi để M2b/M3 đo lại với runner cùng loại và M1 cùng phiên).
+
+**Kết luận: M2a đóng (2026-12-13), mọi mục cổng ra ĐẠT.** Pause process (`FaultKind::Pause`) không làm ở M2a, dời M3 (trade-off đã ghi ở mục "Trade-off và nợ": D12 chưa đo dưới pause).

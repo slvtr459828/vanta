@@ -1,7 +1,7 @@
 # Phase 07 — Soak, determinism, golden, cổng ra M2a
 
 ## Overview
-- Ưu tiên: P1 · Trạng thái: Pending · Effort: 1.2w
+- Ưu tiên: P1 · Trạng thái: Done (cổng ra M2a đạt 2026-12-13) · Effort: 1.2w
 - Chạy cổng ra M2a, ghi bảng kết quả vào `plan.md` như mục "Kết quả exit gate M1".
 
 ## Requirements
@@ -24,3 +24,6 @@
 ## KHÔNG làm
 - Benchmark hiệu năng (M5). Bắt đầu M2b.
 - Chạy `coord-register`/`log-server` ở 10⁶ (10⁵ đủ cho vai trò đơn).
+
+## Kết quả
+Bảng 7 mục, CPU-h thực tế so với plan: `plan.md` mục "Kết quả exit gate M2a". Mọi mục ĐẠT. Phase 07 không đổi code sản phẩm; thêm workflow `determinism.yml` (chạy tay) và đối số cờ cho `scripts/determinism-dr.sh`.
