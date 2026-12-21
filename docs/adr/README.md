@@ -23,4 +23,4 @@ Template: [`0000-template.md`](0000-template.md)
 | [0014](0014-tenant-lien-mach-log-nhieu-ben-doc.md) | Tenant là một khoảng key liền, log cho nhiều bên đọc (T1, L1) | Accepted |
 | [0015](0015-duong-commit-m1-chuoi-version-grv.md) | Đường commit M1: chuỗi version, GRV trong proxy, thứ tự tuần tự (V1–V6) | Accepted (V1 giữa thế hệ, V3 → 0017) |
 | [0016](0016-coordinator-la-quorum-register.md) | Coordinator là quorum register theo generation, không Raft | Accepted |
-| [0017](0017-replicate-log-3-3-va-recovery-theo-the-he.md) | Log replicate 3/3, sequencer kiêm master, recovery chép lịch sử (R1–R4) | Accepted |
+| [0017](0017-replicate-log-3-3-va-recovery-theo-the-he.md) | Log replicate 3/3, sequencer kiêm master, recovery chép lịch sử, phát hiện lỗi, checker (R1–R6) | Accepted |

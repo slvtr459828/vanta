@@ -73,7 +73,7 @@ Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong da
 
 **Tạo crate mới (K1):** thêm một dòng vào `docs/layers.txt` trong cùng commit, chọn lớp thấp nhất đủ dùng (lớp 2 là chỗ của crate domain M1+; `vanta-sim`/`vanta-workload` ở lớp 3 nên domain không thể phụ thuộc harness/checker). Cần lớp mới hoặc nới `only:` thì nêu lý do trong message commit. Fixture tự kiểm: `guardrail-fixtures/layers/{up,undeclared,only}`.
 
-**Ngưỡng kích thước** (`check-structure.sh`, TAG `SIZE`, mọi crate kể cả miễn trừ): một tệp `.rs` trong `src/` > 1500 dòng, hoặc tổng `src/` của crate > 8000 dòng (đếm `wc -l`, gồm dòng trống và comment). Đây là ngưỡng cứng, không phải ratchet: chạm ngưỡng thì phải quyết định tách (có lý do) hoặc nâng ngưỡng bằng một commit có lý do. Ngoại lệ có lý do: `vanta-workload` có trần 12000 (mỗi workload kèm oracle riêng và ADR-0013 K1 cấm tách crate theo số dòng; nâng ở M2a phase 04 khi thêm `coord-register`). Tự kiểm: `ci.sh` sinh crate tạm trong `target/size-selftest/` (tên thường, `vanta-sim-run`, và tổng > 8000).
+**Ngưỡng kích thước** (`check-structure.sh`, TAG `SIZE`, mọi crate kể cả miễn trừ): một tệp `.rs` trong `src/` > 1500 dòng, hoặc tổng `src/` của crate > 8000 dòng (đếm `wc -l`, gồm dòng trống và comment). Đây là ngưỡng cứng, không phải ratchet: chạm ngưỡng thì phải quyết định tách (có lý do) hoặc nâng ngưỡng bằng một commit có lý do. Ngoại lệ có lý do: `vanta-workload` có trần 12000 (mỗi workload kèm oracle riêng và ADR-0013 K1 cấm tách crate theo số dòng; nâng ở M2a phase 04 khi thêm `coord-register`); `vanta-kv` có trần 10000 (hệ KV nhiều vai trò của M2a; nâng ở phase 06a khi thêm failure detector). Tự kiểm: `ci.sh` sinh crate tạm trong `target/size-selftest/` (tên thường, `vanta-sim-run`, và tổng > 8000).
 
 ## Baseline alloc (ADR-0013 D1)
 `vsim allocs` đếm số alloc và byte yêu cầu của `run(seed)` cho 20 seed (0..20) mỗi workload golden, so với `golden/allocs.txt`, tolerance 0: tăng hay giảm đều đỏ, thông báo in từng dòng `workload seed: allocs A→B (+d), bytes X→Y` kèm tổng mỗi workload. Sim đơn luồng và `vsim` chạy mỗi seed một thread nên số đếm tất định; lệnh tự kiểm `-j1` so với `-jN` và đỏ nếu khác nhau.
@@ -86,10 +86,14 @@ Khi port ARM (mô hình bộ nhớ lỏng hơn TSO), audit từng tệp trong da
 - **Một script, hai nơi gọi**: `scripts/arch-digests.sh <out-file>` (biến `VSIM` là lệnh, có thể có tiền tố qemu) chạy
   `vsim golden` rồi `vsim digests` từng workload; hai nơi chạy rồi `cmp` hai tệp.
 - **GitHub là nơi có thẩm quyền**: `.github/workflows/cross-arch.yml` build native trên `ubuntu-24.04` và
-  `ubuntu-24.04-arm`, job `compare` chạy `cmp`. Workflow chưa chạy cho tới khi repo được push và bật Actions; trước khi
-  bật phải kiểm giá phút chạy ARM cho repo private. Không chạy `ci.sh` đầy đủ trên GitHub.
+  `ubuntu-24.04-arm`, job `compare` chạy `cmp`, tự chạy mỗi lần push. Repo public nên runner ARM không tính phút.
+- **Workflow khác trên GitHub** (máy local dùng chung, không chạy kiểm dài ở local): `ci.yml` chạy `scripts/ci.sh` đầy đủ mỗi
+  lần push; `soak.yml` (chạy tay) chạy
+  `vsim run` chia shard cho cổng 10⁵/10⁶ và đo catalog; `determinism.yml` (chạy tay) chạy determinism ở process mới và
+  debug vs release cho từng workload.
 - **Local tuỳ chọn**: `ci.sh` có bước "aarch64 (qemu, tuỳ chọn)" (target dir `target/sim-aarch64`). Muốn chạy thật:
   cài `qemu-aarch64-static` và `rustup target add aarch64-unknown-linux-musl`; thiếu một trong hai thì bước in `SKIP`.
+  `VANTA_SKIP_QEMU=1` bỏ hẳn bước này (workload kv dưới qemu quá chậm).
   Không thêm `targets` vào `rust-toolchain.toml` để máy khác khỏi tải target không dùng.
 - **Fixture âm** (thử tay, không commit): làm digest của một workload phụ thuộc `cfg!(target_arch = "aarch64")` thì
   bước aarch64 của `ci.sh` đỏ ở `cmp`.

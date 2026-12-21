@@ -1,4 +1,4 @@
-# Mô hình fault của sim (phase 05)
+# Mô hình fault của sim
 
 Nguồn: plan M0 phase 05, red-team F1/F4/F7/F10/F11/F15. Hiện thực: `crates/vanta-rt/src/sim/faults.rs` (cấu hình, bộ đếm,
 chính sách crash, buggify, driver) cùng các điểm cắm trong `sim/{mod,disk,net,store}.rs`. Hợp đồng nền: `disk-contract.md`,
