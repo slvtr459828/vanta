@@ -36,13 +36,15 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 
-use vanta_kv::client::{Client, Error, Transaction};
+use vanta_io::crc32c::crc32c;
+use vanta_io::frame::FRAME_MAX_LEN;
+use vanta_kv::client::{Client, Error, MAX_TXN_BYTES, SCAN_CHUNK, Transaction};
 use vanta_kv::coord::BootKind;
 use vanta_kv::core_state::CoreState;
 use vanta_kv::master::GenRecord;
 use vanta_kv::msg::{LogReq, LogResp, PxReq, PxResp};
 use vanta_kv::rpc::RpcClient;
-use vanta_kv::types::{Batch, Gen, Mutation, Version};
+use vanta_kv::types::{Batch, Gen, Key, KeyRange, Mutation, Value, Version};
 use vanta_kv::{BugFlags, RPC_TIMEOUT, coord, log};
 use vanta_rt::sim::{
     self, AzId, Cut, Domain, FaultConfig, Targets, create_az, create_machine, spawn_process_on,
@@ -95,17 +97,145 @@ pub(crate) trait Scenario: 'static {
     const SCHED: Sched = Sched::None;
 }
 
+// ---- Value tự mô tả (M3a phase 04b) ------------------------------------------------------------------------------------
+// `value_gốc || writer_txn_id (u64 BE) || crc32c(key || writer_txn_id || value_gốc) (u32 BE)`. Bọc ở MỘT chỗ (`KvTxn`, và
+// `seal`/`unseal_log` cho các đường ghi/đọc log không qua `Transaction`), mở ngay khi nhận: history, witness và logic workload
+// chỉ thấy value gốc. Phép kiểm độc lập với engine (không nằm ở storage): page hỏng lọt qua engine thì crc hoặc key không khớp.
+
+/// Byte phụ của value bọc: 8 (writer) + 4 (crc).
+const TAIL: usize = 12;
+/// Writer của ghi không thuộc transaction nào trong history (preload, barrier, `Cluster::root_client`).
+const HARNESS_WRITER: u64 = u64::MAX;
+/// Trần key và value ĐÃ BỌC mà mọi workload `kv-*` ghi qua `KvTxn::set` (assert ở `set`). Key dài nhất ~12 byte, value ~20 byte: trần
+/// thoáng nhưng đủ nhỏ để chứng minh phản hồi `Range` (tối đa `SCAN_CHUNK` hàng mỗi RPC) nằm trong một frame.
+const KV_KEY_MAX: usize = 64;
+const KV_VALUE_MAX: usize = 1024;
+const _: () = assert!(KV_VALUE_MAX <= MAX_TXN_BYTES);
+const _: () = assert!(SCAN_CHUNK * (KV_KEY_MAX + KV_VALUE_MAX) < FRAME_MAX_LEN as usize);
+
+pub(crate) fn seal(key: &[u8], writer: u64, value: &[u8]) -> Value {
+    let w = writer.to_be_bytes();
+    let crc = crc32c(&[key, &w, value].concat());
+    let mut out = Vec::with_capacity(value.len() + TAIL);
+    out.extend_from_slice(value);
+    out.extend_from_slice(&w);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
+/// Value gốc nếu `wrapped` là value đã bọc hợp lệ của `key`; `None` nếu cụt, crc sai hoặc của key khác.
+fn unseal<'v>(key: &[u8], wrapped: &'v [u8]) -> Option<&'v [u8]> {
+    let (body, tail) = wrapped.split_at(wrapped.len().checked_sub(TAIL)?);
+    let (writer, crc) = tail.split_at(8);
+    let want = crc32c(&[key, writer, body].concat());
+    (u32::from_be_bytes(crc.try_into().ok()?) == want).then_some(body)
+}
+
+/// Log không qua engine: value không mở ra là bug của harness (ghi thô quên bọc), không phải `corrupt_reached_client`.
+fn unseal_log(log: Vec<Batch>) -> Vec<Batch> {
+    let open = |m| match m {
+        Mutation::Set(k, v) => {
+            let v = unseal(&k, &v)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "harness: log chứa value chưa bọc ở key {}",
+                        k.escape_ascii()
+                    )
+                })
+                .to_vec();
+            Mutation::Set(k, v)
+        }
+        m => m,
+    };
+    log.into_iter()
+        .map(|(v, slices)| {
+            (
+                v,
+                slices
+                    .into_iter()
+                    .map(|s| s.into_iter().map(open).collect())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// `Transaction` của client, bọc value khi ghi và mở khi đọc. Value mở không ra thì ghi `corrupt_reached_client` vào `Recorder` và
+/// trả `Error::Reset` (transaction bị bỏ, workload không đi tiếp trên byte rác).
+pub(crate) struct KvTxn<'a> {
+    t: Transaction<'a>,
+    rec: &'a Recorder,
+    writer: u64,
+}
+
+impl<'a> KvTxn<'a> {
+    fn new(t: Transaction<'a>, rec: &'a Recorder, writer: u64) -> Self {
+        Self { t, rec, writer }
+    }
+
+    fn open(&self, key: &[u8], wrapped: Value) -> Result<Value, Error> {
+        if let Some(v) = unseal(key, &wrapped) {
+            return Ok(v.to_vec());
+        }
+        self.rec.corrupt(format!(
+            "writer-txn {} read key {} at rv {}: {} byte do not unseal (crc or key mismatch)",
+            self.writer,
+            key.escape_ascii(),
+            self.t.read_version(),
+            wrapped.len()
+        ));
+        Err(Error::Reset)
+    }
+
+    pub(crate) async fn get(&mut self, key: &[u8]) -> Result<Option<Value>, Error> {
+        match self.t.get(key).await? {
+            Some(w) => self.open(key, w).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn get_range(
+        &mut self,
+        r: &KeyRange,
+        limit: usize,
+    ) -> Result<Vec<(Key, Value)>, Error> {
+        let rows = self.t.get_range(r, limit).await?;
+        rows.into_iter()
+            .map(|(k, w)| self.open(&k, w).map(|v| (k, v)))
+            .collect()
+    }
+
+    pub(crate) fn set(&mut self, key: &[u8], value: &[u8]) {
+        let w = seal(key, self.writer, value);
+        assert!(
+            key.len() <= KV_KEY_MAX && w.len() <= KV_VALUE_MAX,
+            "kv-*: key {} byte, value bọc {} byte vượt trần ({KV_KEY_MAX}, {KV_VALUE_MAX})",
+            key.len(),
+            w.len()
+        );
+        self.t.set(key, &w);
+    }
+
+    pub(crate) fn clear_range(&mut self, r: KeyRange) {
+        self.t.clear_range(r);
+    }
+
+    pub(crate) async fn commit(self) -> Result<(Version, u32), Error> {
+        self.t.commit().await
+    }
+}
+
 /// Mở transaction trong history: `invoke` trước RPC đầu, `rv` ngay sau GRV. `None` = GRV lỗi (đã ghi `Aborted`).
 pub(crate) async fn begin<'a>(
-    rec: &Recorder,
+    rec: &'a Recorder,
     cl: &'a Client,
     cid: u8,
-) -> Option<(u64, usize, Transaction<'a>)> {
+) -> Option<(u64, usize, KvTxn<'a>)> {
     let (id, idx) = rec.invoke(cid);
     match cl.begin().await {
         Ok(t) => {
             rec.set_rv(idx, t.read_version());
-            Some((id, idx, t))
+            Some((id, idx, KvTxn::new(t, rec, id)))
         }
         Err(e) => {
             rec.finish(idx, Outcome::Aborted(why(e)));
@@ -127,7 +257,7 @@ pub(crate) async fn commit_marked(
     idx: usize,
     id: u64,
     cid: u8,
-    mut t: Transaction<'_>,
+    mut t: KvTxn<'_>,
 ) -> bool {
     let mut mk = MARKER.to_vec();
     mk.push(b'0'.wrapping_add(cid));
@@ -615,7 +745,8 @@ async fn barrier<S: Scenario>(c: &Cluster<S>) -> (Version, Vec<Batch>, u64) {
     let mut attempt = 0u64;
     let cv = loop {
         attempt += 1;
-        if let Ok(mut t) = cl.begin().await {
+        if let Ok(t) = cl.begin().await {
+            let mut t = KvTxn::new(t, &c.rec, HARNESS_WRITER);
             t.set(BARRIER_KEY, &attempt.to_be_bytes());
             if let Ok((cv, _)) = t.commit().await {
                 break cv;
@@ -659,7 +790,7 @@ async fn barrier<S: Scenario>(c: &Cluster<S>) -> (Version, Vec<Batch>, u64) {
                     // luôn thấy batch mới. Batch cuối đã tới `cv` là đủ: mọi batch `<= cv` đã nằm trong `all`. Không dùng
                     // `last_version` của reply: đó là đuôi log, không phải batch cuối được giao (reply bị cắt ở `max_bytes`).
                     if all.last().is_some_and(|b| b.0 >= cv) {
-                        return (cv, all, attempt);
+                        return (cv, unseal_log(all), attempt);
                     }
                 }
                 // Gen đã sang: dò `CoreState` mới, kéo lại từ đầu. `NotYet`: gen mới chưa có `Append` đầu, thử lại.
@@ -726,8 +857,8 @@ pub(crate) async fn heal<S: Scenario>(c: Rc<Cluster<S>>, stage: Rc<Cell<&'static
     stage.set("storage catches up with the proxy");
     let cl = c.root_client();
     let value = loop {
-        if let Ok(mut t) = cl.begin().await
-            && let Ok(v) = t.get(BARRIER_KEY).await
+        if let Ok(t) = cl.begin().await
+            && let Ok(v) = KvTxn::new(t, &c.rec, HARNESS_WRITER).get(BARRIER_KEY).await
         {
             break v;
         }
@@ -756,6 +887,8 @@ pub struct History {
     pub(crate) expires: u32,
     /// Số đo của recovery (nhãn crash bước 1-8, zombie, crash chủ ý): không vào digest.
     pub(crate) rec: Vec<(&'static str, u64)>,
+    /// `corrupt_reached_client`: số value mở không ra và mô tả lần đầu (không vào digest: bản đúng luôn 0).
+    pub(crate) corrupt: (u64, Option<String>),
 }
 
 impl HistoryHash for History {
@@ -948,6 +1081,7 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         },
         expires: c.fleet.env.expires.get(),
         rec: recovery_stats(&c.fleet),
+        corrupt: c.rec.corrupt_seen(),
     }
 }
 
@@ -1004,6 +1138,10 @@ pub(crate) fn check_kv(
     h: &History,
     f: impl FnOnce(&[Txn], &[GenRecord], &[Batch]) -> Verdict,
 ) -> Verdict {
+    // Trước mọi thứ khác: byte rác tới client là lỗi gốc, kể cả khi heal không xong sau đó.
+    if let (n, Some(first)) = &h.corrupt {
+        return Verdict::SafetyViolation(format!("corrupt_reached_client x{n}: {first}"));
+    }
     let Some(fin) = &h.fin else {
         if h.valid_stuck {
             return Verdict::Pass;
@@ -1045,6 +1183,7 @@ pub(crate) fn stats(h: &History) -> Vec<(&'static str, u64)> {
         ("resolver_expires", u64::from(h.expires)),
     ];
     v.push(("valid_stuck", u64::from(h.valid_stuck)));
+    v.push(("corrupt_reached_client", h.corrupt.0));
     v.extend(h.gate.iter().copied());
     v.extend(h.rec.iter().copied());
     v
@@ -1054,9 +1193,10 @@ pub(crate) fn stats(h: &History) -> Vec<(&'static str, u64)> {
 /// client chạy và trước fault, để log/storage có lịch sử lớn khi recovery chép và storage kéo lại. Không vào history:
 /// witness chấp nhận slice preload (`witness::PRELOAD_PREFIX`).
 async fn preload<S: Scenario>(c: &Cluster<S>, bytes: u64) {
-    const VALUE: usize = 128 * 1024;
-    // Storage đẩy mọi value xuống engine: preload thô (không qua `MAX_TXN_BYTES` của client) không được vượt `MAX_VALUE`.
-    const _: () = assert!(VALUE <= vanta_btree::format::MAX_VALUE);
+    // Value đã bọc (`+ TAIL`) vừa đúng `MAX_VALUE`: storage đẩy mọi value xuống engine, preload thô (không qua `MAX_TXN_BYTES` của
+    // client) không được vượt nó.
+    const VALUE: usize = vanta_btree::format::MAX_VALUE - TAIL;
+    const _: () = assert!(VALUE + TAIL <= vanta_btree::format::MAX_VALUE);
     let per_commit = 4;
     let n = bytes.div_ceil((VALUE * per_commit) as u64);
     let mut done = 0u64;
@@ -1074,7 +1214,8 @@ async fn preload<S: Scenario>(c: &Cluster<S>, bytes: u64) {
             .map(|j| {
                 let mut k = PRELOAD_PREFIX.to_vec();
                 k.extend_from_slice(format!("{done:08}-{j}").as_bytes());
-                Mutation::Set(k, vec![b'p'; VALUE])
+                let v = seal(&k, HARNESS_WRITER, &[b'p'; VALUE]);
+                Mutation::Set(k, v)
             })
             .collect();
         let req = PxReq::Commit {
@@ -1086,5 +1227,25 @@ async fn preload<S: Scenario>(c: &Cluster<S>, bytes: u64) {
         if let Ok(PxResp::Committed { .. }) = px.call(&req, RPC_TIMEOUT).await {
             done += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_roundtrips_and_rejects_wrong_key_or_flip() {
+        let w = seal(b"k01", 7, b"12.3");
+        assert_eq!(w.len(), 4 + TAIL);
+        assert_eq!(unseal(b"k01", &w), Some(&b"12.3"[..]));
+        assert_eq!(unseal(b"k02", &w), None, "key khác phải lộ qua crc");
+        for i in 0..w.len() {
+            let mut bad = w.clone();
+            bad[i] ^= 1;
+            assert_eq!(unseal(b"k01", &bad), None, "lật bit ở byte {i}");
+        }
+        assert_eq!(unseal(b"k01", &w[..TAIL - 1]), None);
+        assert_eq!(unseal(b"k01", &seal(b"k01", 0, b"")), Some(&b""[..]));
     }
 }

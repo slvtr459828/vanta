@@ -111,13 +111,13 @@ fn kv_bank_reaches_resolver_expire_and_too_old() {
 const BUGS: [(&str, u64); 10] = [
     ("kv-noresolver", 0),
     ("kv-k1", 0),
-    ("kv-k2", 11),
+    ("kv-k2", 9),
     ("kv-k3", 24),
     ("kv-k4", 0),
     ("kv-k5", 1),
     ("kv-k6", 0),
     ("kv-k9", 0),
-    ("kv-k10", 0),
+    ("kv-k10", 1),
     ("kv-c1", 12),
 ];
 
@@ -163,7 +163,8 @@ fn try_run(name: &str, seed: u64) -> Result<SeedReport, String> {
 const M2A_BUGS: [(&str, u64); 12] = [
     // K7 (kv-bank, p ~ 7/10^4): seed đỏ thấp nhất của 10^4 seed GitHub (run 51127839526), repro cùng digest ở local.
     ("kv-k7", 906),
-    // Seed bên dưới đo lại sau khi `kv-random` thêm transaction ghi lạnh, scan lạnh và đọc cũ (`SEED_EPOCH` 20), 300 seed đầu mỗi mutant.
+    // Seed bên dưới đo lại sau khi `kv-random` thêm transaction ghi lạnh, scan lạnh và đọc cũ (`SEED_EPOCH` 20), 300 seed đầu mỗi mutant;
+    // đo lại ở phase 04b (value tự mô tả đổi digest): chỉ `kv-d16` đổi (0 -> 16).
     ("kv-d5", 4),
     ("kv-d6", 4),
     ("kv-d7", 1),
@@ -174,7 +175,7 @@ const M2A_BUGS: [(&str, u64); 12] = [
     ("kv-d12", 0),
     ("kv-d13", 37),
     ("kv-d14", 2),
-    ("kv-d16", 0),
+    ("kv-d16", 16),
 ];
 
 #[test]
@@ -199,13 +200,15 @@ fn m2a_mutants_fail_at_their_first_seed_and_repro_is_identical() {
 /// Mutant S của storage trên engine (M3a phase 04a): seed fail thấp nhất ở dải đã đo, 300 seed đầu (`docs/bug-catalog.md`). Như `M2A_BUGS`,
 /// bảng KHÔNG quét các seed nhỏ hơn. S3 cần restart sau flush có batch KẾ `D` mang một ghi lạnh, S4 và S6 cần đọc ở `rv` cũ hơn `D`:
 /// `kv-random` có transaction ghi lạnh, scan lạnh và đọc cũ cho các điều kiện đó.
-const S_BUGS: [(&str, u64); 6] = [
+const S_BUGS: [(&str, u64); 7] = [
     ("kv-s1", 45),
-    ("kv-s2", 17),
+    ("kv-s2", 11),
     ("kv-s3", 63),
     ("kv-s4", 8),
     ("kv-s5", 1),
     ("kv-s6", 132),
+    // Mutant engine E1 trên đường storage (phase 04b, `corrupt_reached_client`): seed đỏ thấp nhất đo được ở dải 0..2000.
+    ("kv-e1", 519),
 ];
 
 #[test]
@@ -246,4 +249,19 @@ fn stale_commit_schedule_reaches_the_generation_too_old_path() {
     }
     // 60 seed: ở `SEED_EPOCH` 20 dải 0..30 không còn seed nào chạm (hai hit nằm ở 30..60).
     assert!(total("kv-d11-ctl", 0, 60, "aborted_too_old") > 0);
+}
+
+/// E1 (engine bỏ kiểm crc khi đọc page) chỉ lộ nếu byte rác tới client: phép kiểm value tự mô tả phải là thứ bắt nó, không phải witness
+/// (value rác không còn là chữ số hay marker hợp lệ nhưng witness chỉ so với history; vi phạm phải mang đúng tên).
+#[test]
+fn e1_is_caught_by_corrupt_reached_client() {
+    if !SIM_BACKEND {
+        return;
+    }
+    let r = run("kv-e1", 519);
+    assert!(
+        matches!(&r.verdict, Verdict::SafetyViolation(m) if m.starts_with("corrupt_reached_client")),
+        "{:?}",
+        r.verdict
+    );
 }
