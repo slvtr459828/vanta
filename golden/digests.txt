@@ -1,26 +1,26 @@
 # Golden digest (vsim golden). Dòng: <workload> <seed> <digest>. KHÔNG sửa tay.
 # Digest đổi có chủ ý: tăng SEED_EPOCH (crates/vanta-rt/src/exec/mod.rs) rồi `vsim golden --update`.
 epoch 19
-btree-engine 0 0x4401b165a43beda6
-btree-engine 1 0xf7239290a142d554
-btree-engine 2 0xca7120767e652f0e
-btree-engine 3 0x9baf57248e44e103
-btree-engine 4 0xa6834753df588c16
-btree-engine 5 0xb20d449ebb46be26
-btree-engine 6 0x2920bfb96414457b
-btree-engine 7 0x453f52b789277000
-btree-engine 8 0x209e476936d4cd22
-btree-engine 9 0x5706d460c9ba4b8f
-btree-engine 10 0x5081d1a40afa3044
-btree-engine 11 0x5ef0a392f13804f0
-btree-engine 12 0xd0f936e6acd0f2c0
-btree-engine 13 0x7a3915814d027988
-btree-engine 14 0x3edb5645db9aa1ba
-btree-engine 15 0x113ef28e8bc3d2f3
-btree-engine 16 0xf98ca06b79811a55
-btree-engine 17 0xfddaff0049238096
-btree-engine 18 0x31b9df812d03db79
-btree-engine 19 0x5d71925b887e9398
+btree-engine 0 0xd3d74de00a417c31
+btree-engine 1 0x96aef04ecb0a371f
+btree-engine 2 0xe080ed2999d392e9
+btree-engine 3 0x89e201a51cfe37c7
+btree-engine 4 0xf4562a4118331ee9
+btree-engine 5 0x2f60b9f7a4108d96
+btree-engine 6 0x003b0482f24ecdbe
+btree-engine 7 0xd9636ade4fce0015
+btree-engine 8 0xaf1640a895041bb5
+btree-engine 9 0xf05b779896d0f7fe
+btree-engine 10 0x91966c2db6c50628
+btree-engine 11 0xe6437854f51abb81
+btree-engine 12 0x8f483e06634c397f
+btree-engine 13 0x3485f93df1d22262
+btree-engine 14 0xfd6ff0be61993823
+btree-engine 15 0x0d61c22f2e8cdc16
+btree-engine 16 0x4f612201f68d1eb0
+btree-engine 17 0x799e9e25d2446b1a
+btree-engine 18 0x3a42e5cd33c2d555
+btree-engine 19 0xb75c62c43e35080a
 codec-fuzz 0 0xeaaf6d88477358bc
 codec-fuzz 1 0x9ebf4187412117c6
 codec-fuzz 2 0xa0dbf25bedc5c472
