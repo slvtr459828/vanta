@@ -80,6 +80,7 @@ dependencies = [
 name = "vanta-sim-run"
 version = "0.0.0"
 dependencies = [
+ "vanta-btree",
  "vanta-rt",
  "vanta-rt-real",
  "vanta-sim",

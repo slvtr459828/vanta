@@ -32,13 +32,14 @@
 0vanta_sim  (*)
 
 0 
+1vanta-btree feature "default" (command-line)
+2vanta_btree  (*)
 1vanta-rt feature "default" (command-line) (*)
 1vanta-rt-real feature "default" (command-line) (*)
 1vanta-sim feature "default" (command-line) (*)
 1vanta-workload feature "default" (command-line)
 2vanta_workload 
-3vanta-btree feature "default" (command-line)
-4vanta_btree  (*)
+3vanta-btree feature "default" (command-line) (*)
 3vanta-io feature "default" (command-line) (*)
 3vanta-rt feature "default" (command-line) (*)
 3vanta-sim feature "default" (command-line) (*)
