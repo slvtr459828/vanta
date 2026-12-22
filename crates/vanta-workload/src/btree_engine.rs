@@ -392,7 +392,7 @@ async fn verify_open<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>) -> Verify {
     } else if d > sh.acked_d.get() {
         sh.count("inflight_durable");
     }
-    match scan(sh, e, &want).await {
+    match scan(sh, e, &want, d).await {
         Scan::Ok => {}
         Scan::Failed => return Verify::Stop,
         Scan::Corrupt => {
@@ -422,16 +422,13 @@ enum Scan {
 }
 
 /// Đọc mọi khoá của vũ trụ và so với `want`.
-async fn scan<const B: u32>(sh: &Shared, e: &Engine<B>, want: &Map) -> Scan {
+async fn scan<const B: u32>(sh: &Shared, e: &Engine<B>, want: &Map, d: u64) -> Scan {
     for i in 0..sh.mode.span {
         let k = sh.mode.key(i);
         match e.get(&k).await {
             Ok(v) => {
                 if v.as_ref() != want.get(&k) {
-                    sh.fail(format!(
-                        "scan: khoá {i} sai nội dung (D={})",
-                        sh.acked_d.get()
-                    ));
+                    sh.fail(format!("scan: khoá {i} sai nội dung (D={d})"));
                     return Scan::Failed;
                 }
             }
@@ -554,9 +551,10 @@ async fn writer<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>, me: u64) {
             }
         }
         // Đọc lại vài khoá ngay sau commit (và định kỳ quét toàn bộ): bắt page ghi hụt mà engine tưởng đã xong.
-        let want = sh.states.borrow()[&sh.acked_d.get()].clone();
+        let want_d = sh.acked_d.get();
+        let want = sh.states.borrow()[&want_d].clone();
         if n.is_multiple_of(8) || below(6) == 0 {
-            match scan(sh, e, &want).await {
+            match scan(sh, e, &want, want_d).await {
                 Scan::Ok => {}
                 Scan::Failed => return,
                 Scan::Corrupt => {
