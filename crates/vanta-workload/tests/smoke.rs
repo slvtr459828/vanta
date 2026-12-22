@@ -115,7 +115,15 @@ fn every_fault_kind_is_reachable_through_swarm() {
     }
     for k in FaultKind::ALL {
         // smoke không có topology AZ: mất AZ và partition AZ chỉ chạm được ở workload kv (`scripts/ci.sh` kiểm ở đó).
-        if matches!(k, FaultKind::AzLoss | FaultKind::AzPartition) {
+        // Fault đĩa của M3a chỉ có với file trong `disk_fault_prefix`, workload này không bật (test ở `vanta-rt/tests/disk_faults.rs`).
+        if matches!(
+            k,
+            FaultKind::AzLoss
+                | FaultKind::AzPartition
+                | FaultKind::Lse
+                | FaultKind::MisdirectedWrite
+                | FaultKind::DiskFull
+        ) {
             continue;
         }
         assert!(

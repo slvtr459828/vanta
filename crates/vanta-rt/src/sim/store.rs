@@ -75,6 +75,8 @@ pub(crate) struct Disk {
     seq: u64,
     /// `FaultConfig::disk_fault_prefix`: rỗng = không file nào trong phạm vi.
     scope: &'static str,
+    /// Đĩa đầy (`FaultKind::DiskFull`): tổng `vis_len` của file trong phạm vi không được vượt giá trị này. `None` = vô hạn.
+    quota: Option<u64>,
 }
 
 /// Áp các op theo thứ tự lên ảnh bền vững. `survives(op, piece)` quyết định từng MẢNH của op sống hay mất:
@@ -211,7 +213,12 @@ impl Disk {
             dir_pending: Vec::new(),
             seq: 0,
             scope: "",
+            quota: None,
         }
+    }
+
+    pub(crate) fn in_scope(&self, f: FileId) -> bool {
+        self.files[f].scoped
     }
 
     /// Đặt phạm vi fault đĩa mới (`FaultConfig::disk_fault_prefix`) và tính lại file nào nằm trong đó.
@@ -374,6 +381,44 @@ impl Disk {
         self.push_write(f, off, data, who);
     }
 
+    /// Write bị chuyển hướng: file dài ra như write đúng chỗ (kích thước là metadata, không đi lạc), nhưng dữ liệu đáp xuống
+    /// `actual`. Đích đúng giữ dữ liệu cũ, chỗ đáp bị đè; sổ fault ghi cả hai (`MisdirectTarget`/`MisdirectVictim`).
+    /// Chỉ gọi cho file trong phạm vi.
+    pub(crate) fn write_misdirected(
+        &mut self,
+        f: FileId,
+        intended: u64,
+        actual: u64,
+        data: &[u8],
+        who: Who,
+    ) {
+        if data.is_empty() || self.files[f].freed {
+            return;
+        }
+        let len = data.len() as u64;
+        if intended + len > self.files[f].vis_len {
+            self.set_len(f, intended + len, who);
+        }
+        let seq = self.push_write(f, actual, data, who);
+        let (unit, marks) = (self.unit, &mut self.files[f].marks);
+        mark_range(
+            marks,
+            unit,
+            intended,
+            intended + len,
+            BadReason::MisdirectTarget,
+            seq,
+        );
+        mark_range(
+            marks,
+            unit,
+            actual,
+            actual + len,
+            BadReason::MisdirectVictim,
+            seq,
+        );
+    }
+
     fn push_write(&mut self, f: FileId, off: u64, data: &[u8], who: Who) -> u64 {
         let seq = self.take_seq();
         self.files[f].pending.push(PendingOp {
@@ -432,6 +477,51 @@ impl Disk {
             }
         }
         (cur_len.saturating_sub(off)).min(buf.len() as u64) as usize
+    }
+
+    // ---- đĩa đầy và lỗi sector tiềm ẩn
+
+    /// Tổng byte nhìn thấy của file trong phạm vi.
+    pub(crate) fn scoped_used(&self) -> u64 {
+        self.files
+            .iter()
+            .filter(|fd| fd.scoped)
+            .map(|fd| fd.vis_len)
+            .sum()
+    }
+
+    pub(crate) fn quota(&self) -> Option<u64> {
+        self.quota
+    }
+
+    pub(crate) fn set_quota(&mut self, q: Option<u64>) {
+        self.quota = q;
+    }
+
+    /// File `f` dài `new_len` có còn vừa dung lượng không? Thu nhỏ, file ngoài phạm vi, hay không có hạn mức thì luôn vừa.
+    pub(crate) fn fits(&self, f: FileId, new_len: u64) -> bool {
+        let fd = &self.files[f];
+        match self.quota {
+            Some(q) if fd.scoped && new_len > fd.vis_len => {
+                self.scoped_used() - fd.vis_len + new_len <= q
+            }
+            _ => true,
+        }
+    }
+
+    /// Đánh dấu sector `sector` của ảnh bền vững là LSE.
+    pub(crate) fn mark_lse(&mut self, f: FileId, sector: u64) {
+        self.files[f].marks.insert(Mark {
+            sector,
+            reason: BadReason::Lse,
+            origin: 0,
+        });
+    }
+
+    /// `read(f, off, len)` có chạm sector LSE còn sống trong phần nằm trong file không?
+    pub(crate) fn lse_hit(&self, f: FileId, off: u64, len: u64) -> bool {
+        let hi = (off + len).min(self.files[f].vis_len);
+        off < hi && self.damaged(f, off, hi, Some(BadReason::Lse))
     }
 
     /// `sync` của file hoàn tất: mọi op pending có `seq < upto` thành bền vững (chúng là một tiền tố).
@@ -966,5 +1056,124 @@ mod tests {
         e.flush(g, m);
         e.flip_bit(g, 0, 0);
         assert!(e.bad_sectors(g).is_empty());
+    }
+
+    /// `eng-a` 8 sector bền vững, toàn số 0, tên đã sync.
+    fn eng_disk() -> (Disk, FileId) {
+        let mut d = Disk::new(512);
+        d.set_scope("eng-");
+        let f = d.open("eng-a", true).unwrap();
+        d.sync_dir();
+        d.set_len(f, 4096, W);
+        let m = d.next_seq();
+        d.flush(f, m);
+        (d, f)
+    }
+
+    #[test]
+    fn misdirected_write_marks_target_and_victim_and_lands_at_the_other_offset() {
+        let (mut d, f) = eng_disk();
+        d.write_misdirected(f, 1024, 0, &[7; 1024], W); // định ghi sector 2-3, đáp xuống 0-1
+        assert_eq!(rd(&d, f, 0, 1024), (1024, vec![7; 1024]));
+        assert_eq!(rd(&d, f, 1024, 1024), (1024, vec![0; 1024]), "lost write");
+        let want = |reason| move |(s, r): &(u64, BadReason)| *r == reason && *s < 4;
+        let got = sectors(&d, f);
+        assert_eq!(
+            got.iter()
+                .filter(|x| want(BadReason::MisdirectVictim)(x))
+                .count(),
+            2
+        );
+        assert_eq!(
+            got.iter()
+                .filter(|x| want(BadReason::MisdirectTarget)(x))
+                .count(),
+            2
+        );
+        assert!(d.damaged(f, 0, 1, Some(BadReason::MisdirectVictim)));
+        assert!(d.damaged(f, 1024, 1025, Some(BadReason::MisdirectTarget)));
+        assert!(!d.damaged(f, 2048, 4096, None));
+        // ghi đúng chỗ đích rồi thì đích hết hỏng; nạn nhân vẫn còn
+        d.write(f, 1024, &[7; 1024], W);
+        assert_eq!(
+            sectors(&d, f),
+            vec![
+                (0, BadReason::MisdirectVictim),
+                (1, BadReason::MisdirectVictim)
+            ]
+        );
+    }
+
+    #[test]
+    fn misdirected_write_extends_the_file_like_the_intended_write() {
+        let (mut d, f) = eng_disk();
+        d.write_misdirected(f, 4096, 512, &[3; 512], W); // nối dài file, dữ liệu đi lạc
+        assert_eq!(d.len(f), 4608);
+        assert_eq!(rd(&d, f, 4096, 512), (512, vec![0; 512]));
+        assert_eq!(rd(&d, f, 512, 512), (512, vec![3; 512]));
+        assert!(d.damaged(f, 4096, 4608, Some(BadReason::MisdirectTarget)));
+    }
+
+    #[test]
+    fn misdirect_marks_follow_their_op_through_sync_discard_and_crash() {
+        // sync thành công: dấu thành bền vững, sống qua crash
+        let (mut d, f) = eng_disk();
+        d.write_misdirected(f, 1024, 0, &[7; 512], W);
+        let m = d.next_seq();
+        d.flush(f, m);
+        d.crash(|_, _| false, |_| false);
+        assert_eq!(sectors(&d, f).len(), 2);
+        // sync lỗi: write mất, dấu mất theo
+        let (mut d, f) = eng_disk();
+        d.write_misdirected(f, 1024, 0, &[7; 512], W);
+        let m = d.next_seq();
+        d.discard(f, m);
+        assert!(sectors(&d, f).is_empty());
+        // crash làm mất write: không hỏng gì (lost write hợp lệ trước sync)
+        let (mut d, f) = eng_disk();
+        d.write_misdirected(f, 1024, 0, &[7; 512], W);
+        d.crash(|_, _| false, |_| false);
+        assert!(sectors(&d, f).is_empty());
+        // crash giữ write: dấu thành bền vững
+        let (mut d, f) = eng_disk();
+        d.write_misdirected(f, 1024, 0, &[7; 512], W);
+        d.crash(|_, _| true, |_| false);
+        assert_eq!(sectors(&d, f).len(), 2);
+        assert_eq!(rd(&d, f, 0, 512), (512, vec![7; 512]));
+    }
+
+    #[test]
+    fn lse_is_hit_by_overlapping_reads_until_a_full_sector_overwrite() {
+        let (mut d, f) = eng_disk();
+        d.mark_lse(f, 3);
+        assert!(!d.lse_hit(f, 0, 1536));
+        assert!(d.lse_hit(f, 1536, 1));
+        assert!(d.lse_hit(f, 1000, 600));
+        assert!(!d.lse_hit(f, 2048, 2048));
+        assert!(!d.lse_hit(f, 5000, 10), "ngoài file");
+        d.write(f, 1536, &[1; 100], W); // một phần
+        assert!(d.lse_hit(f, 1536, 1));
+        d.write(f, 1536, &[1; 512], W); // trọn sector
+        assert!(!d.lse_hit(f, 1536, 512));
+        d.crash(|_, _| false, |_| false); // write mất: LSE (đã ở ảnh bền vững) quay lại
+        assert!(d.lse_hit(f, 1536, 512));
+        d.crash(|_, _| false, |_| false);
+        assert!(d.lse_hit(f, 1536, 512), "LSE sống qua mọi crash");
+    }
+
+    #[test]
+    fn quota_limits_only_scoped_files_and_only_growth() {
+        let (mut d, f) = eng_disk();
+        let g = d.open("log-a", true).unwrap();
+        d.write(g, 0, &[1; 1000], W);
+        assert_eq!(d.scoped_used(), 4096);
+        d.set_quota(Some(4096 + 100));
+        assert!(d.fits(f, 4096), "không nối dài");
+        assert!(d.fits(f, 4196));
+        assert!(!d.fits(f, 4197));
+        assert!(d.fits(g, 1 << 30), "ngoài phạm vi");
+        assert!(d.fits(f, 10), "thu nhỏ");
+        d.set_quota(None);
+        assert!(d.fits(f, 1 << 30));
     }
 }

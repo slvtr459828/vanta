@@ -4,7 +4,7 @@
 use vanta_io::MachineId;
 
 use crate::exec::ProcessId;
-use crate::time::Duration;
+use crate::time::{Duration, Instant};
 
 pub const PPM: u64 = 1_000_000;
 
@@ -92,6 +92,14 @@ pub struct FaultConfig {
     // ---- fault đĩa trong phạm vi (M3a, thêm ở CUỐI: không đổi digest khi tắt)
     /// Chỉ file có tên bắt đầu bằng chuỗi này bị fault đĩa mới và được ghi vào sổ fault. Rỗng = không file nào.
     pub disk_fault_prefix: &'static str,
+    /// Tại mỗi lần crash máy, xác suất mỗi file trong phạm vi có dữ liệu bền vững bị một sector ngẫu nhiên thành lỗi sector
+    /// tiềm ẩn (LSE): `read_at` chạm sector đó trả `Err(Io(EIO))`; ghi đè trọn sector thì hết. Không có LSE tự phát lúc chạy.
+    pub lse_ppm: u32,
+    /// Xác suất mỗi write vào file trong phạm vi đáp xuống offset khác trong cùng file (chỗ đích giữ dữ liệu cũ).
+    pub misdirect_ppm: u32,
+    /// Chu kỳ trung bình `Driver` làm một máy hết chỗ cho file trong phạm vi, và thời gian nó kéo dài (rồi trả lại vô hạn).
+    pub disk_full_every: Duration,
+    pub disk_full_len: Duration,
 }
 
 impl FaultConfig {
@@ -121,6 +129,10 @@ impl FaultConfig {
             az_partition_every: Duration::ZERO,
             az_partition_len: Duration::ZERO,
             disk_fault_prefix: "",
+            lse_ppm: 0,
+            misdirect_ppm: 0,
+            disk_full_every: Duration::ZERO,
+            disk_full_len: Duration::ZERO,
         }
     }
 
@@ -170,9 +182,19 @@ pub struct BadSector {
     pub reason: BadReason,
 }
 
+/// Một khoảng thời gian đĩa của `machine` hết chỗ (`FaultKind::DiskFull`): trong `[start, end)` tổng byte của file trong
+/// phạm vi không được vượt `capacity`; write/set_len làm vượt trả `IoError::NoSpace`. `end = None` = còn đang đầy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskFullSpan {
+    pub machine: MachineId,
+    pub start: Instant,
+    pub end: Option<Instant>,
+    pub capacity: u64,
+}
+
 // ---------------------------------------------------------------- bộ đếm
 
-pub const FAULT_KINDS: usize = 18;
+pub const FAULT_KINDS: usize = 21;
 
 /// Loại sự kiện fault, để đếm coverage. Một dòng của bảng M0 trong `docs/fault-model.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +231,12 @@ pub enum FaultKind {
     AzLoss,
     /// Partition giữa hai AZ (`sim::partition` với hai `Domain::Az`).
     AzPartition,
+    /// Một sector của file trong phạm vi thành lỗi sector tiềm ẩn lúc crash máy (đọc trả `EIO`).
+    Lse,
+    /// Một write đáp xuống offset khác trong cùng file.
+    MisdirectedWrite,
+    /// Đĩa của một máy hết chỗ cho file trong phạm vi (đầu mỗi khoảng đầy).
+    DiskFull,
 }
 
 impl FaultKind {
@@ -231,6 +259,9 @@ impl FaultKind {
         FaultKind::Rechunk,
         FaultKind::AzLoss,
         FaultKind::AzPartition,
+        FaultKind::Lse,
+        FaultKind::MisdirectedWrite,
+        FaultKind::DiskFull,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -252,6 +283,9 @@ impl FaultKind {
             FaultKind::Rechunk => "rechunk",
             FaultKind::AzLoss => "az_loss",
             FaultKind::AzPartition => "az_partition",
+            FaultKind::Lse => "lse",
+            FaultKind::MisdirectedWrite => "misdirected_write",
+            FaultKind::DiskFull => "disk_full",
         }
     }
 }

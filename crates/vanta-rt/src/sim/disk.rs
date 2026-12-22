@@ -83,9 +83,13 @@ impl File {
             alive(e)?;
             let who = e.caller();
             e.event(TAG_DISK_META, 10, len);
-            e.bk().borrow_mut().machines[self.machine.0 as usize]
-                .disk
-                .set_len(self.id, len, who);
+            let mut w = e.bk().borrow_mut();
+            let disk = &mut w.machines[self.machine.0 as usize].disk;
+            if !disk.fits(self.id, len) {
+                e.event(TAG_DISK_META, 11, len);
+                return Err(IoError::NoSpace);
+            }
+            disk.set_len(self.id, len, who);
             Ok(())
         })
     }
@@ -197,17 +201,36 @@ pub(crate) fn complete(e: &Executor, id: u64) {
         } else {
             match io {
                 DiskIo::Read { off } => {
-                    let n = m.disk.read(file, off, &mut buf);
-                    e.event_bytes(TAG_DISK_DONE, off, &buf[..n]);
-                    Ok(n)
+                    if m.disk.lse_hit(file, off, buf.len() as u64) {
+                        // Lỗi sector tiềm ẩn: không trả byte nào.
+                        e.event(TAG_DISK_DONE, off, u64::from(EIO.unsigned_abs()) << 32);
+                        Err(IoError::Io(EIO))
+                    } else {
+                        let n = m.disk.read(file, off, &mut buf);
+                        e.event_bytes(TAG_DISK_DONE, off, &buf[..n]);
+                        Ok(n)
+                    }
                 }
                 DiskIo::Write { off } => {
                     if f.enabled && e.incarnation(who.0) != who.1 {
                         faults::fault(e, FaultKind::ZombieWrite, u64::from(who.0.as_u32()), off);
                     }
-                    m.disk.write(file, off, &buf, who);
-                    e.event(TAG_DISK_DONE, off, buf.len() as u64);
-                    Ok(buf.len())
+                    let len = buf.len() as u64;
+                    if !m.disk.fits(file, off + len) {
+                        // Đĩa đầy: từ chối đồng bộ, không byte nào được ghi.
+                        e.event(TAG_DISK_DONE, off, u64::MAX - len);
+                        Err(IoError::NoSpace)
+                    } else {
+                        match faults::misdirect_target(e, &f, &m.disk, file, off, len) {
+                            Some(to) => {
+                                m.disk.write_misdirected(file, off, to, &buf, who);
+                                faults::fault(e, FaultKind::MisdirectedWrite, off, to);
+                            }
+                            None => m.disk.write(file, off, &buf, who),
+                        }
+                        e.event(TAG_DISK_DONE, off, len);
+                        Ok(buf.len())
+                    }
                 }
                 DiskIo::Sync { upto } => {
                     if f.enabled && faults::roll(e, Stream::Disk, f.sync_error_ppm) {

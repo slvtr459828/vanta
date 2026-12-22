@@ -5,8 +5,8 @@ use vanta_io::MachineId;
 
 use crate::exec::{Dead, ProcessId};
 pub use crate::simtypes::{
-    AzId, BadReason, BadSector, Cut, Domain, FAULT_KINDS, FaultConfig, FaultCounts, FaultEvent,
-    FaultKind, PPM, Targets,
+    AzId, BadReason, BadSector, Cut, DiskFullSpan, Domain, FAULT_KINDS, FaultConfig, FaultCounts,
+    FaultEvent, FaultKind, PPM, Targets,
 };
 
 fn needs_sim() -> ! {
@@ -51,6 +51,9 @@ pub fn fault_counts() -> FaultCounts {
 }
 /// Sổ fault: bản không-sim luôn rỗng (không có đĩa sim nào để hỏng), nên oracle gọi vô hại ở build thường.
 pub fn disk_bad_sectors(_machine: MachineId, _path: &str) -> Vec<BadSector> {
+    Vec::new()
+}
+pub fn disk_full_log(_machine: MachineId) -> Vec<DiskFullSpan> {
     Vec::new()
 }
 pub fn disk_damaged(_machine: MachineId, _path: &str, _a: u64, _b: u64) -> bool {

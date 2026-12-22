@@ -10,10 +10,14 @@
 //! Chỉ số nguyên: xác suất là phần triệu (`*_ppm`), trễ đuôi dài lấy bằng bảng tra fixed-point `TAIL_Q8`.
 use vanta_io::MachineId;
 
+use super::store::{Disk, FileId};
+
 use super::{crash_machine, crash_process, heal, link_between, partition};
 use crate::Stream;
 use crate::exec::{Dead, Executor, cur, process_alive, sleep, with_rng};
-use crate::simtypes::{Cut, Domain, FaultConfig, FaultEvent, FaultKind, PPM, Targets};
+use crate::simtypes::{
+    Cut, DiskFullSpan, Domain, FaultConfig, FaultEvent, FaultKind, PPM, Targets,
+};
 use crate::time::{Duration, Instant};
 
 use super::store::{DirOp, PendingOp};
@@ -178,6 +182,111 @@ pub(crate) fn flip_at_rest(e: &Executor, f: &FaultConfig, disk: &mut super::stor
     }
 }
 
+/// Lỗi sector tiềm ẩn: sau crash, mỗi file trong phạm vi có dữ liệu bền vững bị một sector ngẫu nhiên thành LSE với xác
+/// suất `lse_ppm`. Không có LSE tự phát lúc máy đang chạy.
+pub(crate) fn lse_at_rest(e: &Executor, f: &FaultConfig, disk: &mut Disk) {
+    if f.lse_ppm == 0 {
+        return;
+    }
+    let unit = disk.unit() as u64;
+    for file in 0..disk.file_count() {
+        let len = disk.durable_len(file);
+        if len == 0 || !disk.in_scope(file) || !roll(e, Stream::Disk, f.lse_ppm) {
+            continue;
+        }
+        let sector = e.with_rng(Stream::Disk, |r| r.below(len.div_ceil(unit)));
+        disk.mark_lse(file, sector);
+        fault(e, FaultKind::Lse, file as u64, sector);
+    }
+}
+
+/// Write chuyển hướng: với xác suất `misdirect_ppm`, write vào file trong phạm vi đáp xuống offset khác trong `[0, len)`
+/// của cùng file. Write có độ dài là bội của 4096 và offset căn 4096 thì đích cũng căn 4096 (để lọt vào chỗ của một page);
+/// write khác thì đích căn sector. Trả offset đích, hoặc `None` (không chọn, hoặc không có chỗ nào khác để đáp).
+pub(crate) fn misdirect_target(
+    e: &Executor,
+    f: &FaultConfig,
+    disk: &Disk,
+    file: FileId,
+    off: u64,
+    len: u64,
+) -> Option<u64> {
+    const PAGE: u64 = 4096;
+    if !f.enabled
+        || f.misdirect_ppm == 0
+        || !disk.in_scope(file)
+        || !roll(e, Stream::Disk, f.misdirect_ppm)
+    {
+        return None;
+    }
+    let (unit, file_len) = (disk.unit() as u64, disk.len(file));
+    if len == 0 || len > file_len {
+        return None;
+    }
+    let align = if len.is_multiple_of(PAGE) && off.is_multiple_of(PAGE) && PAGE.is_multiple_of(unit)
+    {
+        PAGE
+    } else {
+        unit
+    };
+    let slots = (file_len - len) / align + 1;
+    // Loại chỗ đúng (nếu nó là một ô hợp lệ) ra khỏi các ô chọn được.
+    let own = (off.is_multiple_of(align) && off / align < slots).then_some(off / align);
+    let choices = slots - u64::from(own.is_some());
+    if choices == 0 {
+        return None;
+    }
+    let j = e.with_rng(Stream::Disk, |r| r.below(choices));
+    Some((j + u64::from(own.is_some_and(|o| j >= o))) * align)
+}
+
+// ---------------------------------------------------------------- đĩa đầy
+
+/// Số byte ngẫu nhiên tối đa cộng thêm vào mức đang dùng khi đĩa bắt đầu đầy: đủ nhỏ để write kế tiếp thường bị từ chối.
+const FULL_SLACK_MAX: u64 = 16 * 1024;
+
+/// Đĩa của `m` bắt đầu đầy: file trong phạm vi chỉ được dùng thêm `extra` byte so với bây giờ. `false` nếu đã đang đầy.
+fn disk_full_begin(m: MachineId, extra: u64) -> bool {
+    cur(|e| {
+        let now = e.now_global();
+        let mut w = e.bk().borrow_mut();
+        let w = &mut *w;
+        let disk = &mut w.machines[m.0 as usize].disk;
+        if disk.quota().is_some() {
+            return false;
+        }
+        let capacity = disk.scoped_used() + extra;
+        disk.set_quota(Some(capacity));
+        w.disk_full_log.push(DiskFullSpan {
+            machine: m,
+            start: now,
+            end: None,
+            capacity,
+        });
+        fault(e, FaultKind::DiskFull, u64::from(m.0), capacity);
+        true
+    })
+}
+
+/// Đĩa của `m` hết đầy: hạn mức bỏ, khoảng đầy cuối cùng của nó khép lại.
+fn disk_full_end(m: MachineId) {
+    cur(|e| {
+        let now = e.now_global();
+        let mut w = e.bk().borrow_mut();
+        let w = &mut *w;
+        w.machines[m.0 as usize].disk.set_quota(None);
+        if let Some(span) = w
+            .disk_full_log
+            .iter_mut()
+            .rev()
+            .find(|s| s.machine == m && s.end.is_none())
+        {
+            span.end = Some(now);
+        }
+        e.event(TAG_FAULT, 0xDF, u64::from(m.0));
+    });
+}
+
 // ---------------------------------------------------------------- buggify
 
 /// Điểm `buggify!()` ở `(file, line, col)`. Luôn `false` khi fault tắt hoặc ngoài executor (không rút gì, không
@@ -225,6 +334,8 @@ enum Src {
     CrashMachine,
     CrashProcess,
     Partition,
+    DiskFull,
+    DiskFullEnd,
 }
 
 /// Xếp lịch crash/partition/heal theo thời gian ảo, rút từ `Stream::Fault` (chỉ driver rút ở đó). Chạy trong
@@ -235,7 +346,10 @@ pub struct Driver {
     crash_m: Option<Instant>,
     crash_p: Option<Instant>,
     part: Option<Instant>,
+    full: Option<Instant>,
     heals: Vec<(Instant, MachineId, MachineId)>,
+    /// Các máy đang hết chỗ và lúc hết đầy.
+    fulls: Vec<(Instant, MachineId)>,
 }
 
 fn now_global() -> Instant {
@@ -248,6 +362,14 @@ fn every(d: Duration) -> Duration {
 
 fn schedule(f: &FaultConfig, d: Duration) -> Option<Instant> {
     (f.enabled && d.as_nanos() > 0).then(|| now_global() + every(d))
+}
+
+/// Lịch đĩa đầy: cần phạm vi (tiền tố) khác rỗng và thời gian đầy khác 0, nếu không không có file nào để làm đầy.
+fn schedule_full(f: &FaultConfig) -> Option<Instant> {
+    if f.disk_fault_prefix.is_empty() || f.disk_full_len.as_nanos() == 0 {
+        return None;
+    }
+    schedule(f, f.disk_full_every)
 }
 
 fn pick<T: Copy>(v: &[T]) -> Option<T> {
@@ -268,7 +390,9 @@ impl Driver {
             crash_m: schedule(&f, f.crash_machine_every),
             crash_p: schedule(&f, f.crash_process_every),
             part: schedule(&f, f.partition_every),
+            full: schedule_full(&f),
             heals: Vec::new(),
+            fulls: Vec::new(),
             f,
             t,
         }
@@ -280,7 +404,11 @@ impl Driver {
         self.crash_m = None;
         self.crash_p = None;
         self.part = None;
+        self.full = None;
         self.f.enabled = false;
+        for (_, m) in self.fulls.drain(..) {
+            disk_full_end(m); // giai đoạn lỗi đã kết thúc: đĩa có chỗ lại ngay
+        }
     }
 
     /// Số partition đang chờ heal tự động.
@@ -290,10 +418,16 @@ impl Driver {
 
     fn earliest(&self) -> Option<(Src, Instant)> {
         let mut best = self.heals.iter().map(|h| h.0).min().map(|t| (Src::Heal, t));
+        if let Some(t) = self.fulls.iter().map(|x| x.0).min()
+            && best.is_none_or(|(_, b)| t < b)
+        {
+            best = Some((Src::DiskFullEnd, t));
+        }
         for (s, t) in [
             (Src::CrashMachine, self.crash_m),
             (Src::CrashProcess, self.crash_p),
             (Src::Partition, self.part),
+            (Src::DiskFull, self.full),
         ] {
             if let Some(t) = t
                 && best.is_none_or(|(_, b)| t < b)
@@ -334,6 +468,33 @@ impl Driver {
                 let (_, a, b) = self.heals.remove(i);
                 heal(Domain::Machine(a), Domain::Machine(b))?;
                 Ok(Some(FaultEvent::Heal { a, b }))
+            }
+            Src::DiskFullEnd => {
+                let i = self
+                    .fulls
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, x)| x.0)
+                    .map(|(i, _)| i)
+                    .expect("earliest() saw a disk-full end");
+                disk_full_end(self.fulls.remove(i).1);
+                Ok(None) // `Driver` tự phục hồi: harness không có gì để làm
+            }
+            Src::DiskFull => {
+                self.full = schedule_full(&self.f);
+                let Some(m) = pick(&self.t.machines) else {
+                    return Ok(None);
+                };
+                if !cur(|e| e.bk().borrow().machine_up(m)) || self.fulls.iter().any(|x| x.1 == m) {
+                    return Ok(None);
+                }
+                let extra = with_rng(Stream::Fault, |r| r.below(FULL_SLACK_MAX + 1));
+                if disk_full_begin(m, extra) {
+                    let len = self.f.disk_full_len.as_nanos().max(1);
+                    self.fulls
+                        .push((now_global() + Duration::from_nanos(len), m));
+                }
+                Ok(None)
             }
             Src::CrashMachine => {
                 self.crash_m = schedule(&self.f, self.f.crash_machine_every);

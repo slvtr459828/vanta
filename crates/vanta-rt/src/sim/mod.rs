@@ -27,8 +27,8 @@ pub mod net;
 mod store;
 
 pub use crate::simtypes::{
-    AzId, BadReason, BadSector, Cut, Domain, FAULT_KINDS, FaultConfig, FaultCounts, FaultEvent,
-    FaultKind, PPM, Targets,
+    AzId, BadReason, BadSector, Cut, DiskFullSpan, Domain, FAULT_KINDS, FaultConfig, FaultCounts,
+    FaultEvent, FaultKind, PPM, Targets,
 };
 pub use disk::File;
 pub use faults::Driver;
@@ -208,6 +208,8 @@ pub struct World {
     next_op: u64,
     pub(crate) net: net::Net,
     pub(crate) faults: FaultConfig,
+    /// Các khoảng đĩa đầy (`FaultKind::DiskFull`) theo thứ tự bắt đầu.
+    pub(crate) disk_full_log: Vec<DiskFullSpan>,
 }
 
 impl World {
@@ -226,6 +228,7 @@ impl World {
             next_op: 0,
             net: net::Net::default(),
             faults: FaultConfig::none(),
+            disk_full_log: Vec::new(),
         }
     }
 
@@ -452,6 +455,7 @@ fn crash_machines(ms: &[MachineId]) -> Result<(), Dead> {
                 );
                 data.finish();
                 faults::flip_at_rest(e, &f, &mut mach.disk);
+                faults::lse_at_rest(e, &f, &mut mach.disk);
             } else {
                 // Không fault: không mảnh pending nào sống (tất định, không rút gì).
                 mach.disk.crash(|_, _| false, |_| false);
@@ -591,6 +595,20 @@ pub fn disk_bad_sectors(machine: MachineId, path: &str) -> Vec<BadSector> {
 /// tầng E: engine báo `Corrupt` cho vùng này có chính đáng không.
 pub fn disk_damaged(machine: MachineId, path: &str, a: u64, b: u64) -> bool {
     cur(|e| e.bk().borrow().damaged(machine, path, a, b))
+}
+
+/// Các khoảng đĩa của `machine` hết chỗ (`FaultKind::DiskFull`) tới lúc này, theo thứ tự bắt đầu. Oracle dùng nó để biết
+/// `NoSpace` ở thời điểm `t` có chính đáng không.
+pub fn disk_full_log(machine: MachineId) -> Vec<DiskFullSpan> {
+    cur(|e| {
+        e.bk()
+            .borrow()
+            .disk_full_log
+            .iter()
+            .filter(|s| s.machine == machine)
+            .copied()
+            .collect()
+    })
 }
 
 #[cfg(test)]

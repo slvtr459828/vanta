@@ -1277,7 +1277,15 @@ fn every_fault_kind_fires_in_an_integrated_run() {
     }
     for (k, n) in FaultKind::ALL.iter().zip(total) {
         // Hai loại AZ không có Driver: chỉ harness điều khiển (xem `az_loss_*` và `az_partition_*` bên dưới).
-        if matches!(k, FaultKind::AzLoss | FaultKind::AzPartition) {
+        // Fault đĩa của M3a chỉ có với file trong `disk_fault_prefix`: test ở `disk_faults.rs`.
+        if matches!(
+            k,
+            FaultKind::AzLoss
+                | FaultKind::AzPartition
+                | FaultKind::Lse
+                | FaultKind::MisdirectedWrite
+                | FaultKind::DiskFull
+        ) {
             continue;
         }
         assert!(n >= 100, "{}: chỉ {n} lần trong 200 seed", k.name());
