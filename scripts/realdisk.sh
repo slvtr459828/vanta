@@ -83,7 +83,7 @@ for ((s = FIRST; s < FIRST + CYCLES; s++)); do
   done < <(replay-log --log "$L" --replay /dev/null -v |
     awk '/^replaying/ { split($2, a, "@"); match($0, /size [0-9]+/); print a[1], substr($0, RSTART + 5, RLENGTH - 5), ($0 ~ /FUA/), ($0 ~ /FLUSH/), ($0 ~ /MARK/) }')
   # dm-log-writes tự thêm mark cuối khi `dmsetup remove`: chỉ `A` lần đầu của oracle mới có mark `done-<d>` tương ứng.
-  nA=$(grep -c '^A ' "$W/oracle")
+  nA=$(grep -c '^A ' "$W/oracle" || true)  # `grep -c` thoát 1 khi 0 dòng (process chết trước commit đầu)
   marks=("${marks[@]:0:nA}")
   cuts=$( { for i in "${fuas[@]}"; do echo $((i + 1)); done
             echo "$nr"

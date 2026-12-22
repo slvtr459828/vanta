@@ -70,6 +70,8 @@ jobs:
           N: ${{ inputs.cycles || '25' }}
           SHARD: ${{ matrix.shard }}
           VARIANT: ${{ matrix.variant }}
+          # Mutant E5 chỉ lộ ở một phần nhỏ điểm đảo thứ tự: tăng số điểm (job dừng ngay khi bắt được).
+          REORDER: ${{ matrix.variant == 'e5' && '100' || '20' }}
           OUT: ${{ github.workspace }}/realdisk-out
         run: |
           chmod +x crashtest-engine ~/replay-log
