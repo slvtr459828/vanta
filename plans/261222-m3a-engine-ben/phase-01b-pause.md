@@ -8,7 +8,7 @@ timer), `crates/vanta-sim/src/swarm.rs`, `docs/bug-catalog.md:413,456,469-487` (
 `process_crash` còn 5/3000; tắt hết fault 0/3000), trade-off M2a "D12 chưa đo dưới pause".
 
 ## Overview
-- Ưu tiên P2 · Pending · 1w · track riêng trong M3a <!-- Updated: Validation Session 1 - 2026-12-22 -->, không chặn phase 02–03, phải xong trước 04a.
+- Ưu tiên P2 · Done · 1w · track riêng trong M3a <!-- Updated: Validation Session 1 - 2026-12-22 -->, không chặn phase 02–03, phải xong trước 04a.
 - Pause không liên quan tới engine. Nó nằm trong M3a chỉ vì là việc treo từ M2a.
 
 ## Vì sao bỏ P1
@@ -34,7 +34,7 @@ vòng tròn. Bằng chứng thật cho pause là **D12 đo dưới pause**, cộ
 - D12 dưới pause đã đo và ghi lại. Pause có ít nhất một bằng chứng: D12 có p dưới pause cao hơn hẳn khi tắt pause, hoặc
   một bug M2a thật mà pause làm lộ. Nếu không có cái nào thì ghi rõ "pause chưa có bug chứng minh" và báo lại, không bịa
   mutant.
-- 4 `kv-*` sạch ở 10⁵ seed khi bật pause (chạy cùng soak của phase 04a để không tốn thêm một vòng).
+- (Còn mở, chạy cùng 04a) 4 `kv-*` sạch ở 10⁵ seed khi bật pause (chạy cùng soak của phase 04a để không tốn thêm một vòng).
 
 ## KHÔNG làm
 - Mutant P1 hay bất kỳ `sleep` nhân tạo nào để pause có việc làm.

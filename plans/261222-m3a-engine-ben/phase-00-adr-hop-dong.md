@@ -7,7 +7,7 @@ Report mục 2, 4, 7, 14, 16. `docs/adr/0008-versioned-btree-thay-rocksdb.md`, `
 (incarnation trong tên segment).
 
 ## Overview
-- Ưu tiên P1 · Pending · 3d · chỉ sửa tài liệu.
+- Ưu tiên P1 · Done · 3d · chỉ sửa tài liệu.
 - Chốt mọi format và hợp đồng trước khi viết code, để phase 01–04 không phải tự quyết. Golden fixture của phase 02 khoá
   format, nên mọi trường của header page và meta phải đúng ngay từ đây.
 

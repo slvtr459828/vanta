@@ -25,10 +25,10 @@ của người dùng ở đầu report). Đọc thêm: ADR-0008, 0012, 0013 (K1)
 
 | # | Phase | Bước report | Status | Effort | Link |
 |---|---|---|---|---|---|
-| 0 | ADR-0018 (quiesce lúc `open`, meta fallback), sửa ADR-0012/0008, hợp đồng đĩa, catalog dự kiến có p ước | §16.1–2 | Pending | 3d | [phase-00](./phase-00-adr-hop-dong.md) |
-| 1 | Fault đĩa trong sim: sổ fault theo sector, LSE, misdirected, đĩa đầy (tiền tố `eng-`); không cổng riêng | 3a-0 | Pending | 1w | [phase-01](./phase-01-fault-sim.md) |
-| 1b | Pause trong executor; D12 đo dưới pause (track riêng) | 3a-0 | Pending | 1w | [phase-01b](./phase-01b-pause.md) |
-| 2 | `vanta-btree`: pager, page, meta, commit, insert/split/get; workload `btree-engine`; chứng minh fault đĩa | 3a-1 | Pending | 3w | [phase-02](./phase-02-pager-cay.md) |
+| 0 | ADR-0018 (quiesce lúc `open`, meta fallback), sửa ADR-0012/0008, hợp đồng đĩa, catalog dự kiến có p ước | §16.1–2 | Done | 3d | [phase-00](./phase-00-adr-hop-dong.md) |
+| 1 | Fault đĩa trong sim: sổ fault theo sector, LSE, misdirected, đĩa đầy (tiền tố `eng-`); không cổng riêng | 3a-0 | Done | 1w | [phase-01](./phase-01-fault-sim.md) |
+| 1b | Pause trong executor; D12 đo dưới pause (track riêng) | 3a-0 | Done | 1w | [phase-01b](./phase-01b-pause.md) (D12 đo xong; bằng chứng pause = bug client `e3e1c87`; còn "4 `kv-*` sạch 10⁵ khi bật pause" chạy cùng 04a) |
+| 2 | `vanta-btree`: pager, page, meta, commit, insert/split/get; workload `btree-engine`; chứng minh fault đĩa | 3a-1 | Done | 3w | [phase-02](./phase-02-pager-cay.md) |
 | 3 | Xoá, range scan, overflow, cache nhỏ; đo ms/seed tầng E và thời gian `open` | 3a-2 | Pending | 1.5w | [phase-03](./phase-03-cay-day-du.md) |
 | 4a | Storage trên engine: cửa sổ RAM, range-tombstone, flush `D`, `TooOld`, restart từ `D`, `Corrupt`, bộ đếm độ phủ | 3a-3 | Pending | 2.5w | [phase-04a](./phase-04a-storage-tren-engine.md) |
 | 4b | Value tự mô tả, `corrupt_reached_client` | 3a-3 | Pending | 1w | [phase-04b](./phase-04b-value-tu-mo-ta.md) |

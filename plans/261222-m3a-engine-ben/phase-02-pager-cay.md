@@ -7,7 +7,7 @@ một thành phần có biến thể bug theo const generic), `docs/layers.txt`,
 `.github/workflows/determinism.yml:7-10,23`.
 
 ## Overview
-- Ưu tiên P1 · Pending · 3w (2.5w cũ, cộng quiesce lúc `open`, chế độ reuse cao, process crash có zombie).
+- Ưu tiên P1 · Done · 3w (2.5w cũ, cộng quiesce lúc `open`, chế độ reuse cao, process crash có zombie).
 - Crate mới `vanta-btree`, lớp 2, khai báo **phía trên** `vanta-kv` trong `docs/layers.txt` (cùng commit tạo crate).
   Chỉ phụ thuộc `vanta-io` và `vanta-rt`.
 - Phase này đã có đủ cây để catalog E có nghĩa: put (chưa xoá), get, split leaf và branch, nhiều tầng. Xoá, range và

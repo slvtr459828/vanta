@@ -7,7 +7,7 @@ chỉ là bộ đếm/digest; `store.rs:355` `is_flipped` tính theo file), `cra
 `crates/vanta-io/src/lib.rs:85-99` (`IoError`), `crates/vanta-rt-real/src/lib.rs`, `crates/vanta-sim/src/swarm.rs`.
 
 ## Overview
-- Ưu tiên P1 · Pending · 1w.
+- Ưu tiên P1 · Done · 1w.
 - <!-- Red Team: tách pause khỏi phase này - 2026-12-22 --> Chỉ gồm fault đĩa và sổ fault. Pause và D12 nằm ở
   [phase-01b](./phase-01b-pause.md), một track riêng không chặn engine.
 - <!-- Red Team: fault phải có bug chứng minh - 2026-12-22 --> Phase này **không có cổng riêng**. Fault đĩa chưa có người
