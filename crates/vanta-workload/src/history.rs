@@ -60,7 +60,7 @@ pub struct Txn {
 pub struct Recorder {
     txns: RefCell<Vec<Txn>>,
     next_id: Cell<u64>,
-    /// `corrupt_reached_client` (M3a phase 04b): số value nhận được mà mở không ra, và mô tả lần đầu. Không vào digest.
+    /// `corrupt_reached_client` (M3a phase 04b): số transaction bị `Reset` vì value nhận được mở không ra, và mô tả lần đầu. Không vào digest.
     corrupt: RefCell<(u64, Option<String>)>,
 }
 

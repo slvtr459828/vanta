@@ -887,7 +887,7 @@ pub struct History {
     pub(crate) expires: u32,
     /// Số đo của recovery (nhãn crash bước 1-8, zombie, crash chủ ý): không vào digest.
     pub(crate) rec: Vec<(&'static str, u64)>,
-    /// `corrupt_reached_client`: số value mở không ra và mô tả lần đầu (không vào digest: bản đúng luôn 0).
+    /// `corrupt_reached_client`: số transaction bị `Reset` vì value mở không ra và mô tả lần đầu (không vào digest: bản đúng luôn 0).
     pub(crate) corrupt: (u64, Option<String>),
 }
 
@@ -1140,7 +1140,9 @@ pub(crate) fn check_kv(
 ) -> Verdict {
     // Trước mọi thứ khác: byte rác tới client là lỗi gốc, kể cả khi heal không xong sau đó.
     if let (n, Some(first)) = &h.corrupt {
-        return Verdict::SafetyViolation(format!("corrupt_reached_client x{n}: {first}"));
+        return Verdict::SafetyViolation(format!(
+            "corrupt_reached_client: {n} transaction(s) reset on a value that does not unseal; first: {first}"
+        ));
     }
     let Some(fin) = &h.fin else {
         if h.valid_stuck {

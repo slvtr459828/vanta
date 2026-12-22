@@ -46,6 +46,8 @@ const COLD_PUT_ONE_IN: u64 = 3;
 const COLD_SCAN_ONE_IN: u64 = 8;
 /// Số key lạnh tối đa một lần scan (đủ cả seed).
 const COLD_SCAN_LIMIT: usize = 1024;
+/// `kv-e1`: cỡ value ghi lạnh (xem `E1`).
+const E1_COLD_VALUE: usize = 300;
 /// Transaction đọc cũ (S4, S6): client 0 và 1 giữ transaction tới tuổi `WINDOW` rồi đọc liên tục thêm `STALE_READS_FOR`, qua một lần flush
 /// của storage, để có đọc ở `rv` thấp hơn `D`. Chỉ khởi động trong `STALE_START_WITHIN` đầu của seed (giữ xong trước pha heal, nếu không
 /// client đó không kịp commit transaction mới cho liveness), xác suất `1/STALE_ONE_IN` mỗi transaction. Đọc dày (`STALE_GAP` nhỏ) vì S6
@@ -95,8 +97,11 @@ pub const S3: u8 = 30;
 pub const S4: u8 = 31;
 pub const S5: u8 = 32;
 pub const S6: u8 = 33;
-/// Mutant engine E1 (M3a phase 04b) trên đường storage: storage chạy `Engine<E1>` (bỏ kiểm crc khi đọc page). Chỉ `corrupt_reached_client` bắt được
-/// byte rác nằm trong value mà cấu trúc page vẫn hợp lệ.
+/// Mutant engine E1 (M3a phase 04b) trên đường storage: storage chạy `Engine<E1>` (bỏ kiểm crc khi đọc page), nên byte rác nằm trong value mà
+/// cấu trúc page vẫn hợp lệ tới tay client. `corrupt_reached_client` (seal của value) là phép kiểm phát hiện sớm, có tên riêng, không cần mô
+/// hình (barrier, preload, `fin = None`) và nhờ `Reset` byte rác không vào history. Witness CŨNG bắt được nếu byte rác vào history.
+/// Để có răng: bit flip chỉ xảy ra lúc crash máy và chỉ ở seed bật fault, nên fixture ép `bitflip_ppm = 1_000_000` và ghi lạnh value 300 B
+/// (bọc 312 B <= `INLINE_MAX`, cell nằm trong lá) để flip rơi vào vùng có dữ liệu thay vì phần trống của trang.
 pub const E1: u8 = 34;
 /// Ablation của M2a phase 06b: đột biến D8 nhưng KHÔNG lịch `LogRot`; chỉ có fault ngẫu nhiên của swarm (crash máy, mất AZ, bit flip).
 pub const D8_RAND: u8 = 27;
@@ -225,7 +230,10 @@ impl<const BUG: u8> Scenario for KvRandom<BUG> {
         }
         if below(COLD_PUT_ONE_IN) == 0 {
             let k = format!("c{:07}", below(COLD)).into_bytes();
-            let value = id.to_be_bytes().to_vec();
+            let mut value = id.to_be_bytes().to_vec();
+            if BUG == E1 {
+                value.resize(E1_COLD_VALUE, 0);
+            }
             t.set(&k, &value);
             rec.op(idx, Op::Set { key: k, value });
             return commit_marked(rec, idx, id, cid, t).await;
@@ -290,7 +298,11 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
     // kéo log + storage đuổi kịp).
     const HEAL_BASE: Duration = Duration::from_millis(500 + vanta_kv::fd::DETECT_MS);
 
-    async fn run(ctx: Ctx) -> History {
+    async fn run(mut ctx: Ctx) -> History {
+        if BUG == E1 {
+            // Chỉ có hiệu lực ở seed có `faults.enabled` (xem `E1`).
+            ctx.faults.bitflip_ppm = 1_000_000;
+        }
         let bugs = BugFlags {
             k4: BUG == K4,
             k5: BUG == K5,
@@ -556,7 +568,11 @@ mod tests {
         };
         let v = KvRandom::<OK>::check(&h);
         assert_eq!(v.kind(), "safety");
-        assert!(v.message().contains("corrupt_reached_client x2"), "{v:?}");
+        assert!(
+            v.message()
+                .contains("corrupt_reached_client: 2 transaction(s)"),
+            "{v:?}"
+        );
         assert!(KvRandom::<OK>::stats(&h).contains(&("corrupt_reached_client", 2)));
     }
 }

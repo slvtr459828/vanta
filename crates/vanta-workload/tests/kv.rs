@@ -199,16 +199,18 @@ fn m2a_mutants_fail_at_their_first_seed_and_repro_is_identical() {
 
 /// Mutant S của storage trên engine (M3a phase 04a): seed fail thấp nhất ở dải đã đo, 300 seed đầu (`docs/bug-catalog.md`). Như `M2A_BUGS`,
 /// bảng KHÔNG quét các seed nhỏ hơn. S3 cần restart sau flush có batch KẾ `D` mang một ghi lạnh, S4 và S6 cần đọc ở `rv` cũ hơn `D`:
-/// `kv-random` có transaction ghi lạnh, scan lạnh và đọc cũ cho các điều kiện đó.
-const S_BUGS: [(&str, u64); 7] = [
-    ("kv-s1", 45),
-    ("kv-s2", 11),
-    ("kv-s3", 63),
-    ("kv-s4", 8),
-    ("kv-s5", 1),
-    ("kv-s6", 132),
-    // Mutant engine E1 trên đường storage (phase 04b, `corrupt_reached_client`): seed đỏ thấp nhất đo được ở dải 0..2000.
-    ("kv-e1", 519),
+/// `kv-random` có transaction ghi lạnh, scan lạnh và đọc cũ cho các điều kiện đó. Cột 3 là prefix của vi phạm (`""` = loại nào cũng được).
+const S_BUGS: [(&str, u64, &str); 7] = [
+    ("kv-s1", 45, ""),
+    ("kv-s2", 11, ""),
+    ("kv-s3", 63, ""),
+    ("kv-s4", 8, ""),
+    ("kv-s5", 1, ""),
+    ("kv-s6", 132, ""),
+    // Mutant engine E1 trên đường storage (phase 04b): seed đỏ thấp nhất của 3000 seed (fixture ép bit flip và ghi lạnh 300 B, xem `E1`).
+    // `corrupt_reached_client` là phép kiểm phát hiện sớm có tên riêng (không cần mô hình, byte rác không vào history); witness cũng bắt được
+    // nếu byte rác vào history, nên cột 3 ghim tên vi phạm để bảng không đỏ vì lý do khác.
+    ("kv-e1", 489, "corrupt_reached_client"),
 ];
 
 #[test]
@@ -216,11 +218,11 @@ fn storage_mutants_fail_at_their_first_seed_and_repro_is_identical() {
     if !SIM_BACKEND {
         return;
     }
-    for (name, seed) in S_BUGS {
+    for (name, seed, prefix) in S_BUGS {
         let a = run(name, seed);
         let b = run(name, seed);
         assert!(
-            matches!(a.verdict, Verdict::SafetyViolation(_)),
+            matches!(&a.verdict, Verdict::SafetyViolation(m) if m.starts_with(prefix)),
             "{name} seed {seed}: verdict {:?}",
             a.verdict
         );
@@ -249,19 +251,4 @@ fn stale_commit_schedule_reaches_the_generation_too_old_path() {
     }
     // 60 seed: ở `SEED_EPOCH` 20 dải 0..30 không còn seed nào chạm (hai hit nằm ở 30..60).
     assert!(total("kv-d11-ctl", 0, 60, "aborted_too_old") > 0);
-}
-
-/// E1 (engine bỏ kiểm crc khi đọc page) chỉ lộ nếu byte rác tới client: phép kiểm value tự mô tả phải là thứ bắt nó, không phải witness
-/// (value rác không còn là chữ số hay marker hợp lệ nhưng witness chỉ so với history; vi phạm phải mang đúng tên).
-#[test]
-fn e1_is_caught_by_corrupt_reached_client() {
-    if !SIM_BACKEND {
-        return;
-    }
-    let r = run("kv-e1", 519);
-    assert!(
-        matches!(&r.verdict, Verdict::SafetyViolation(m) if m.starts_with("corrupt_reached_client")),
-        "{:?}",
-        r.verdict
-    );
 }
