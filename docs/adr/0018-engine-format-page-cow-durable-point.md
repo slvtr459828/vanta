@@ -24,6 +24,8 @@ Engine là một B+tree COW **một version** trên một file `Disk` (crate `va
 - Meta khởi động: sau khi chọn meta và dựng `free`, `open` ghi lại một meta mới với `seq = max(seq đã thấy ở cả hai slot, seq đã chọn) + 1` (cộng thêm 2 khi phải lùi hoặc có slot hỏng), cùng root/`D`, rồi `sync`. Lý do: commit chết giữa chừng đã ghi page dở dang mang `write_gen = seq` của nó; nếu commit kế tiếp dùng lại đúng `seq` đó thì page dở dang lọt qua kiểm E-3 (lost write cùng `write_gen`). Đẩy `seq` qua mọi giá trị đã từng xuất hiện đóng lỗ này.
 - Slot đích của meta khởi động đảo chẵn lẻ nếu `seq%2` trùng slot đang giữ meta được chọn, để không bao giờ ghi đè bản hợp lệ duy nhất.
 
+**E-5c `seq` đã đốt.** Commit hỏng (NoSpace, lỗi write) hoặc bị huỷ sau khi đã phát write để lại page dở dang mang `write_gen = seq` của nó. Commit kế trong cùng process không được dùng lại `seq` đó: nếu write của nó tới page trùng số bị lost write, page dở dang cùng `write_gen` lọt qua kiểm E-3. Engine nhớ `seq` lớn nhất đã phát write và chọn `seq` kế cùng chẵn lẻ (slot meta) nhưng lớn hơn nó. Đi cây có trần `MAX_DEPTH` (32 tầng): vòng con trỏ cho `Corrupt`, không đệ quy vô hạn.
+
 **E-6 Thứ tự commit.** Mọi write COW hoàn tất, `sync`, ghi meta, `sync`, rồi mới nhả page cũ. Chờ N write: `spawn` mỗi write kèm `oneshot`, commit chờ tất cả; không thêm `join_all` vào runtime (hai người dùng chưa tồn tại). `sync` lỗi thì `crash_self` (`disk-contract.md`), không retry. `NoSpace` giữa commit thì **chờ mọi write đã phát của commit đó trả về** rồi mới đưa page vừa cấp về tập trống (write chưa về có thể vẫn đáp xuống page đó).
 
 **E-7 Dùng lại page.** Page cũ chỉ được dùng lại khi đủ hai điều kiện: meta mới đã bền, và không còn vé đọc nào giữ root cũ.

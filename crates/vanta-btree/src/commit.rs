@@ -53,7 +53,12 @@ pub(crate) async fn commit<const B: u32>(
     );
 
     let old = inner.meta.get();
-    let mut plan = Plan::new(old.seq + 1, old.page_count);
+    // `seq` kế phải khác chẵn lẻ với `old.seq` (slot meta) và lớn hơn mọi `seq` đã từng ghi page.
+    let mut seq = old.seq + 1;
+    while seq <= inner.burned.get() {
+        seq += 2;
+    }
+    let mut plan = Plan::new(seq, old.page_count);
     // (1) cây mới trong RAM. Lỗi đọc: trả page đã cấp (chưa write nào bay).
     let root = if edits.is_empty() {
         Child {
@@ -69,6 +74,7 @@ pub(crate) async fn commit<const B: u32>(
             },
             &edits,
             &mut plan,
+            0,
         )
         .await
         {
@@ -82,6 +88,7 @@ pub(crate) async fn commit<const B: u32>(
     };
 
     // (2) phát mọi write rồi chờ TẤT CẢ (kể cả khi một cái lỗi): write chưa về có thể còn đáp xuống page vừa cấp.
+    inner.burned.set(plan.seq);
     let mut waits = Vec::with_capacity(plan.dirty.len());
     for p in &plan.dirty {
         let (buf, off) = (page::encode(p), p.no * PAGE as u64);

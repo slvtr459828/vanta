@@ -92,7 +92,7 @@ impl<const B: u32> Engine<B> {
     /// Đọc `key` ở root đã bền lúc bắt đầu. Chạy chồng được với `commit`.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Value>, EngineError> {
         let (_ticket, mut cur): (Ticket<B>, _) = self.inner.ticket();
-        loop {
+        for _ in 0..=tree::MAX_DEPTH {
             let page = self.inner.read_node(cur.no, cur.wgen).await?;
             match &page.node {
                 page::Node::Leaf(es) => {
@@ -110,6 +110,7 @@ impl<const B: u32> Engine<B> {
                 }
             }
         }
+        Err(EngineError::Corrupt { page: cur.no })
     }
 
     /// Commit một batch (mỗi khoá nhiều nhất một lần) và đặt `D = d`. Hai commit chồng nhau là lỗi lập trình.

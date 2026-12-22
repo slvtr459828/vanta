@@ -39,6 +39,9 @@ pub(crate) struct Inner<const B: u32> {
     /// `seq` của root -> số vé đang giữ nó.
     tickets: RefCell<BTreeMap<u64, u32>>,
     pub committing: Cell<bool>,
+    /// `seq` lớn nhất mà một commit đã bắt đầu ghi page (dù sau đó hỏng, bị huỷ). Commit kế dùng `seq` lớn hơn: page dở dang
+    /// của lần đó mang cùng `write_gen`, nếu dùng lại `seq` thì lost write ở page trùng số lọt qua kiểm E-3.
+    pub burned: Cell<u64>,
 }
 
 /// Vé đọc: giữ root `seq` cho tới khi drop (kể cả future bị huỷ).
@@ -76,6 +79,7 @@ impl<const B: u32> Inner<B> {
             limbo: RefCell::default(),
             tickets: RefCell::default(),
             committing: Cell::new(false),
+            burned: Cell::new(0),
         }
     }
 

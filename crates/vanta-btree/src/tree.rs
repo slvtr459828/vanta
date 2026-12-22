@@ -112,6 +112,10 @@ fn merge(old: &[(Key, Value)], edits: &[Edit<'_>]) -> Vec<(Key, Value)> {
     out
 }
 
+/// Trần số tầng. Cây thật cao vài tầng; vượt trần nghĩa là con trỏ tạo vòng (page tự nhận mình là con của mình), cho
+/// `Corrupt` thay vì đệ quy/lặp vô hạn.
+pub(crate) const MAX_DEPTH: u32 = 32;
+
 type Fut<'a> = Pin<Box<dyn Future<Output = Result<Vec<Piece>, EngineError>> + 'a>>;
 
 /// Áp `edits` (không rỗng) lên node `node`. Trả các mảnh thay thế nó.
@@ -120,8 +124,12 @@ pub(crate) fn apply<'a, const B: u32>(
     node: Child,
     edits: &'a [Edit<'a>],
     plan: &'a mut Plan,
+    depth: u32,
 ) -> Fut<'a> {
     Box::pin(async move {
+        if depth > MAX_DEPTH {
+            return Err(EngineError::Corrupt { page: node.no });
+        }
         let page = inner.read_node(node.no, node.wgen).await?;
         match &page.node {
             Node::Leaf(es) => {
@@ -140,7 +148,7 @@ pub(crate) fn apply<'a, const B: u32>(
                     if mine.is_empty() {
                         nc.push(*kid);
                     } else {
-                        for (j, p) in apply(inner, *kid, mine, plan)
+                        for (j, p) in apply(inner, *kid, mine, plan, depth + 1)
                             .await?
                             .into_iter()
                             .enumerate()
