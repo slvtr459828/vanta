@@ -10,25 +10,30 @@
 //! # Mô hình và oracle
 //! Mỗi commit có `D` riêng (`D = số thứ tự`) và trạng thái đầy đủ `BTreeMap` của nó (`states`). `acked_d` là commit ack cuối,
 //! `issued_d` là commit đang bay (nếu có).
-//! - Sau mỗi `open`: `D` phải là một commit đã phát; `D < acked_d` (lùi) chỉ hợp lệ khi sổ fault của file không rỗng; mọi
-//!   khoá của vũ trụ khoá phải đọc ra ĐÚNG nội dung của `states[D]`.
-//! - `Corrupt{page}` chỉ hợp lệ khi sổ fault báo sector của page đó hỏng (`page < 2`, tức `open` không chọn được meta:
-//!   sổ có bất kỳ sector hỏng nào). Hợp lệ thì dựng lại file (`REBUILD_CAP` lần; quá thì dừng sớm, vẫn xanh).
+//! - Sau mỗi `open`: `D` phải là một commit đã phát; mọi khoá của vũ trụ khoá phải đọc ra ĐÚNG nội dung của `states[D]`.
+//!   `D < acked_d` (lùi) chỉ hợp lệ khi sổ fault có sector hỏng còn sống ở page meta của slot mới hơn hoặc ở một page thuộc
+//!   cây của slot đó.
+//! - `Corrupt{page}` của `get`/`commit` chỉ hợp lệ khi sổ fault báo sector của page đó hỏng. `Corrupt{page}` của `open`
+//!   hợp lệ khi sổ có sector hỏng còn sống ở page meta 0/1 hoặc ở một page thuộc cây của một trong hai slot meta (`open` rơi
+//!   về meta cũ khi root mới hỏng, cây cũ đã bị COW dùng lại nên page nào của nó cũng có thể `Corrupt`), và `page` nằm trong
+//!   các page đó. Tập page cây đọc thô từ file qua `vanta_btree::format`, SAU `open` (xem `Raw`). Hợp lệ thì dựng lại file
+//!   (`REBUILD_CAP` lần; quá thì dừng sớm, vẫn xanh).
 //! - `NoSpace` chỉ hợp lệ khi một khoảng đĩa đầy chồng lên `[bắt đầu thao tác, lúc nhận lỗi]`; commit hỏng không đổi trạng thái.
 //! - Getter chạy chồng với commit: kết quả phải bằng giá trị ở MỘT trạng thái trong `[acked_d lúc bắt đầu, issued_d lúc xong]`.
 //! - Cuối cùng, sau pha lỗi, vài commit sạch rồi crash process lần cuối: lần `open` đó kiểm mọi ack còn nguyên.
 //!
 //! Chế độ (rút theo seed): khoá dài (cây 3-4 tầng), vũ trụ khoá rất nhỏ (dùng lại page dày, `reuse`).
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use vanta_btree::format::{Child, Meta, Node, decode_meta, decode_page};
 use vanta_btree::{Engine, EngineError};
 use vanta_rt::sim::{self, AzId, FaultEvent, Targets, create_machine, spawn_process_on};
 use vanta_rt::sync::oneshot;
 use vanta_rt::{
-    Duration, Instant, MachineId, ProcessId, disk, now, process_alive, restart, sleep, spawn,
-    spawn_in,
+    Duration, File, Instant, IoBuf, MachineId, ProcessId, disk, now, process_alive, restart, sleep,
+    spawn, spawn_in,
 };
 use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, Workload};
 
@@ -127,6 +132,42 @@ impl Mode {
     }
 }
 
+/// Ảnh thô của file đọc qua `vanta_btree::format`, không qua engine: meta của từng slot (nếu giải mã được) và tập page mà
+/// bước đi cây từ root của slot đó chạm tới (gồm cả page làm bước đi dừng: không đọc được, sai `page_no`/`write_gen`).
+#[derive(Default)]
+struct Raw {
+    metas: [Option<Meta>; 2],
+    trees: [BTreeSet<u64>; 2],
+}
+
+/// Đọc nguyên page `no`; `None` khi EIO hoặc file ngắn hơn.
+async fn raw_read(f: &File, no: u64) -> Option<IoBuf> {
+    let (r, buf) = f.read_at(IoBuf::zeroed(PAGE as usize), no * PAGE).await;
+    (r == Ok(PAGE as usize)).then_some(buf)
+}
+
+/// Các page đi từ `root`; chặn vòng bằng tập đã thăm.
+async fn raw_tree(f: &File, root: Child) -> BTreeSet<u64> {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(c) = stack.pop() {
+        if !seen.insert(c.no) {
+            continue;
+        }
+        let Some(buf) = raw_read(f, c.no).await else {
+            continue;
+        };
+        if let Ok(p) = decode_page(&buf, true)
+            && p.no == c.no
+            && p.wgen == c.wgen
+            && let Node::Branch { kids, .. } = p.node
+        {
+            stack.extend(kids);
+        }
+    }
+    seen
+}
+
 #[derive(Clone, Copy)]
 struct Topo {
     m: MachineId,
@@ -150,9 +191,6 @@ struct Shared {
     stop: Cell<bool>,
     crash_stop: Cell<bool>,
     fin: Cell<bool>,
-    /// Sổ fault có sector hỏng nào không, chụp NGAY TRƯỚC `open` (chính `open` ghi meta khởi động nên gỡ dấu sector meta
-    /// khỏi sổ).
-    pre_any: Cell<bool>,
     bad: RefCell<Option<String>>,
     counters: RefCell<BTreeMap<&'static str, u64>>,
 }
@@ -176,7 +214,6 @@ impl Shared {
             stop: Cell::new(false),
             crash_stop: Cell::new(false),
             fin: Cell::new(false),
-            pre_any: Cell::new(false),
             bad: RefCell::new(None),
             counters: RefCell::new(BTreeMap::new()),
         }
@@ -192,21 +229,59 @@ impl Shared {
         self.stop.set(true);
     }
 
-    fn snapshot(&self) {
-        self.pre_any
-            .set(!sim::disk_bad_sectors(self.t.m, PATH).is_empty());
-    }
-
-    /// `Corrupt{page}` của `open` có chính đáng không: có sector hỏng nào đó. `open` rơi về meta cũ khi root của meta mới
-    /// hơn hỏng (một page hỏng bất kỳ của cây mới), mà cây cũ đã bị COW dùng lại (E-7) nên page nào của nó cũng có thể
-    /// `Corrupt`, không nhất thiết là page sổ báo.
-    fn open_damage(&self) -> bool {
-        self.pre_any.get() || !sim::disk_bad_sectors(self.t.m, PATH).is_empty()
-    }
-
     /// `Corrupt{page}` của `get`/`commit` (cây đã qua `open`) có chính đáng không: sector của page đó hỏng theo sổ.
     fn damaged_page(&self, p: u64) -> bool {
         sim::disk_damaged(self.t.m, PATH, p * PAGE, (p + 1) * PAGE)
+    }
+
+    /// Ảnh thô của file ngay sau một `open` (xem `Raw`). `open` không ghi gì (ngoài `sync`; file mới thì không có gì để so) và
+    /// đã quiesce nên không write mồ côi nào còn bay: ảnh và sổ lúc này chính là cái `open` đã thấy.
+    async fn raw(&self) -> Raw {
+        let Ok(f) = disk::open(PATH, false) else {
+            return Raw::default();
+        };
+        let mut raw = Raw::default();
+        for s in 0..2 {
+            raw.metas[s] = match raw_read(&f, s as u64).await {
+                Some(b) => decode_meta(s as u64, &b),
+                None => None,
+            };
+            if let Some(m) = raw.metas[s] {
+                raw.trees[s] = raw_tree(
+                    &f,
+                    Child {
+                        no: m.root,
+                        wgen: m.root_gen,
+                    },
+                )
+                .await;
+            }
+        }
+        raw
+    }
+
+    /// Sổ có sector hỏng còn sống ở page meta 0/1 hoặc ở một page nào đó của một trong hai cây?
+    fn any_damage(&self, raw: &Raw) -> bool {
+        self.damaged_page(0)
+            || self.damaged_page(1)
+            || raw.trees.iter().flatten().any(|&p| self.damaged_page(p))
+    }
+
+    /// `Corrupt{page}` của `open` có chính đáng không.
+    async fn open_corrupt_ok(&self, page: u64) -> bool {
+        let raw = self.raw().await;
+        (page < 2 || raw.trees.iter().any(|t| t.contains(&page))) && self.any_damage(&raw)
+    }
+
+    /// `open` trả `D = d` mà `acked_d > d`: slot của commit đã ack (slot không giữ `d`) phải có meta hoặc một page thuộc cây của
+    /// nó bị hỏng theo sổ.
+    async fn retreat_ok(&self, d: u64) -> bool {
+        let raw = self.raw().await;
+        let Some(kept) = (0..2).find(|&s| raw.metas[s].is_some_and(|m| m.d == d)) else {
+            return self.any_damage(&raw);
+        };
+        let lost = 1 - kept;
+        self.damaged_page(lost as u64) || raw.trees[lost].iter().any(|&p| self.damaged_page(p))
     }
 
     /// Có khoảng đĩa đầy nào chồng lên `[t0, bây giờ]` không?
@@ -241,7 +316,6 @@ async fn engine_task<const B: u32>(sh: Rc<Shared>) {
     // Chờ `Rc<Engine>` của lần mở này; vòng ngoài mở lại khi dựng lại file.
     while !sh.stop.get() {
         let t0 = now();
-        sh.snapshot();
         let e = match Engine::<B>::open(PATH).await {
             Ok(e) => Rc::new(e),
             Err(EngineError::NoSpace) => {
@@ -254,9 +328,9 @@ async fn engine_task<const B: u32>(sh: Rc<Shared>) {
                 continue;
             }
             Err(EngineError::Corrupt { page }) => {
-                if !sh.open_damage() {
+                if !sh.open_corrupt_ok(page).await {
                     sh.fail(format!(
-                        "open: Corrupt{{page {page}}} mà sổ fault không báo hỏng"
+                        "open: Corrupt{{page {page}}} mà sổ fault không báo hỏng meta hay cây của slot nào"
                     ));
                     return;
                 }
@@ -306,11 +380,11 @@ async fn verify_open<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>) -> Verify {
         return Verify::Stop;
     };
     if d < sh.acked_d.get() {
-        if sh.open_damage() {
+        if sh.retreat_ok(d).await {
             sh.count("retreat");
         } else {
             sh.fail(format!(
-                "open: D lùi {d} < {} đã ack mà sổ fault sạch",
+                "open: D lùi {d} < {} đã ack mà sổ fault không báo hỏng meta hay cây của slot mới hơn",
                 sh.acked_d.get()
             ));
             return Verify::Stop;
