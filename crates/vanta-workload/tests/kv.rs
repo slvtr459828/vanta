@@ -194,6 +194,28 @@ fn m2a_mutants_fail_at_their_first_seed_and_repro_is_identical() {
     }
 }
 
+/// Mutant S của storage trên engine (M3a phase 04a): seed fail thấp nhất ở dải đã đo (`docs/bug-catalog.md`). Như `M2A_BUGS`, bảng KHÔNG
+/// quét các seed nhỏ hơn (p thấp: S1/S2 ~ 2-3/10^3). S3, S4 và S6 chưa bị bắt ở 10^3 seed trên `kv-random` (cần đọc ở `rv` cũ hơn
+/// `D` hoặc khoá lạnh được đọc sau khi mất; xem catalog): chưa có dòng ở đây cho tới khi đo 10^4 seed trên GitHub.
+const S_BUGS: [(&str, u64); 3] = [("kv-s1", 426), ("kv-s2", 111), ("kv-s5", 20)];
+
+#[test]
+fn storage_mutants_fail_at_their_first_seed_and_repro_is_identical() {
+    if !SIM_BACKEND {
+        return;
+    }
+    for (name, seed) in S_BUGS {
+        let a = run(name, seed);
+        let b = run(name, seed);
+        assert!(
+            matches!(a.verdict, Verdict::SafetyViolation(_)),
+            "{name} seed {seed}: verdict {:?}",
+            a.verdict
+        );
+        assert_eq!((&a.verdict, a.digest), (&b.verdict, b.digest), "{name}");
+    }
+}
+
 /// Mỗi lịch tường minh có workload đối chứng (cùng lịch, KHÔNG đột biến) phải sạch: bản đúng chịu được chính lịch đó.
 #[test]
 fn explicit_schedules_are_clean_on_the_correct_system() {

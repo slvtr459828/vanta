@@ -20,6 +20,7 @@ use vanta_btree::{Engine, EngineError, OK};
 use vanta_rt::{Duration, Stream, crash_self, disk, sleep, with_rng};
 
 use super::{Backing, PATH, PULL_RETRY, StorageStats, Store};
+use crate::BugFlags;
 use crate::resolver::WINDOW;
 use crate::types::{Key, KeyRange, Value, Version, key_after};
 
@@ -122,6 +123,10 @@ impl<B: Backing> Store<B> {
             }
             tombs.into_iter().collect()
         };
+        // Mutant S2: dọn RAM `<= D'` trước khi `commit` bền.
+        if self.bugs.s2 {
+            self.purge_data(stop);
+        }
         // Cờ còn dựng khi process chết trong `commit`: `open_store` của incarnation sau đếm đó là một crash giữa commit.
         self.stats.committing.set(true);
         let res = self.engine.commit(&batch, stop).await;
@@ -134,6 +139,10 @@ impl<B: Backing> Store<B> {
             }
             Err(EngineError::NoSpace) => {
                 StorageStats::bump(&self.stats.nospace_retry, 1);
+                // Mutant S1: coi như đã bền (đặt `D`, dọn RAM) dù `commit` không xong.
+                if self.bugs.s1 {
+                    self.settle(stop);
+                }
                 Ok(Flushed::NoSpace)
             }
             Err(e) => Err(e),
@@ -146,21 +155,25 @@ impl<B: Backing> Store<B> {
     /// `Store::range`; `get` quyết định xong RAM trước khi `await`), nên không đọc nào còn dựa vào entry `<= d`.
     fn settle(&self, d: Version) {
         self.durable.set(d);
-        let mut data = self.data.borrow_mut();
-        data.retain(|_, vs| {
-            vs.retain(|e| e.0 > d);
-            !vs.is_empty()
-        });
+        self.purge_data(d);
         self.rtombs.borrow_mut().retain(|(t, _)| *t > d);
         let mut batches = self.batches.borrow_mut();
         while batches.front().is_some_and(|v| *v <= d) {
             batches.pop_front();
         }
     }
+
+    /// Bỏ entry RAM `<= d`.
+    fn purge_data(&self, d: Version) {
+        self.data.borrow_mut().retain(|_, vs| {
+            vs.retain(|e| e.0 > d);
+            !vs.is_empty()
+        });
+    }
 }
 
 /// Mở engine tại `PATH` (file mới nếu chưa có). `NoSpace` thì thử lại; `Corrupt`/`Io` thì `fatal`.
-pub(super) async fn open_store(stats: Rc<StorageStats>) -> Rc<Store<Engine<OK>>> {
+pub(super) async fn open_store(stats: Rc<StorageStats>, bugs: BugFlags) -> Rc<Store<Engine<OK>>> {
     loop {
         match Engine::<OK>::open(PATH).await {
             Ok(e) => {
@@ -169,7 +182,7 @@ pub(super) async fn open_store(stats: Rc<StorageStats>) -> Rc<Store<Engine<OK>>>
                     u64::from(stats.committing.replace(false)),
                 );
                 StorageStats::bump(&stats.restart_d, u64::from(e.durable_point() > 0));
-                return Rc::new(Store::new(e, stats));
+                return Rc::new(Store::new(e, stats, bugs));
             }
             Err(EngineError::NoSpace) => sleep(PULL_RETRY).await,
             Err(e) => match fatal(e, &stats).await {},

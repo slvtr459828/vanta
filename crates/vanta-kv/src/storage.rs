@@ -45,6 +45,8 @@ const PULL_BYTES: u32 = 256 * 1024;
 const PULL_RETRY: Duration = Duration::from_millis(10);
 /// File engine trên đĩa của máy storage. Tiền tố `eng-` đưa nó vào phạm vi fault đĩa M3a (`disk_fault_prefix`).
 const PATH: &str = "eng-storage";
+/// Độ dài điểm `await` của mutant S6: vài nhịp flush ngắn (`buggify`), để một flush rơi vào khe.
+const S6_GAP: Duration = Duration::from_millis(40);
 /// Số dòng tối thiểu mỗi lần nạp `engine.range` trong một lượt đọc: lượt nhỏ hơn thì tombstone làm lượt sau lặp lại quá nhiều lần.
 const RANGE_CHUNK: usize = 32;
 /// C1 (đột biến): log im lặng quá ngần này (tip cũ hơn, tính bằng version = µs) thì storage coi là không còn gì phải chờ.
@@ -158,11 +160,14 @@ pub(crate) struct Store<B: Backing> {
     /// `last_version` của log trong reply `pull` gần nhất (C1).
     tip: Cell<Version>,
     stats: Rc<StorageStats>,
+    bugs: BugFlags,
+    /// S3: bỏ batch đầu tiên của lần `Pull` kế tiếp (đặt một lần sau restart có `D > 0`).
+    skip_first: Cell<bool>,
 }
 
 impl<B: Backing> Store<B> {
     /// Storage mới mở trên `engine`: `applied = D`, RAM rỗng; vòng kéo lấy phần `> D` từ log.
-    pub(crate) fn new(engine: B, stats: Rc<StorageStats>) -> Self {
+    pub(crate) fn new(engine: B, stats: Rc<StorageStats>, bugs: BugFlags) -> Self {
         let d = engine.durable_point();
         Store {
             engine,
@@ -175,6 +180,8 @@ impl<B: Backing> Store<B> {
             warm: Cell::new(false),
             tip: Cell::new(0),
             stats,
+            bugs,
+            skip_first: Cell::new(bugs.s3 && d > 0),
         }
     }
 
@@ -209,7 +216,9 @@ impl<B: Backing> Store<B> {
                     }
                     // Key chỉ có trong engine không có entry RAM để đặt tombstone: range-tombstone che chúng khi đọc và được
                     // triển khai thành tombstone theo key lúc flush. Mutant S5: bỏ dòng này (`ClearRange` chỉ che key trong RAM).
-                    self.rtombs.borrow_mut().push((v, r.clone()));
+                    if !self.bugs.s5 {
+                        self.rtombs.borrow_mut().push((v, r.clone()));
+                    }
                 }
                 Mutation::ClearRange(_) => {}
             }
@@ -235,7 +244,7 @@ impl<B: Backing> Store<B> {
     /// Không chờ `applied`: người gọi đã bảo đảm `applied >= rv` (xem đầu file về thứ tự (a) (b) (c)).
     pub(crate) async fn get(&self, key: &[u8], rv: Version) -> Result<Option<Value>, ReadError> {
         // (b) + (c): từ đây tới lúc `engine.get` được poll lần đầu không có `await`.
-        if rv < self.engine.durable_point() {
+        if !self.bugs.s4 && rv < self.engine.durable_point() {
             return Err(ReadError::TooOld);
         }
         let ram = self
@@ -248,6 +257,10 @@ impl<B: Backing> Store<B> {
             None if self.masked(key, rv) => Ok(None),
             None => {
                 StorageStats::bump(&self.stats.engine_reads, 1);
+                // Mutant S6: `await` giữa quyết định phần RAM và lúc `engine.get` lấy vé; flush chen vào làm engine đã ở `D' > rv`.
+                if self.bugs.s6 {
+                    self.s6_gap().await;
+                }
                 Ok(self.engine.get(key).await?)
             }
         }
@@ -264,13 +277,16 @@ impl<B: Backing> Store<B> {
         }
         'restart: loop {
             let d0 = self.engine.durable_point();
-            if rv < d0 {
+            if !self.bugs.s4 && rv < d0 {
                 return Err(ReadError::TooOld);
             }
             let mut out = Vec::new();
             let mut cursor = r.begin.clone();
             loop {
                 let n = (limit - out.len()).max(RANGE_CHUNK);
+                if self.bugs.s6 {
+                    self.s6_gap().await;
+                }
                 let rows = self
                     .engine
                     .range(&KeyRange::new(cursor.clone(), r.end.clone()), n)
@@ -289,6 +305,13 @@ impl<B: Backing> Store<B> {
                     _ => return Ok(out),
                 }
             }
+        }
+    }
+
+    /// Mutant S6: điểm `await` buggify; chỉ được gọi khi cờ bật (bản đúng không có `await` ở đây: xem đầu file về thứ tự (b) (c)).
+    async fn s6_gap(&self) {
+        if vanta_rt::buggify!() {
+            sleep(S6_GAP).await;
         }
     }
 
@@ -450,7 +473,11 @@ fn take_batches<B: Backing>(store: &Store<B>, resp: LogResp) {
         ..
     } = resp
     {
-        for (v, slices) in batches {
+        for (i, (v, slices)) in batches.into_iter().enumerate() {
+            // Mutant S3: sau restart có `D > 0` bỏ batch đầu tiên log giao.
+            if i == 0 && store.skip_first.replace(false) {
+                continue;
+            }
             store.apply(v, &slices);
         }
         store.tip.set(last_version);
@@ -545,7 +572,7 @@ pub async fn run(
         }
     };
     let pulling = async move {
-        let store = flush::open_store(stats).await;
+        let store = flush::open_store(stats, bugs).await;
         let _ = cell.set(Rc::clone(&store));
         let _ = spawn(flush::flush_loop(Rc::clone(&store)));
         pull_loop(store, target, strict).await

@@ -105,6 +105,19 @@ pub struct BugFlags {
     pub d14: bool,
     /// Candidate (D16, liveness): không chờ theo thứ tự, không backoff, tuyển lại ngay khi master mình tuyển chết.
     pub d16: bool,
+    /// Storage (S1): `commit` lỗi `NoSpace` mà vẫn đặt `D` và dọn RAM `<= D'` như đã bền: cửa sổ `(D cũ, D']` mất khỏi cả RAM lẫn engine.
+    pub s1: bool,
+    /// Storage (S2): dọn RAM `<= D'` TRƯỚC khi `commit` bền: đọc trong lúc commit chạy, và mọi lượt sau một `NoSpace`, thiếu phần đã dọn.
+    pub s2: bool,
+    /// Storage (S3): sau restart có `D > 0`, bỏ batch đầu tiên log giao (off-by-one trên điểm kéo: `from` của `Pull` là cận trên mở, nên
+    /// kéo "từ D + 1 batch" làm mất đúng batch kế sau `D`).
+    pub s3: bool,
+    /// Storage (S4): đọc `rv < D` lấy từ engine thay vì trả `TooOld` (đọc thấy giá trị mới hơn `rv`).
+    pub s4: bool,
+    /// Storage (S5): `ClearRange` chỉ che key đang có trong RAM, không ghi range-tombstone cho key chỉ nằm trong engine.
+    pub s5: bool,
+    /// Storage (S6): thêm điểm `await` (buggify) giữa lúc quyết định phần RAM và lúc lấy vé đọc engine, nên một flush chen vào được.
+    pub s6: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition

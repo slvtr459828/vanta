@@ -66,6 +66,13 @@ pub const D10_CTL: u8 = 24;
 pub const D11_CTL: u8 = 25;
 /// Mutant của M2a phase 06a (liveness): candidate không chờ theo thứ tự và không backoff (`fd`), các candidate đè nhau.
 pub const D16: u8 = 26;
+/// Mutant của M3a phase 04a (storage trên engine, `docs/bug-catalog.md` S1..S6): `kv-s1`..`kv-s6`, cờ cùng tên trong `BugFlags`.
+pub const S1: u8 = 28;
+pub const S2: u8 = 29;
+pub const S3: u8 = 30;
+pub const S4: u8 = 31;
+pub const S5: u8 = 32;
+pub const S6: u8 = 33;
 /// Ablation của M2a phase 06b: đột biến D8 nhưng KHÔNG lịch `LogRot`; chỉ có fault ngẫu nhiên của swarm (crash máy, mất AZ, bit flip).
 pub const D8_RAND: u8 = 27;
 
@@ -182,6 +189,12 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         D11_CTL => "kv-d11-ctl",
         D16 => "kv-d16",
         D8_RAND => "kv-d8-rand",
+        S1 => "kv-s1",
+        S2 => "kv-s2",
+        S3 => "kv-s3",
+        S4 => "kv-s4",
+        S5 => "kv-s5",
+        S6 => "kv-s6",
         _ => "kv-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
@@ -214,6 +227,12 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             d11: BUG == D11,
             d14: BUG == D14,
             d16: BUG == D16,
+            s1: BUG == S1,
+            s2: BUG == S2,
+            s3: BUG == S3,
+            s4: BUG == S4,
+            s5: BUG == S5,
+            s6: BUG == S6,
             ..BugFlags::default()
         };
         run_kv::<Self>(ctx, bugs).await

@@ -114,7 +114,11 @@ fn val(s: &str) -> Value {
 }
 
 fn store(fake: &Rc<Fake>) -> Rc<Store<Rc<Fake>>> {
-    Rc::new(Store::new(Rc::clone(fake), Rc::default()))
+    store_with(fake, BugFlags::default())
+}
+
+fn store_with(fake: &Rc<Fake>, bugs: BugFlags) -> Rc<Store<Rc<Fake>>> {
+    Rc::new(Store::new(Rc::clone(fake), Rc::default(), bugs))
 }
 
 /// Một giây giả lập (version = µs). `WINDOW` = 5 s.
@@ -385,7 +389,11 @@ fn deploy_is_split_at_version_boundaries() {
 }
 
 fn aged(fake: &Rc<Fake>) -> Rc<Store<Rc<Fake>>> {
-    let s = store(fake);
+    aged_with(fake, BugFlags::default())
+}
+
+fn aged_with(fake: &Rc<Fake>, bugs: BugFlags) -> Rc<Store<Rc<Fake>>> {
+    let s = store_with(fake, bugs);
     s.apply(SEC, &[vec![Mutation::Set(key(1), val("a"))]]);
     s.apply(
         2 * SEC,
@@ -548,4 +556,117 @@ fn coverage_counters_count_the_hard_to_reach_paths() {
     // `snapshot`: engine_reads, restart_d, crash_in_commit, corrupt_rebuild, nospace_retry, rtomb_deployed.
     assert_eq!(n(&s), [1, 0, 0, 0, 1, 1]);
     assert!(!s.stats.committing.get());
+}
+
+/// S1: `NoSpace` mà vẫn đặt `D` và dọn RAM: giá trị của `(D cũ, D']` mất khỏi cả RAM lẫn engine.
+#[test]
+fn mutant_s1_loses_the_window_after_nospace() {
+    let fake = Rc::new(Fake::default());
+    let s = aged_with(
+        &fake,
+        BugFlags {
+            s1: true,
+            ..BugFlags::default()
+        },
+    );
+    fake.fail.borrow_mut().push_back(EngineError::NoSpace);
+    assert_eq!(block_on(s.flush_once()), Ok(Flushed::NoSpace));
+    assert_eq!(
+        block_on(s.get(&key(2), 8 * SEC)),
+        Ok(None),
+        "đúng là Some(c)"
+    );
+}
+
+/// S2: dọn RAM trước khi `commit` bền: lúc commit còn treo (meta mới đã có hiệu lực) một đọc ở `rv >= D'` vẫn đúng với bản đúng,
+/// nhưng sau `NoSpace` giá trị đã dọn không còn ở đâu.
+#[test]
+fn mutant_s2_purges_ram_before_the_commit_is_durable() {
+    let fake = Rc::new(Fake::default());
+    let s = aged_with(
+        &fake,
+        BugFlags {
+            s2: true,
+            ..BugFlags::default()
+        },
+    );
+    fake.fail.borrow_mut().push_back(EngineError::NoSpace);
+    assert_eq!(block_on(s.flush_once()), Ok(Flushed::NoSpace));
+    assert_eq!(
+        block_on(s.get(&key(2), 8 * SEC)),
+        Ok(None),
+        "đúng là Some(c)"
+    );
+}
+
+/// S3: sau restart có `D > 0` bỏ batch đầu tiên log giao; chỉ một lần.
+#[test]
+fn mutant_s3_skips_the_first_batch_after_restart() {
+    let fake = engine_with(1);
+    fake.d.set(SEC);
+    let s = store_with(
+        &fake,
+        BugFlags {
+            s3: true,
+            ..BugFlags::default()
+        },
+    );
+    let resp = |v| LogResp::Batches {
+        generation: 1,
+        last_version: v,
+        batches: vec![
+            (v - 1, vec![vec![Mutation::Set(key(1), val("x"))]]),
+            (v, vec![vec![Mutation::Set(key(2), val("y"))]]),
+        ],
+    };
+    take_batches(&s, resp(3 * SEC));
+    assert_eq!(s.applied(), 3 * SEC);
+    assert_eq!(
+        block_on(s.get(&key(1), 3 * SEC)),
+        Ok(None),
+        "batch đầu bị bỏ"
+    );
+    assert_eq!(block_on(s.get(&key(2), 3 * SEC)), Ok(Some(val("y"))));
+    take_batches(&s, resp(5 * SEC));
+    assert_eq!(
+        block_on(s.get(&key(1), 5 * SEC)),
+        Ok(Some(val("x"))),
+        "chỉ bỏ một lần"
+    );
+}
+
+/// S4: `rv < D` đọc từ engine thay vì `TooOld`; S5: `ClearRange` không che key chỉ nằm trong engine.
+#[test]
+fn mutants_s4_and_s5_break_too_old_and_range_masking() {
+    let fake = Rc::new(Fake::default());
+    let s = aged_with(
+        &fake,
+        BugFlags {
+            s4: true,
+            ..BugFlags::default()
+        },
+    );
+    assert!(matches!(
+        block_on(s.flush_once()),
+        Ok(Flushed::Committed { .. })
+    ));
+    assert_eq!(
+        block_on(s.get(&key(1), SEC)),
+        Ok(Some(val("b"))),
+        "đúng là TooOld"
+    );
+    let fake = engine_with(5);
+    let s = store_with(
+        &fake,
+        BugFlags {
+            s5: true,
+            ..BugFlags::default()
+        },
+    );
+    s.apply(SEC, &[vec![Mutation::ClearRange(kr(0, 10))]]);
+    assert_eq!(
+        block_on(s.get(&key(3), SEC)),
+        Ok(Some(val("e"))),
+        "đúng là None"
+    );
 }
