@@ -6,7 +6,7 @@
 #   Mỗi chu kỳ (một seed): ext4 mới trên `log-writes`, `crashtest-engine run` ghi engine, bị `kill -9` ở thời điểm ngẫu nhiên,
 #   umount. Rồi replay log ghi lên một đĩa thứ hai tới MỌI mốc FUA cộng $PREFIXES prefix ngẫu nhiên (E5 chỉ lộ giữa hai mốc
 #   flush), mỗi điểm: sao ảnh, mount (ext4 tự phục hồi journal), `crashtest-engine check`. `min_d` của một prefix = số mark
-#   `done-<d>` nằm trọn trong prefix (mark thứ i = `done-i`, vì binary phát mark tuần tự).
+#   `done-<d>` nằm trọn trong prefix (mark thứ i = `done-i`, vì binary phát mark tuần tự; mark cuối do dm-log-writes tự thêm khi remove bị bỏ).
 #   Có `e5`: engine gài mutant E5; thành công khi MỘT điểm kiểm báo FAIL (phép kiểm có răng), thất bại nếu không điểm nào lộ.
 #   Không có `e5`: mọi điểm phải `ok`; FAIL đầu tiên dừng ngay (exit 1), ảnh đĩa hỏng lưu ở $OUT.
 # Cần: replay-log (xfstests) trong PATH, dmsetup, losetup, mkfs.ext4.
@@ -56,6 +56,9 @@ for ((s = FIRST; s < FIRST + CYCLES; s++)); do
   listing=$(replay-log --log "$L" --replay /dev/null -v |
     awk '/^replaying/ { split($2, a, "@"); if ($0 ~ /FUA/) print "F", a[1]; if ($0 ~ /MARK/) print "M", a[1] }')
   mapfile -t marks < <(awk '$1 == "M" { print $2 }' <<<"$listing")
+  # dm-log-writes tự thêm mark cuối khi `dmsetup remove`: chỉ `A` lần đầu của oracle mới có mark `done-<d>` tương ứng.
+  nA=$(grep -c '^A ' "$W/oracle")
+  marks=("${marks[@]:0:nA}")
   cuts=$( { awk '$1 == "F" { print $2 + 1 }' <<<"$listing"
             echo "$nr"
             for ((i = 0; i < PREFIXES; i++)); do echo $((1 + (RANDOM * 32768 + RANDOM) % nr)); done
