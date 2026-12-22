@@ -115,7 +115,7 @@ async fn run<const B: u32>(dir: &str, oracle: &str, seed: u64, mark: Option<&str
 
 async fn check(dir: &str, oracle: &str, min_d: u64) -> Result<u64, String> {
     vanta_rt_real::set_disk_root(std::path::Path::new(dir));
-    let planned: BTreeMap<u64, u64> = std::fs::read_to_string(oracle)
+    let mut planned: BTreeMap<u64, u64> = std::fs::read_to_string(oracle)
         .map_err(|e| format!("oracle: {e}"))?
         .lines()
         .filter_map(|l| {
@@ -127,6 +127,10 @@ async fn check(dir: &str, oracle: &str, min_d: u64) -> Result<u64, String> {
             ))
         })
         .collect();
+    // `D = 0` (chưa commit nào) luôn hợp lệ: process có thể chết trước cả lúc ghi dòng `P 0`.
+    planned
+        .entry(0)
+        .or_insert_with(|| digest(BTreeMap::new().iter()));
     let engine = Engine::<{ OK }>::open(PATH)
         .await
         .map_err(|e| format!("open lỗi: {e:?}"))?;
