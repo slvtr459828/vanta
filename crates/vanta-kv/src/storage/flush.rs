@@ -11,7 +11,7 @@
 //!   đều là một `D` thật; một commit dở nhãn `D'` hay nhãn cũ đều cho phép đọc sai sau crash). Nên khi các range-tombstone triển khai
 //!   được đã quá `DEPLOY_CAP` key thì dừng trước range-tombstone có version lớn hơn kế tiếp và đặt `D'` ngay dưới nó; phần còn lại để lượt flush
 //!   sau. Một range-tombstone đơn lẻ phủ hơn `DEPLOY_CAP` key vẫn triển khai trong MỘT commit (bao bởi số key trong engine).
-//! - **Thứ tự**: chỉ SAU `Ok` của `engine.commit` mới đặt `D = D'` và dọn RAM `<= D'`. `NoSpace` giữ `D` và RAM, nhịp sau thử lại.
+//! - **Thứ tự**: chỉ SAU `Ok` của `engine.commit` mới dọn RAM `<= D'` (`D` của engine đã là `D'`). `NoSpace` giữ `D` và RAM, nhịp sau thử lại.
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::rc::Rc;
@@ -149,12 +149,11 @@ impl<B: Backing> Store<B> {
         }
     }
 
-    /// Sau `Ok` của `commit(.., d)`: đặt `D = d`, dọn RAM `<= d`. Đồng bộ.
+    /// Sau `Ok` của `commit(.., d)`: dọn RAM `<= d` (điểm bền là `engine.durable_point()`, đã là `d`). Đồng bộ.
     ///
     /// Không cần hoãn dọn vì vé đọc: một đọc đang chạy dở khi flush chen vào đã giữ điểm bền cũ và sẽ làm lại hoặc `TooOld` (xem
     /// `Store::range`; `get` quyết định xong RAM trước khi `await`), nên không đọc nào còn dựa vào entry `<= d`.
     fn settle(&self, d: Version) {
-        self.durable.set(d);
         self.purge_data(d);
         self.rtombs.borrow_mut().retain(|(t, _)| *t > d);
         let mut batches = self.batches.borrow_mut();
@@ -217,9 +216,11 @@ pub(super) async fn flush_loop<const E: u32>(store: Rc<Store<Engine<E>>>) {
 /// rỗng và kéo log từ 0 (log còn đủ lịch sử). Mọi lỗi khác chỉ crash (engine tự `crash_self` khi `sync` lỗi; `Io` còn lại là process đã chết).
 pub(super) async fn fatal(e: EngineError, stats: &StorageStats) -> Infallible {
     if matches!(e, EngineError::Corrupt { .. }) {
-        StorageStats::bump(&stats.corrupt_rebuild, 1);
-        let _ = disk::remove(PATH);
-        let _ = disk::sync_dir();
+        // Chỉ đếm một lần dọn lại khi file đã thật sự biến mất và thư mục đã bền. `remove`/`sync_dir` lỗi thì vẫn `crash_self`: lần boot
+        // sau `open` gặp lại `Corrupt` và thử xoá lại (số đếm không bị thổi phồng bởi lần xoá chưa xong).
+        if disk::remove(PATH).is_ok() && disk::sync_dir().is_ok() {
+            StorageStats::bump(&stats.corrupt_rebuild, 1);
+        }
     }
     crash_self(format!("storage engine: {e:?}")).await
 }

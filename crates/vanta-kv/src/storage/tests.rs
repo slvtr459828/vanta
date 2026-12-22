@@ -220,7 +220,7 @@ fn model_run(seeds: u64, nkeys: u64, steps: u64) {
             check_reads(&mut g, &s, &snaps, nkeys, &ctx);
             // Bất biến của witness (d): `D <= applied - WINDOW`.
             assert!(
-                s.durable.get() <= s.applied.get().saturating_sub(WINDOW),
+                s.engine.durable_point() <= s.applied.get().saturating_sub(WINDOW),
                 "{ctx}"
             );
         }
@@ -413,7 +413,7 @@ fn nospace_keeps_d_and_ram_then_retries() {
     let s = aged(&fake);
     fake.fail.borrow_mut().push_back(EngineError::NoSpace);
     assert_eq!(block_on(s.flush_once()), Ok(Flushed::NoSpace));
-    assert_eq!(s.durable.get(), 0);
+    assert_eq!(s.engine.durable_point(), 0);
     assert_eq!(s.data.borrow().len(), 3);
     assert_eq!(s.batches.borrow().len(), 3);
     assert!(fake.map.borrow().is_empty());
@@ -425,7 +425,7 @@ fn nospace_keeps_d_and_ram_then_retries() {
             deployed: 0
         })
     );
-    assert_eq!(s.durable.get(), 2 * SEC);
+    assert_eq!(s.engine.durable_point(), 2 * SEC);
     assert_eq!(
         s.data.borrow().keys().cloned().collect::<Vec<_>>(),
         [key(3)]
@@ -441,10 +441,10 @@ fn nospace_keeps_d_and_ram_then_retries() {
         block_on(s.flush_once()),
         Err(EngineError::Corrupt { page: 3 })
     );
-    assert_eq!(s.durable.get(), 2 * SEC);
+    assert_eq!(s.engine.durable_point(), 2 * SEC);
 }
 
-/// Trong lúc `commit` đang treo sau khi meta mới có hiệu lực (`D` của storage còn cũ, RAM chưa dọn): đọc ở `rv >= D'` đúng,
+/// Trong lúc `commit` đang treo sau khi meta mới có hiệu lực (chỉ `Fake` có khoảng này; RAM chưa dọn): đọc ở `rv >= D'` đúng,
 /// `rv < D'` là `TooOld` (root engine đã là `D'`), và đọc không bao giờ thấy giá trị của `D'` ở `rv` cũ hơn.
 #[test]
 fn reads_during_an_inflight_commit_are_correct_or_too_old() {
@@ -454,7 +454,6 @@ fn reads_during_an_inflight_commit_are_correct_or_too_old() {
     let mut flush = pin!(s.flush_once());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(flush.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(s.durable.get(), 0, "D chưa đặt trước khi commit trả Ok");
     assert_eq!(fake.d.get(), 2 * SEC, "meta mới đã có hiệu lực");
     assert_eq!(block_on(s.get(&key(1), SEC)), Err(ReadError::TooOld));
     assert_eq!(block_on(s.get(&key(1), 2 * SEC)), Ok(Some(val("b"))));
@@ -475,7 +474,7 @@ fn reads_during_an_inflight_commit_are_correct_or_too_old() {
         Poll::Ready(Ok(Flushed::Committed { d, .. })) => assert_eq!(d, 2 * SEC),
         other => panic!("{other:?}"),
     }
-    assert_eq!(s.durable.get(), 2 * SEC);
+    assert_eq!(s.engine.durable_point(), 2 * SEC);
 }
 
 /// Flush chen vào giữa hai lượt nạp của một `range`: root của lượt sau đã khác, nên phải làm lại (hoặc `TooOld`), không trộn hai root.

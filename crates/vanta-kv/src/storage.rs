@@ -9,9 +9,10 @@
 //!   key chỉ có trong engine; `Set` sau `ClearRange` thì sống. `apply` vẫn đồng bộ.
 //! - **Đọc** `get(k, rv)`/`range(r, rv, limit)`: (a) chờ `applied >= rv` tối đa `FUTURE_WAIT`, quá thì `FutureVersion` (V5); (b) `rv`
 //!   thấp hơn điểm bền của engine thì `TooOld`; (c) trong CÙNG MỘT bước đồng bộ (không `await` xen giữa) quyết định phần RAM và
-//!   khởi động lần đọc engine, vì `Engine::{get, range}` lấy vé đọc ở lần poll đầu. Điểm bền dùng ở (b) là
-//!   `engine.durable_point()` chứ không phải `D` của storage: meta mới của `commit` có hiệu lực trước khi `commit` trả `Ok`, nên
-//!   trong khoảng đó root mà vé đọc thấy đã là `D'` trong khi `D` còn cũ. Key không có entry RAM nào `<= rv` thì giá trị là giá trị
+//!   khởi động lần đọc engine, vì `Engine::{get, range}` lấy vé đọc lúc GỌI (đồng bộ, trước khi trả future; hợp đồng của `Engine`, từ `2cbc314`). Điểm bền dùng ở (b) là
+//!   `engine.durable_point()`: đó là điểm bền của chính root mà vé đọc sẽ thấy (storage không giữ bản sao `D` riêng). Khoảng
+//!   "root đã là `D'` mà RAM chưa dọn" không có ở engine hiện tại (`meta.set` và `Ok` của `commit` cùng một lượt poll), chỉ có ở `Fake`
+//!   trong test, nhưng storage không dựa vào điều đó. Key không có entry RAM nào `<= rv` thì giá trị là giá trị
 //!   engine, trừ khi một range-tombstone `T <= rv` phủ nó (RAM không có version nào của key trong `(T, rv]` vì không có entry `<= rv`).
 //! - **Range** trộn RAM tại `rv` với `engine.range` theo từng lượt: tombstone che dòng của engine làm thiếu so với `limit` thì nạp
 //!   tiếp từ key sau dòng cuối. Mỗi lượt là một vé đọc mới, nên sau lượt phải kiểm điểm bền chưa đổi; đổi (một lần flush chen vào,
@@ -145,15 +146,13 @@ impl From<EngineError> for ReadError {
 
 pub(crate) struct Store<B: Backing> {
     engine: B,
-    /// Cửa sổ MVCC trong RAM: mọi entry `> durable`.
+    /// Cửa sổ MVCC trong RAM: mọi entry `> engine.durable_point()` (RAM chỉ dọn sau `Ok` của `commit`).
     data: RefCell<BTreeMap<Key, Versions>>,
-    /// Range-tombstone `(version, range)` chưa triển khai xuống engine (`version > durable`), tăng theo version.
+    /// Range-tombstone `(version, range)` chưa triển khai xuống engine (`version > engine.durable_point()`), tăng theo version.
     rtombs: RefCell<Vec<(Version, KeyRange)>>,
-    /// Version các batch đã áp mà `> durable`, tăng dần: `D'` của flush luôn là version của một batch có thật.
+    /// Version các batch đã áp mà `> engine.durable_point()`, tăng dần: `D'` của flush luôn là version của một batch có thật.
     batches: RefCell<VecDeque<Version>>,
     applied: Cell<Version>,
-    /// `D`: engine đã bền mọi thứ `<= durable`. Chỉ đặt sau khi `engine.commit` trả `Ok`.
-    durable: Cell<Version>,
     advanced: Notify,
     /// Đã kéo log thành công ít nhất một lần (K9, C1).
     warm: Cell<bool>,
@@ -175,7 +174,6 @@ impl<B: Backing> Store<B> {
             rtombs: RefCell::default(),
             batches: RefCell::default(),
             applied: Cell::new(d),
-            durable: Cell::new(d),
             advanced: Notify::default(),
             warm: Cell::new(false),
             tip: Cell::new(0),
@@ -243,7 +241,7 @@ impl<B: Backing> Store<B> {
 
     /// Không chờ `applied`: người gọi đã bảo đảm `applied >= rv` (xem đầu file về thứ tự (a) (b) (c)).
     pub(crate) async fn get(&self, key: &[u8], rv: Version) -> Result<Option<Value>, ReadError> {
-        // (b) + (c): từ đây tới lúc `engine.get` được poll lần đầu không có `await`.
+        // (b) + (c): từ đây tới lúc gọi `engine.get` (lấy vé đồng bộ lúc gọi) không có `await`.
         if !self.bugs.s4 && rv < self.engine.durable_point() {
             return Err(ReadError::TooOld);
         }
@@ -257,7 +255,7 @@ impl<B: Backing> Store<B> {
             None if self.masked(key, rv) => Ok(None),
             None => {
                 StorageStats::bump(&self.stats.engine_reads, 1);
-                // Mutant S6: `await` giữa quyết định phần RAM và lúc `engine.get` lấy vé; flush chen vào làm engine đã ở `D' > rv`.
+                // Mutant S6: `await` giữa quyết định phần RAM và lúc gọi `engine.get` (lấy vé); flush chen vào làm engine đã ở `D' > rv`.
                 if self.bugs.s6 {
                     self.s6_gap().await;
                 }
