@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::rc::Rc;
 
-use vanta_btree::{Engine, EngineError, OK};
+use vanta_btree::{Engine, EngineError};
 use vanta_rt::{Duration, Stream, crash_self, disk, sleep, with_rng};
 
 use super::{Backing, PATH, PULL_RETRY, StorageStats, Store};
@@ -173,9 +173,12 @@ impl<B: Backing> Store<B> {
 }
 
 /// Mở engine tại `PATH` (file mới nếu chưa có). `NoSpace` thì thử lại; `Corrupt`/`Io` thì `fatal`.
-pub(super) async fn open_store(stats: Rc<StorageStats>, bugs: BugFlags) -> Rc<Store<Engine<OK>>> {
+pub(super) async fn open_store<const E: u32>(
+    stats: Rc<StorageStats>,
+    bugs: BugFlags,
+) -> Rc<Store<Engine<E>>> {
     loop {
-        match Engine::<OK>::open(PATH).await {
+        match Engine::<E>::open(PATH).await {
             Ok(e) => {
                 StorageStats::bump(
                     &stats.crash_in_commit,
@@ -191,7 +194,7 @@ pub(super) async fn open_store(stats: Rc<StorageStats>, bugs: BugFlags) -> Rc<St
 }
 
 /// Task flush: mỗi `FLUSH_EVERY`, commit tới khi hết gì để đẩy (nhiều commit nếu bị chia theo `DEPLOY_CAP`).
-pub(super) async fn flush_loop(store: Rc<Store<Engine<OK>>>) {
+pub(super) async fn flush_loop<const E: u32>(store: Rc<Store<Engine<E>>>) {
     loop {
         let every = if vanta_rt::buggify!() {
             FLUSH_FAST_MIN

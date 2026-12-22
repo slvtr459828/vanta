@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::rc::Rc;
 
-use vanta_btree::{Engine, EngineError, OK};
+use vanta_btree::{E1, Engine, EngineError, OK};
 use vanta_rt::sync::{Either, Notify, select2};
 use vanta_rt::{Addr, Duration, Listener, now, sleep, spawn};
 
@@ -76,7 +76,7 @@ pub(crate) trait Backing {
     async fn commit(&self, batch: &[(Key, Option<Value>)], d: Version) -> Result<(), EngineError>;
 }
 
-impl Backing for Engine<OK> {
+impl<const E: u32> Backing for Engine<E> {
     fn durable_point(&self) -> Version {
         Engine::durable_point(self)
     }
@@ -493,7 +493,11 @@ fn take_batches<B: Backing>(store: &Store<B>, resp: LogResp) {
 ///
 /// `target` là gen mới nhất đã biết. Gen lớn hơn gen đang kéo thì thử `Pull` ở đó trước: chỉ khi nhận `Batches` mới chuyển
 /// (gen mới chưa có `Append` đầu thì tiền tố `<= RV` chưa giao; storage không rollback, chỉ tiến theo log đã chịu giao).
-async fn pull_loop(store: Rc<Store<Engine>>, target: Target, strict: bool) -> PullError {
+async fn pull_loop<const E: u32>(
+    store: Rc<Store<Engine<E>>>,
+    target: Target,
+    strict: bool,
+) -> PullError {
     let mut cur: Option<Pulling> = None;
     loop {
         let want = *target.borrow();
@@ -548,7 +552,21 @@ pub async fn run(
     bugs: BugFlags,
     stats: Rc<StorageStats>,
 ) -> Result<(), PullError> {
-    let cell: Rc<OnceCell<Rc<Store<Engine>>>> = Rc::default();
+    // E1 (mutant của engine, bỏ kiểm crc khi đọc page): chọn kiểu engine một lần, đường đúng không có nhánh runtime.
+    if bugs.e1 {
+        run_on::<E1>(listener, source, bugs, stats).await
+    } else {
+        run_on::<OK>(listener, source, bugs, stats).await
+    }
+}
+
+async fn run_on<const E: u32>(
+    listener: Listener,
+    source: Source,
+    bugs: BugFlags,
+    stats: Rc<StorageStats>,
+) -> Result<(), PullError> {
+    let cell: Rc<OnceCell<Rc<Store<Engine<E>>>>> = Rc::default();
     let serving = serve(listener, {
         let cell = Rc::clone(&cell);
         move |q: StReq| {
@@ -572,7 +590,7 @@ pub async fn run(
         }
     };
     let pulling = async move {
-        let store = flush::open_store(stats, bugs).await;
+        let store = flush::open_store::<E>(stats, bugs).await;
         let _ = cell.set(Rc::clone(&store));
         let _ = spawn(flush::flush_loop(Rc::clone(&store)));
         pull_loop(store, target, strict).await
