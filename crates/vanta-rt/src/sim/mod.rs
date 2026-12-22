@@ -27,7 +27,8 @@ pub mod net;
 mod store;
 
 pub use crate::simtypes::{
-    AzId, Cut, Domain, FAULT_KINDS, FaultConfig, FaultCounts, FaultEvent, FaultKind, PPM, Targets,
+    AzId, BadReason, BadSector, Cut, Domain, FAULT_KINDS, FaultConfig, FaultCounts, FaultEvent,
+    FaultKind, PPM, Targets,
 };
 pub use disk::File;
 pub use faults::Driver;
@@ -240,6 +241,16 @@ impl World {
         self.machines[m.0 as usize].disk.is_flipped(path)
     }
 
+    pub(crate) fn bad_sectors(&self, m: MachineId, path: &str) -> Vec<BadSector> {
+        let d = &self.machines[m.0 as usize].disk;
+        d.lookup(path).map_or_else(Vec::new, |f| d.bad_sectors(f))
+    }
+
+    pub(crate) fn damaged(&self, m: MachineId, path: &str, a: u64, b: u64) -> bool {
+        let d = &self.machines[m.0 as usize].disk;
+        d.lookup(path).is_some_and(|f| d.damaged(f, a, b, None))
+    }
+
     pub(crate) fn pending_writers(&self, m: MachineId, path: &str) -> Vec<(ProcessId, u32)> {
         self.machines[m.0 as usize].disk.pending_writers(path)
     }
@@ -346,12 +357,14 @@ pub fn create_machine(az: AzId) -> Result<MachineId, Dead> {
         let mut w = e.bk().borrow_mut();
         assert!(az.0 < w.azs, "unknown az");
         let unit = w.machines[0].disk.unit(); // mọi machine dùng chung đơn vị ghi nguyên tử của `Config`
+        let mut disk = store::Disk::new(unit);
+        disk.set_scope(w.faults.disk_fault_prefix);
         let id = MachineId(u32::try_from(w.machines.len()).expect("machines fit u32"));
         w.machines.push(Machine {
             az,
             up: true,
             epoch: 0,
-            disk: store::Disk::new(unit),
+            disk,
         });
         e.event(TAG_TOPO, 1, u64::from(id.0));
         id
@@ -515,7 +528,13 @@ pub fn heal(a: Domain, b: Domain) -> Result<(), Dead> {
 /// trong digest. Điều khiển tường minh (`crash_*`, `partition`, `heal`) không cần bật.
 pub fn set_faults(f: FaultConfig) -> Result<(), Dead> {
     ctl(|e| {
-        e.bk().borrow_mut().faults = f;
+        {
+            let mut w = e.bk().borrow_mut();
+            w.faults = f;
+            for m in &mut w.machines {
+                m.disk.set_scope(f.disk_fault_prefix);
+            }
+        }
         e.with_ctx(|c| c.digest_faults = f.enabled);
         if f.enabled {
             e.event(TAG_TOPO, 6, 1);
@@ -559,6 +578,19 @@ pub fn disk_pending_writers(machine: MachineId, path: &str) -> Vec<(ProcessId, u
 /// Dữ liệu của file đó (và chỉ file đó) có thể mất hợp lệ: một bản sao, rot không sửa được, chỉ phát hiện được.
 pub fn disk_flipped(machine: MachineId, path: &str) -> bool {
     cur(|e| e.bk().borrow().is_flipped(machine, path))
+}
+
+/// Sổ fault: các sector hỏng còn sống của `path` trên đĩa của `machine` (rỗng nếu file ngoài `disk_fault_prefix`, hoặc
+/// không có tên). Mỗi lý do ghi một dòng riêng; một write phủ trọn sector (còn sống ở trạng thái nhìn thấy) gỡ dòng đó.
+/// Sổ chỉ quan sát, không rút số ngẫu nhiên: bật/tắt nó không đổi digest.
+pub fn disk_bad_sectors(machine: MachineId, path: &str) -> Vec<BadSector> {
+    cur(|e| e.bk().borrow().bad_sectors(machine, path))
+}
+
+/// Sổ fault: byte `[a, b)` của `path` có chạm sector hỏng còn sống nào không (mọi lý do)? Đây là câu hỏi của oracle
+/// tầng E: engine báo `Corrupt` cho vùng này có chính đáng không.
+pub fn disk_damaged(machine: MachineId, path: &str, a: u64, b: u64) -> bool {
+    cur(|e| e.bk().borrow().damaged(machine, path, a, b))
 }
 
 #[cfg(test)]

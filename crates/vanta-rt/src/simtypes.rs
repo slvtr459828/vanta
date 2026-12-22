@@ -88,6 +88,10 @@ pub struct FaultConfig {
     pub az_partition_every: Duration,
     /// Độ dài tối đa một partition AZ (harness rút đều trong `[len/4, len]`).
     pub az_partition_len: Duration,
+
+    // ---- fault đĩa trong phạm vi (M3a, thêm ở CUỐI: không đổi digest khi tắt)
+    /// Chỉ file có tên bắt đầu bằng chuỗi này bị fault đĩa mới và được ghi vào sổ fault. Rỗng = không file nào.
+    pub disk_fault_prefix: &'static str,
 }
 
 impl FaultConfig {
@@ -116,6 +120,7 @@ impl FaultConfig {
             az_loss_every: Duration::ZERO,
             az_partition_every: Duration::ZERO,
             az_partition_len: Duration::ZERO,
+            disk_fault_prefix: "",
         }
     }
 
@@ -138,6 +143,31 @@ impl Default for FaultConfig {
     fn default() -> Self {
         Self::none()
     }
+}
+
+// ---------------------------------------------------------------- sổ fault
+
+/// Vì sao một sector được ghi vào sổ fault (`sim::disk_bad_sectors`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BadReason {
+    /// Bit rot lúc crash máy (`FaultKind::BitFlip`).
+    BitFlip,
+    /// Sector thuộc một write nhiều sector bị xé lúc crash (`FaultKind::TornWrite`): cả extent của write.
+    Torn,
+    /// Lỗi sector tiềm ẩn: đọc trả `EIO`.
+    Lse,
+    /// Nạn nhân của write bị chuyển hướng: giữ dữ liệu của chỗ khác.
+    MisdirectVictim,
+    /// Đích đúng của write bị chuyển hướng: giữ dữ liệu cũ (lost write).
+    MisdirectTarget,
+}
+
+/// Một sector hỏng còn sống của một file. `off` = `sector * unit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadSector {
+    pub sector: u64,
+    pub off: u64,
+    pub reason: BadReason,
 }
 
 // ---------------------------------------------------------------- bộ đếm

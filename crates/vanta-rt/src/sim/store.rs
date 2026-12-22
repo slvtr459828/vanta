@@ -6,11 +6,12 @@
 //! Một write chỉ vào đây khi nó HOÀN TẤT (các write đang bay nằm ở bảng op của backend, chưa ảnh hưởng gì).
 //! Kích thước file là phần tử của danh sách pending như mọi thứ khác (`SetLen`), nên "kích thước chỉ bền vững
 //! sau sync" rơi ra từ cùng một cơ chế với dữ liệu.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use vanta_io::{IoError, IoResult};
 
 use crate::exec::ProcessId;
+use crate::simtypes::{BadReason, BadSector};
 
 pub(crate) type FileId = usize;
 /// `(process, incarnation)` đã phát ra write. Giữ lại để write "zombie" quan sát được (phase 05).
@@ -37,6 +38,17 @@ pub(crate) enum DirOp {
     Remove(String),
 }
 
+/// Một dấu hỏng của sổ fault (`docs/fault-model.md`, "Sổ fault"): sector `sector` (chỉ số theo `unit`) đang giữ dữ liệu
+/// hỏng vì `reason`. `origin` = `seq` của op pending đã đặt dữ liệu đó lên đĩa (misdirect, xé), `0` = đã nằm trong ảnh
+/// bền vững (bit rot, LSE, hoặc op đã sync). Dấu có `origin` mất theo op đó (sync lỗi, crash làm mất write); một write
+/// phủ TRỌN sector với `seq > origin` che dấu (xem `Disk::shadowed`, `shadow`). Sổ chỉ quan sát: không rút số ngẫu nhiên.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Mark {
+    sector: u64,
+    reason: BadReason,
+    origin: u64,
+}
+
 #[derive(Default)]
 struct FileData {
     durable: Vec<u8>,
@@ -49,6 +61,10 @@ struct FileData {
     handles: u32,
     /// Đã giải phóng (không tên nào còn trỏ tới và không handle nào): dữ liệu bỏ, write tới muộn của op đang bay bị bỏ.
     freed: bool,
+    /// Tên bắt đầu bằng `Disk::scope`: chỉ file trong phạm vi bị fault đĩa mới (LSE, misdirect, đầy) và có sổ fault.
+    scoped: bool,
+    /// Sổ fault của file. Rỗng (không cấp phát) khi file ngoài phạm vi.
+    marks: BTreeSet<Mark>,
 }
 
 pub(crate) struct Disk {
@@ -57,6 +73,8 @@ pub(crate) struct Disk {
     dir: BTreeMap<String, FileId>,
     dir_pending: Vec<DirOp>,
     seq: u64,
+    /// `FaultConfig::disk_fault_prefix`: rỗng = không file nào trong phạm vi.
+    scope: &'static str,
 }
 
 /// Áp các op theo thứ tự lên ảnh bền vững. `survives(op, piece)` quyết định từng MẢNH của op sống hay mất:
@@ -65,11 +83,13 @@ pub(crate) struct Disk {
 /// Độ dài cuối = độ dài của `SetLen` sống cuối (hoặc độ dài durable); dữ liệu của write sống nhưng nằm quá độ
 /// dài đó bị cắt (kích thước chỉ bền vững khi chính `SetLen` sống).
 /// `sync` dùng `|_, _| true`; crash máy dùng chính sách mất dữ liệu.
+/// `marks` (`Some` khi file trong phạm vi fault): cập nhật sổ fault theo cùng kết quả sống/mất, không rút gì thêm.
 fn fold_durable(
     durable: &mut Vec<u8>,
     unit: u64,
     ops: &[PendingOp],
     survives: &mut impl FnMut(&PendingOp, usize) -> bool,
+    mut marks: Option<&mut BTreeSet<Mark>>,
 ) {
     let mut len = durable.len();
     for op in ops {
@@ -78,27 +98,95 @@ fn fold_durable(
                 if survives(op, 0) {
                     len = *n as usize;
                     durable.resize(len, 0);
+                    if let Some(m) = marks.as_deref_mut() {
+                        m.retain(|k| !(k.origin < op.seq && k.sector * unit >= *n));
+                    }
                 }
             }
             PendingKind::Write { off, data } => {
                 let end = *off + data.len() as u64;
                 let (mut pos, mut piece) = (*off, 0);
+                let (mut kept, mut lost) = (0u32, 0u32);
                 while pos < end {
                     let stop = ((pos / unit + 1) * unit).min(end);
                     if survives(op, piece) {
+                        kept += 1;
                         if (durable.len() as u64) < stop {
                             durable.resize(stop as usize, 0);
                         }
                         durable[pos as usize..stop as usize]
                             .copy_from_slice(&data[(pos - off) as usize..(stop - off) as usize]);
+                        if let Some(m) = marks.as_deref_mut() {
+                            shadow(m, unit, pos, stop, op.seq);
+                        }
+                    } else {
+                        lost += 1;
+                        if let Some(m) = marks.as_deref_mut() {
+                            // Mảnh mất: sector nạn nhân của misdirect không nhận dữ liệu sai nữa.
+                            let s = pos / unit;
+                            m.retain(|k| {
+                                !(k.origin == op.seq
+                                    && k.reason == BadReason::MisdirectVictim
+                                    && k.sector == s)
+                            });
+                        }
                     }
                     pos = stop;
                     piece += 1;
+                }
+                if let Some(m) = marks.as_deref_mut() {
+                    if kept == 0 {
+                        m.retain(|k| k.origin != op.seq); // write mất hẳn: không hỏng gì
+                    } else if lost > 0 {
+                        mark_range(m, unit, *off, end, BadReason::Torn, op.seq);
+                    }
                 }
             }
         }
     }
     durable.resize(len, 0);
+}
+
+/// Write phủ trọn sector `[pos, stop)` (đúng một sector, căn `unit`) che mọi dấu cũ hơn (`origin < seq`) của sector đó.
+fn shadow(marks: &mut BTreeSet<Mark>, unit: u64, pos: u64, stop: u64, seq: u64) {
+    if !marks.is_empty() && pos.is_multiple_of(unit) && stop - pos == unit {
+        let s = pos / unit;
+        marks.retain(|k| !(k.sector == s && k.origin < seq));
+    }
+}
+
+/// Đánh dấu mọi sector chạm tới bởi `[off, end)`.
+fn mark_range(
+    marks: &mut BTreeSet<Mark>,
+    unit: u64,
+    off: u64,
+    end: u64,
+    reason: BadReason,
+    origin: u64,
+) {
+    for sector in off / unit..=(end - 1) / unit {
+        marks.insert(Mark {
+            sector,
+            reason,
+            origin,
+        });
+    }
+}
+
+/// Dấu có `origin` trong `(0, below)` trở thành dấu của ảnh bền vững (op của chúng đã sync hoặc đã sống qua crash).
+fn promote(marks: &mut BTreeSet<Mark>, below: u64) {
+    if marks.iter().any(|k| k.origin != 0 && k.origin < below) {
+        *marks = std::mem::take(marks)
+            .into_iter()
+            .map(|k| {
+                if k.origin != 0 && k.origin < below {
+                    Mark { origin: 0, ..k }
+                } else {
+                    k
+                }
+            })
+            .collect();
+    }
 }
 
 /// Áp một thay đổi thư mục lên `dir` bền vững. Trả file bị mất tên vì nó (xoá, hoặc bị ghi đè): ứng viên giải phóng.
@@ -122,6 +210,31 @@ impl Disk {
             dir: BTreeMap::new(),
             dir_pending: Vec::new(),
             seq: 0,
+            scope: "",
+        }
+    }
+
+    /// Đặt phạm vi fault đĩa mới (`FaultConfig::disk_fault_prefix`) và tính lại file nào nằm trong đó.
+    pub(crate) fn set_scope(&mut self, prefix: &'static str) {
+        if self.scope == prefix {
+            return;
+        }
+        self.scope = prefix;
+        self.refresh_scope();
+    }
+
+    /// `scoped` của mỗi file = có tên đang nhìn thấy bắt đầu bằng `scope` (rỗng: không file nào).
+    fn refresh_scope(&mut self) {
+        for fd in &mut self.files {
+            fd.scoped = false;
+        }
+        if self.scope.is_empty() {
+            return;
+        }
+        for (name, id) in self.visible_dir() {
+            if name.starts_with(self.scope) {
+                self.files[id].scoped = true;
+            }
         }
     }
 
@@ -153,7 +266,10 @@ impl Disk {
             return Err(IoError::NotFound);
         }
         let id = self.files.len();
-        self.files.push(FileData::default());
+        self.files.push(FileData {
+            scoped: !self.scope.is_empty() && path.starts_with(self.scope),
+            ..FileData::default()
+        });
         self.dir_pending.push(DirOp::Create(path.to_owned(), id));
         Ok(id)
     }
@@ -165,6 +281,9 @@ impl Disk {
         if from != to {
             self.dir_pending
                 .push(DirOp::Rename(from.to_owned(), to.to_owned()));
+            if !self.scope.is_empty() {
+                self.refresh_scope();
+            }
         }
         Ok(())
     }
@@ -252,6 +371,10 @@ impl Disk {
         if end > self.files[f].vis_len {
             self.set_len(f, end, who);
         }
+        self.push_write(f, off, data, who);
+    }
+
+    fn push_write(&mut self, f: FileId, off: u64, data: &[u8], who: Who) -> u64 {
         let seq = self.take_seq();
         self.files[f].pending.push(PendingOp {
             seq,
@@ -261,6 +384,7 @@ impl Disk {
             },
             who,
         });
+        seq
     }
 
     pub(crate) fn set_len(&mut self, f: FileId, n: u64, who: Who) {
@@ -316,7 +440,15 @@ impl Disk {
         let fd = &mut self.files[f];
         let n = fd.pending.partition_point(|o| o.seq < upto);
         let ops: Vec<PendingOp> = fd.pending.drain(..n).collect();
-        fold_durable(&mut fd.durable, unit, &ops, &mut |_, _| true);
+        let track = fd.scoped || !fd.marks.is_empty();
+        fold_durable(
+            &mut fd.durable,
+            unit,
+            &ops,
+            &mut |_, _| true,
+            track.then_some(&mut fd.marks),
+        );
+        promote(&mut fd.marks, upto);
     }
 
     /// `sync` LỖI: mọi op pending có `seq < upto` của file bị MẤT (không bao giờ bền vững, `read` không còn thấy;
@@ -326,6 +458,7 @@ impl Disk {
         let fd = &mut self.files[f];
         let n = fd.pending.partition_point(|o| o.seq < upto);
         fd.pending.drain(..n);
+        fd.marks.retain(|k| k.origin == 0 || k.origin >= upto); // op của dấu đã bị bỏ
         fd.vis_len = fd
             .pending
             .iter()
@@ -347,8 +480,17 @@ impl Disk {
 
     /// Lật một bit của ảnh bền vững (bit rot). `byte < durable_len(f)`, `bit < 8`.
     pub(crate) fn flip_bit(&mut self, f: FileId, byte: u64, bit: u32) {
-        self.files[f].durable[byte as usize] ^= 1u8 << bit;
-        self.files[f].flipped = true;
+        let unit = self.unit;
+        let fd = &mut self.files[f];
+        fd.durable[byte as usize] ^= 1u8 << bit;
+        fd.flipped = true;
+        if fd.scoped {
+            fd.marks.insert(Mark {
+                sector: byte / unit,
+                reason: BadReason::BitFlip,
+                origin: 0,
+            });
+        }
     }
 
     /// File `path` đã từng bị lật bit lúc crash (xem `flip_bit`). Tên không tồn tại: `false`.
@@ -367,7 +509,15 @@ impl Disk {
         let unit = self.unit;
         for fd in &mut self.files {
             let ops = std::mem::take(&mut fd.pending);
-            fold_durable(&mut fd.durable, unit, &ops, &mut data_survives);
+            let track = fd.scoped || !fd.marks.is_empty();
+            fold_durable(
+                &mut fd.durable,
+                unit,
+                &ops,
+                &mut data_survives,
+                track.then_some(&mut fd.marks),
+            );
+            promote(&mut fd.marks, u64::MAX);
             fd.vis_len = fd.durable.len() as u64;
         }
         // File bị mất tên vì thay đổi sống sót, hoặc chưa từng có tên bền vững (`Create` mất): ứng viên giải phóng.
@@ -382,6 +532,51 @@ impl Disk {
         for f in maybe_free {
             self.reap(f);
         }
+        if !self.scope.is_empty() {
+            self.refresh_scope(); // tên bền vững có thể đã đổi
+        }
+    }
+
+    // ---- sổ fault (chỉ quan sát)
+
+    /// Dấu `k` còn hiệu lực trong trạng thái NHÌN THẤY? Không nếu một op pending mới hơn nó phủ trọn sector (write) hoặc
+    /// cắt file tới trước sector (`SetLen`): `read` không còn thấy dữ liệu hỏng.
+    fn shadowed(&self, fd: &FileData, k: &Mark) -> bool {
+        let (lo, hi) = (k.sector * self.unit, (k.sector + 1) * self.unit);
+        fd.pending.iter().any(|op| {
+            op.seq > k.origin
+                && match &op.kind {
+                    PendingKind::SetLen(n) => *n <= lo,
+                    PendingKind::Write { off, data } => {
+                        *off <= lo && *off + data.len() as u64 >= hi
+                    }
+                }
+        })
+    }
+
+    /// Sector hỏng còn sống của file (theo thứ tự sector, rồi lý do).
+    pub(crate) fn bad_sectors(&self, f: FileId) -> Vec<BadSector> {
+        let fd = &self.files[f];
+        fd.marks
+            .iter()
+            .filter(|k| !self.shadowed(fd, k))
+            .map(|k| BadSector {
+                sector: k.sector,
+                off: k.sector * self.unit,
+                reason: k.reason,
+            })
+            .collect()
+    }
+
+    /// Có sector hỏng còn sống nào chạm tới byte `[a, b)` của file không? `reason`: chỉ xét lý do đó (`None` = mọi lý do).
+    pub(crate) fn damaged(&self, f: FileId, a: u64, b: u64, reason: Option<BadReason>) -> bool {
+        let fd = &self.files[f];
+        fd.marks.iter().any(|k| {
+            reason.is_none_or(|r| r == k.reason)
+                && k.sector * self.unit < b
+                && (k.sector + 1) * self.unit > a
+                && !self.shadowed(fd, k)
+        })
     }
 
     /// Ai đã ghi các extent dữ liệu pending của file `path` (theo thứ tự hoàn tất).
@@ -617,5 +812,159 @@ mod tests {
             }
         }
         assert!(d.live_files() <= 3, "live = {}", d.live_files());
+    }
+
+    // ---- sổ fault
+
+    /// File `eng-a` trong phạm vi, 4 sector (unit 512) đã bền vững, bên trong có một bit lật ở sector 1.
+    fn flipped_disk() -> (Disk, FileId) {
+        let mut d = Disk::new(512);
+        d.set_scope("eng-");
+        let f = d.open("eng-a", true).unwrap();
+        d.sync_dir();
+        d.write(f, 0, &[1; 2048], W);
+        let m = d.next_seq();
+        d.flush(f, m);
+        d.flip_bit(f, 600, 3);
+        (d, f)
+    }
+
+    fn sectors(d: &Disk, f: FileId) -> Vec<(u64, BadReason)> {
+        d.bad_sectors(f)
+            .iter()
+            .map(|b| (b.sector, b.reason))
+            .collect()
+    }
+
+    #[test]
+    fn bit_flip_is_recorded_with_its_real_sector() {
+        let (d, f) = flipped_disk();
+        assert_eq!(sectors(&d, f), vec![(1, BadReason::BitFlip)]);
+        assert_eq!(d.bad_sectors(f)[0].off, 512);
+        assert!(d.damaged(f, 512, 513, None));
+        assert!(d.damaged(f, 0, 2048, None));
+        assert!(!d.damaged(f, 0, 512, None));
+        assert!(!d.damaged(f, 1024, 2048, None));
+        assert!(d.damaged(f, 0, 2048, Some(BadReason::BitFlip)));
+        assert!(!d.damaged(f, 0, 2048, Some(BadReason::Lse)));
+    }
+
+    #[test]
+    fn partial_overwrite_keeps_the_mark_full_overwrite_clears_it() {
+        let (mut d, f) = flipped_disk();
+        d.write(f, 520, &[9; 100], W); // một phần sector 1
+        d.write(f, 400, &[9; 112], W); // chạm sector 0 trọn? không: [400, 512) là một phần
+        assert_eq!(sectors(&d, f), vec![(1, BadReason::BitFlip)]);
+        d.write(f, 512, &[9; 512], W); // phủ trọn sector 1
+        assert!(sectors(&d, f).is_empty());
+        // write phủ nhiều sector và trùm sector 1 cũng gỡ
+        let (mut d, f) = flipped_disk();
+        d.write(f, 0, &[9; 1024], W);
+        assert!(sectors(&d, f).is_empty());
+    }
+
+    #[test]
+    fn overwrite_lost_at_crash_brings_the_durable_mark_back() {
+        let (mut d, f) = flipped_disk();
+        d.write(f, 512, &[9; 512], W); // chưa sync
+        assert!(sectors(&d, f).is_empty());
+        d.crash(|_, _| false, |_| false); // write mất: ảnh bền vững còn bit lật
+        assert_eq!(sectors(&d, f), vec![(1, BadReason::BitFlip)]);
+        // sync lỗi cũng mất write: dấu quay lại
+        d.write(f, 512, &[9; 512], W);
+        let m = d.next_seq();
+        d.discard(f, m);
+        assert_eq!(sectors(&d, f), vec![(1, BadReason::BitFlip)]);
+        // sync thành công thì dấu mất hẳn
+        d.write(f, 512, &[9; 512], W);
+        let m = d.next_seq();
+        d.flush(f, m);
+        assert!(sectors(&d, f).is_empty());
+        d.crash(|_, _| false, |_| false);
+        assert!(sectors(&d, f).is_empty());
+    }
+
+    #[test]
+    fn truncation_drops_marks_beyond_the_new_length() {
+        let (mut d, f) = flipped_disk();
+        d.set_len(f, 512, W); // pending: nhìn thấy ngay
+        assert!(sectors(&d, f).is_empty());
+        d.set_len(f, 2048, W); // nối lại bằng số 0: sector 1 là 0, không hỏng
+        assert!(sectors(&d, f).is_empty());
+        let (mut d, f) = flipped_disk();
+        d.set_len(f, 1024, W); // sector 1 còn trong file
+        assert_eq!(sectors(&d, f), vec![(1, BadReason::BitFlip)]);
+        d.set_len(f, 600, W); // sector 1 còn một phần
+        assert_eq!(sectors(&d, f), vec![(1, BadReason::BitFlip)]);
+        let m = d.next_seq();
+        d.flush(f, m);
+        d.set_len(f, 512, W);
+        let m = d.next_seq();
+        d.flush(f, m);
+        assert!(sectors(&d, f).is_empty());
+    }
+
+    #[test]
+    fn torn_write_marks_its_whole_extent_until_overwritten() {
+        let mut d = Disk::new(512);
+        d.set_scope("eng-");
+        let f = d.open("eng-a", true).unwrap();
+        d.sync_dir();
+        d.write(f, 512, &[7; 2048], W); // sector 1..=4: seq 1 = SetLen, seq 2 = Write
+        d.crash(
+            |op, piece| matches!(op.kind, PendingKind::SetLen(_)) || piece < 2,
+            |_| false,
+        );
+        let torn: Vec<_> = (1..=4).map(|s| (s, BadReason::Torn)).collect();
+        assert_eq!(sectors(&d, f), torn);
+        d.write(f, 1024, &[8; 512], W); // phủ trọn sector 2
+        d.write(f, 1536, &[8; 100], W); // một phần sector 3
+        assert_eq!(
+            sectors(&d, f),
+            vec![
+                (1, BadReason::Torn),
+                (3, BadReason::Torn),
+                (4, BadReason::Torn)
+            ]
+        );
+    }
+
+    #[test]
+    fn write_kept_or_lost_whole_leaves_no_mark() {
+        for keep in [true, false] {
+            let mut d = Disk::new(512);
+            d.set_scope("eng-");
+            let f = d.open("eng-a", true).unwrap();
+            d.sync_dir();
+            d.write(f, 0, &[7; 2048], W);
+            d.crash(|_, _| keep, |_| false);
+            assert!(sectors(&d, f).is_empty(), "keep={keep}");
+        }
+    }
+
+    #[test]
+    fn files_outside_the_scope_are_never_recorded() {
+        let mut d = Disk::new(512);
+        d.set_scope("eng-");
+        let f = d.open("log-a", true).unwrap();
+        d.sync_dir();
+        d.write(f, 0, &[7; 2048], W);
+        d.crash(|_, piece| piece < 2, |_| false);
+        let m = d.next_seq();
+        d.flush(f, m);
+        d.flip_bit(f, 0, 0);
+        assert!(d.bad_sectors(f).is_empty());
+        // đổi tên vào phạm vi thì file thuộc phạm vi từ đó
+        d.rename("log-a", "eng-b").unwrap();
+        d.flip_bit(f, 0, 1);
+        assert_eq!(sectors(&d, f), vec![(0, BadReason::BitFlip)]);
+        // không phạm vi (mặc định): không ghi gì
+        let mut e = Disk::new(512);
+        let g = e.open("eng-a", true).unwrap();
+        e.write(g, 0, &[1; 512], W);
+        let m = e.next_seq();
+        e.flush(g, m);
+        e.flip_bit(g, 0, 0);
+        assert!(e.bad_sectors(g).is_empty());
     }
 }
