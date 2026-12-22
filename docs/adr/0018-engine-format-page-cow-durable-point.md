@@ -71,6 +71,14 @@ Bản đầu của ADR này ghi một meta khởi động với `seq` đẩy lê
   - Có đường sửa từng page hoặc lấy page từ replica (M3b).
   - Đo được page fill < 50% (prefix compression, merge page): dự kiến khi M4 đưa tiền tố tenant vào key.
 
+## Nợ
+- **Proxy không kiểm trần key/value.** Chỉ client kiểm `MAX_KEY` (`client.rs`, `set`); proxy và log nhận mọi batch vừa
+  `FRAME_MAX_LEN` (4 MiB). Kịch bản lỗi: một peer RPC gửi `Commit` có key > `MAX_KEY` hoặc value > `MAX_VALUE`; proxy ack, log
+  giữ batch; storage flush tới batch đó thì `engine.commit` assert và process panic; restart kéo lại log từ `D` rồi panic lại,
+  lặp mãi, dữ liệu đã ack không bao giờ xuống engine. Trong sim không lộ vì mọi client đi qua `Transaction::set`. Điều kiện xoá:
+  proxy từ chối batch vượt trần bằng lỗi có kiểu trước khi gửi resolver/log (M4, cùng việc lỗi có kiểu cho value quá trần), hoặc
+  sớm hơn nếu có client không qua `vanta_kv::client`. Comment tại chỗ: `proxy.rs`, nhánh `PxReq::Commit`.
+
 ## Xét lại khi M3b
 - **Lost write của meta làm `D` lùi.** Meta ở slot mới hơn bị lost write thì `open` chọn slot cũ, `D` nhỏ đi. Ở M3a vô hại: storage kéo lại log từ `D` cũ và log còn đủ lịch sử. Ở M3b log bị cắt theo `min D`; nếu cắt qua `D` cũ thì replica đó mất dữ liệu. M3b phải chặn (ADR-0019: dựa vào replica khác, hoặc storage chỉ báo `D` sau khi đọc lại meta). Đây là nợ 2 của plan M3a, nằm ngoài code M3a vì log chưa cắt. `D` có thể lùi từ 2 commit trở lên: commit `D+2` ghi meta vào đúng slot đang giữ `D`; write meta (và page gốc) của nó bị lost/misdirect thì engine vẫn ack, rồi commit `D+3` tái dùng page mà `D+2` nhả, tức page của cây `D+1`, nên `open` rơi về `D`.
 - **Prefix compression:** đổi format page nên tăng `PAGE_EPOCH` và sinh lại fixture; làm khi có số đo page fill (M4).

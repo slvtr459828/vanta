@@ -497,6 +497,9 @@ pub async fn run(listener: Listener, p: Params, bugs: BugFlags) -> Result<(), Pr
                         let (otx, orx) = oneshot::channel();
                         submit(&tx, Req::Grv(otx), orx).await
                     }
+                    // NỢ (ADR-0018, mục Nợ): không kiểm trần key/value ở đây; batch có key > `MAX_KEY` hoặc value > `MAX_VALUE`
+                    // làm storage panic mỗi lần flush/restart. Chỉ client kiểm. Xoá khi proxy trả lỗi có kiểu cho batch vượt
+                    // trần (M4) hoặc khi có client không đi qua `vanta_kv::client`.
                     PxReq::Commit {
                         rv,
                         reads,
