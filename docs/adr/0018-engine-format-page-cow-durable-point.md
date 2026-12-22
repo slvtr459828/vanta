@@ -59,11 +59,15 @@ Bản đầu của ADR này ghi một meta khởi động với `seq` đẩy lê
   - Value tối đa 128 KiB, key tối đa 1 KiB; vượt là lỗi lập trình ở client, chưa có lỗi có kiểu.
   - Không merge page khi xoá: page thiếu nằm lại, cây có thể lệch tầng.
   - Đè hoặc xoá value overflow đọc cả chuỗi cũ để biết page nào nhả (tới 33 lần đọc); đọc value overflow không qua cache.
+  - Commit chạm leaf có value overflow cũ bị hỏng trả `Corrupt`, vì phải đọc chuỗi cũ để biết page cần nhả: khoá đó không sửa được bằng cách ghi đè.
+  - `open` fail-stop khi bất kỳ page sống nào hỏng, kể cả page overflow (đi cây đọc cả chuỗi): một page hỏng là cả engine không mở được.
   - `INLINE_MAX` 320 B thấp so với 1/4 page: value 321 B..1 KiB cũng tốn một page overflow riêng (4 KiB) và một lần đọc thêm.
 - Xét lại khi:
   - Backend thật cho thấy write mồ côi đáp xuống muộn hơn `ZOMBIE_MAX` (kiểm ở phase 05 của M3a).
   - Thời gian `open` (đo ở phase 03) vượt ngân sách phục hồi.
   - Có người dùng thật của snapshot dài, hoặc RAM của cửa sổ là nút thắt.
+  - Cần sửa khoá hỏng bằng ghi đè (cách khác: lưu số page của chuỗi ở cell để không phải đọc chuỗi cũ).
+  - Có đường sửa từng page hoặc lấy page từ replica (M3b).
   - Đo được page fill < 50% (prefix compression, merge page): dự kiến khi M4 đưa tiền tố tenant vào key.
 
 ## Xét lại khi M3b
