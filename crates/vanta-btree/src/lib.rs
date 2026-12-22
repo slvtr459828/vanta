@@ -34,6 +34,7 @@ use vanta_rt::{Duration, IoError, sleep};
 
 pub use page::{Key, Value};
 
+use page::Child;
 use pager::{Inner, Ticket};
 
 /// Trần thời gian I/O mồ côi của incarnation đã chết còn hoàn tất được (write đáp xuống, hoặc `sync` lỗi `discard` write).
@@ -116,9 +117,23 @@ impl<const B: u32> Engine<B> {
         self.inner.meta.get().d
     }
 
-    /// Đọc `key` ở root đã bền lúc bắt đầu. Chạy chồng được với `commit`.
-    pub async fn get(&self, key: &[u8]) -> Result<Option<Value>, EngineError> {
-        let (_ticket, mut cur): (Ticket<B>, _) = self.inner.ticket();
+    /// Đọc `key` ở root đã bền **lúc gọi** (không phải lúc poll đầu): vé đọc lấy đồng bộ trước khi trả future, nên người gọi
+    /// kiểm `durable_point()` rồi gọi `get` trong cùng một bước đồng bộ là biết chắc root được đọc (storage dựa vào điều này).
+    /// Chạy chồng được với `commit`.
+    pub fn get<'a>(
+        &'a self,
+        key: &'a [u8],
+    ) -> impl Future<Output = Result<Option<Value>, EngineError>> + 'a {
+        let (ticket, cur): (Ticket<B>, _) = self.inner.ticket();
+        self.get_at(ticket, cur, key)
+    }
+
+    async fn get_at(
+        &self,
+        _ticket: Ticket<B>,
+        mut cur: Child,
+        key: &[u8],
+    ) -> Result<Option<Value>, EngineError> {
         for _ in 0..=tree::MAX_DEPTH {
             let page = self.inner.read_node(cur.no, cur.wgen).await?;
             match &page.node {
@@ -142,16 +157,27 @@ impl<const B: u32> Engine<B> {
 
     /// Tối đa `limit` cặp `(key, value)` của `r`, tăng dần, ở MỘT root đã bền: vé đọc giữ suốt lượt scan (chạy chồng được với
     /// `commit`). Không có con trỏ anh em: sau mỗi leaf quay lại cha chọn con kế. Kết quả dồn vào một `Vec` (không streaming).
-    pub async fn range(
+    /// Như `get`: root là root đã bền **lúc gọi**, vé lấy đồng bộ trước khi trả future.
+    pub fn range<'a>(
+        &'a self,
+        r: &'a KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<(Key, Value)>, EngineError>> + 'a {
+        // Khoảng rỗng không lấy vé: vé là trạng thái của pager (giữ page của root), không lấy khi không đọc.
+        let at = (limit > 0 && r.begin < r.end).then(|| self.inner.ticket());
+        self.range_at(at, r, limit)
+    }
+
+    async fn range_at(
         &self,
+        at: Option<(Ticket<B>, Child)>,
         r: &KeyRange,
         limit: usize,
     ) -> Result<Vec<(Key, Value)>, EngineError> {
         let mut out = Vec::new();
-        if limit == 0 || r.begin >= r.end {
+        let Some((_ticket, root)) = at else {
             return Ok(out);
-        }
-        let (_ticket, root): (Ticket<B>, _) = self.inner.ticket();
+        };
         // Đường từ root xuống leaf đang đọc: (branch, chỉ số con kế tiếp cần đi).
         let mut path: Vec<(Rc<page::Page>, usize)> = Vec::new();
         let mut next = Some(root);
