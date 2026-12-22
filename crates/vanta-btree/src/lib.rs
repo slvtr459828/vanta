@@ -115,6 +115,11 @@ impl<const B: u32> Engine<B> {
     }
 
     /// Commit một batch (mỗi khoá nhiều nhất một lần) và đặt `D = d`. Hai commit chồng nhau là lỗi lập trình.
+    ///
+    /// KHÔNG an toàn khi future bị huỷ giữa chừng: các write đã `spawn` vẫn còn bay; page lấy từ tập trống bị rò (không vào lại
+    /// tập trống tới lần `open` sau), còn page nối dài thì `page_count` không đổi nên commit kế cấp lại đúng số đó trong khi write
+    /// cũ còn bay. Người gọi không được huỷ future này; cờ `committing` được trả lại khi drop chỉ để cờ không kẹt, không phải
+    /// để cho phép huỷ.
     /// `None` (xoá) chưa hỗ trợ ở phase này: lỗi lập trình.
     pub async fn commit(&self, batch: &[(Key, Option<Value>)], d: u64) -> Result<(), EngineError> {
         commit::commit(&self.inner, batch, d).await

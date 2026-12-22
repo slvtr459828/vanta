@@ -23,7 +23,8 @@ pub(crate) async fn sync<const B: u32>(file: &File) -> Result<(), EngineError> {
     }
 }
 
-/// Reset cờ `committing` khi commit kết thúc hoặc future bị huỷ.
+/// Reset cờ `committing` khi commit kết thúc. Cũng chạy khi future bị huỷ, nhưng huỷ giữa chừng không được hỗ trợ (xem doc
+/// `Engine::commit`: write đã spawn còn bay, page rò); reset ở đây chỉ để cờ không kẹt, không phải để cho phép huỷ.
 struct Busy<'a>(&'a std::cell::Cell<bool>);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
