@@ -11,7 +11,9 @@
 //!
 //! - **Miền lỗi** (`domain_loop`): một máy, một AZ (AZ1-3) tắt rồi bật lại, hoặc hai AZ mất liên lạc. Mỗi lần chỉ một miền,
 //!   không chồng với crash lõi chưa qua gen mới; máy bật lại TRƯỚC heal (docs/fault-model.md, mục M2a).
-//! - **Storage crash** => restart ngay, rỗng, kéo lại từ log của gen hiện tại; đọc chờ `applied >= rv` trong lúc đó.
+//! - **Storage crash** => restart ngay (hoặc ở nhịp `init` kế khi storage tự chết vì engine `sync` lỗi/`Corrupt`): mở lại engine trên file
+//!   `eng-storage` của máy rồi kéo log từ `D`, không còn dựng lại từ rỗng; đọc chờ `applied >= rv` trong lúc đó. File `eng-` nằm trong phạm vi
+//!   fault đĩa M3a (`Workload::DISK_FAULT_PREFIX`: LSE khi crash máy, write chuyển hướng, đĩa đầy).
 //! - **Client crash** => transaction đang dở là `Unknown` (invoke đã ghi trước RPC đầu); client thay thế dùng `cid` MỚI
 //!   nên marker và trường `client` của history không trùng client cũ.
 //! - **Crash vai trò lõi** (master, proxy, resolver, log) và **coordinator**: tối đa một cái treo cùng lúc. Coordinator
@@ -1036,6 +1038,8 @@ pub(crate) fn stats(h: &History) -> Vec<(&'static str, u64)> {
 /// witness chấp nhận slice preload (`witness::PRELOAD_PREFIX`).
 async fn preload<S: Scenario>(c: &Cluster<S>, bytes: u64) {
     const VALUE: usize = 128 * 1024;
+    // Storage đẩy mọi value xuống engine: preload thô (không qua `MAX_TXN_BYTES` của client) không được vượt `MAX_VALUE`.
+    const _: () = assert!(VALUE <= vanta_btree::format::MAX_VALUE);
     let per_commit = 4;
     let n = bytes.div_ceil((VALUE * per_commit) as u64);
     let mut done = 0u64;

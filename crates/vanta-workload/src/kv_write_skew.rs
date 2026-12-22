@@ -159,6 +159,8 @@ impl Workload for KvWriteSkew {
     type History = History;
     const NAME: &'static str = "kv-write-skew";
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
+    // Storage chạy trên file `eng-storage` (engine, M3a phase 04a): fault đĩa của M3a áp lên nó.
+    const DISK_FAULT_PREFIX: &'static str = "eng-";
     // Hiệu chỉnh từ `vsim run --workload kv-write-skew --faults off` (`heal_max` = 605 ms ở 10^3 seed, phase 03: chỉ ~45% transaction
     // commit nên mỗi slot cần nhiều lượt hơn `kv-bank` để có một commit mới; 300 seed chỉ cho 390 ms, đuôi dài hơn nhiều).
     const HEAL_BASE: Duration = Duration::from_millis(660 + vanta_kv::fd::DETECT_MS);

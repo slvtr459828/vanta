@@ -185,6 +185,8 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         _ => "kv-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
+    // Storage chạy trên file `eng-storage` (engine, M3a phase 04a): fault đĩa của M3a áp lên nó.
+    const DISK_FAULT_PREFIX: &'static str = "eng-";
     // Hiệu chỉnh từ `vsim run --workload kv-random --faults off` (`heal_max` = 437 ms ở 10^3 seed, phase 03; heal = mỗi client commit một transaction mới + barrier +
     // kéo log + storage đuổi kịp).
     const HEAL_BASE: Duration = Duration::from_millis(500 + vanta_kv::fd::DETECT_MS);
@@ -369,6 +371,8 @@ mod tests {
         for seed in 0..5 {
             let (reads, future_version) = run(seed, async move {
                 let c = Cluster::<KvRandom<OK>>::boot(&topology(), BugFlags::default()).await;
+                // Storage mở engine (`open` chờ `ZOMBIE_MAX`) trước khi phục vụ: đọc trong lúc đó là `FutureVersion` hợp lệ.
+                sleep(vanta_btree::ZOMBIE_MAX).await;
                 let coords = c.fleet.coords;
                 let n: Rc<Cell<(u32, u32)>> = Rc::default();
                 let n2 = Rc::clone(&n);

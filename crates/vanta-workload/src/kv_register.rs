@@ -161,6 +161,8 @@ impl Workload for KvRegister {
     type History = History;
     const NAME: &'static str = "kv-register";
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
+    // Storage chạy trên file `eng-storage` (engine, M3a phase 04a): fault đĩa của M3a áp lên nó.
+    const DISK_FAULT_PREFIX: &'static str = "eng-";
     // Hiệu chỉnh từ `vsim run --workload kv-register --faults off` (`heal_max` = 487 ms ở 10^3 seed, phase 03).
     const HEAL_BASE: Duration = Duration::from_millis(540 + vanta_kv::fd::DETECT_MS);
 

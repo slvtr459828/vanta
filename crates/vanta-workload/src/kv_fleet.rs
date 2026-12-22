@@ -163,7 +163,8 @@ impl Fleet {
             .copied()
     }
 
-    /// Restart tại chỗ storage vừa crash: rỗng, kéo lại từ log (`CoreState` qua `peek`).
+    /// Restart tại chỗ storage vừa crash: mở lại engine trên đĩa của máy (`D` bền, hoặc rỗng nếu file vừa bị xoá vì `Corrupt`), rồi kéo log
+    /// từ `D` (`CoreState` qua `peek`).
     pub(crate) fn respawn_storage(&self, row: &Row) {
         if self.is_down(row.addr.0) || process_alive(row.pid) || restart(row.pid).is_err() {
             return;
@@ -397,11 +398,15 @@ impl Fleet {
     }
 }
 
-/// Init của các máy (chạy ở ROOT) tới hết seed: dựng lại coordinator chết, đặt nhãn crash cho master.
+/// Init của các máy (chạy ở ROOT) tới hết seed: dựng lại coordinator và storage chết, đặt nhãn crash cho master. Storage tự chết khi
+/// engine `sync` lỗi hoặc `Corrupt` (xoá file rồi `crash_self`); `respawn_storage` bỏ qua máy đang tắt và process còn sống.
 pub(crate) async fn init(f: Rc<Fleet>) {
     let mut seen = 0;
     loop {
         f.revive_coords();
+        if let Some(row) = f.storage_row() {
+            f.respawn_storage(&row);
+        }
         f.watch_corrupt(&mut seen);
         f.arm_die();
         sleep(TICK).await;
