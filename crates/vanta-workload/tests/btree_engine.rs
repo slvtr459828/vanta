@@ -1,5 +1,6 @@
 //! Seed ghim của `btree-engine` (bản đúng). Chỉ có nghĩa ở build `--cfg vanta_sim`; ở build thường test tự bỏ qua.
 use vanta_rt::SIM_BACKEND;
+use vanta_rt::sim::FaultKind;
 use vanta_sim::{Opts, Verdict};
 use vanta_workload::find;
 
@@ -11,7 +12,41 @@ fn retreat_two_commits_after_misdirected_meta_is_accepted() {
         return;
     }
     for seed in [13315, 65864] {
-        let r = (find("btree-engine").expect("registered").run)(seed, &Opts { liveness_k: 3, ..Opts::default() });
+        let r = (find("btree-engine").expect("registered").run)(
+            seed,
+            &Opts {
+                liveness_k: 3,
+                ..Opts::default()
+            },
+        );
         assert_eq!(r.verdict, Verdict::Pass, "seed {seed}");
+    }
+}
+
+/// E14 (`open` bỏ quiesce) chỉ lộ khi có process crash: mọi nguồn "việc của incarnation chết hoàn tất sau restart" (write đáp
+/// muộn kể cả không có `zombie_ppm`, `sync` lỗi muộn `discard` write mà `open` đã đọc thấy) đều cần một process chết còn I/O đang
+/// bay; crash máy làm I/O đang bay biến mất. `--disable-fault process_crash` tắt cả crash của driver lẫn crasher của workload.
+#[test]
+fn e14_is_exposed_only_by_process_crash() {
+    if !SIM_BACKEND {
+        return;
+    }
+    let run = |seed, disable: Vec<FaultKind>| {
+        let opts = Opts {
+            disable,
+            ..Opts::default()
+        };
+        (find("btree-engine-e14").expect("registered").run)(seed, &opts).verdict
+    };
+    for seed in [96, 243, 267, 372] {
+        assert!(
+            matches!(run(seed, vec![]), Verdict::SafetyViolation(_)),
+            "seed {seed}: E14 phải đỏ"
+        );
+        assert_eq!(
+            run(seed, vec![FaultKind::ProcessCrash]),
+            Verdict::Pass,
+            "seed {seed}: tắt process_crash thì E14 không còn lộ"
+        );
     }
 }

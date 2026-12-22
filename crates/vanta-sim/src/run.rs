@@ -97,6 +97,7 @@ pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
     let ctx = Ctx {
         seed,
         faults,
+        no_process_crash: opts.disable.contains(&FaultKind::ProcessCrash),
         fault_window: W::FAULT_WINDOW,
         heal_budget: Duration::from_nanos(W::HEAL_BASE.as_nanos().saturating_mul(opts.liveness_k)),
         preload_bytes: opts.preload_bytes,

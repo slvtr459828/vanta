@@ -105,6 +105,10 @@ pub struct Ctx {
     pub seed: u64,
     /// Cấu hình fault của seed (swarm, hoặc `none()` khi `--faults off`). `fault_phase` mới là chỗ bật nó.
     pub faults: FaultConfig,
+    /// `--disable-fault process_crash`. `faults` chỉ phản ánh núm của driver/sim đã về 0; workload tự gây crash process (vd
+    /// nhắm vào giữa commit) phải đọc cờ này mới biết có bị tắt không. Một `bool` nằm trong chỗ đệm của `Ctx`: kích thước
+    /// future của mọi workload (và baseline alloc) không đổi.
+    pub no_process_crash: bool,
     pub fault_window: Duration,
     /// `T`: ngân sách giai đoạn heal.
     pub heal_budget: Duration,

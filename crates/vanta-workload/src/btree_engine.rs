@@ -177,6 +177,8 @@ struct Topo {
 struct Shared {
     mode: Mode,
     t: Topo,
+    /// `--disable-fault process_crash`: crasher của workload không crash process (chỉ crash máy).
+    no_process_crash: bool,
     /// Trạng thái của mọi commit còn có thể là kết quả hợp lệ của `open`: `D -> nội dung`.
     states: RefCell<BTreeMap<u64, Rc<Map>>>,
     acked_d: Cell<u64>,
@@ -196,12 +198,13 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(t: Topo) -> Shared {
+    fn new(t: Topo, no_process_crash: bool) -> Shared {
         let mut st = BTreeMap::new();
         st.insert(0, Rc::new(Map::new()));
         Shared {
             mode: Mode::draw(),
             t,
+            no_process_crash,
             states: RefCell::new(st),
             acked_d: Cell::new(0),
             issued_d: Cell::new(0),
@@ -602,7 +605,8 @@ async fn crasher<const B: u32>(sh: Rc<Shared>) {
             }
             sleep(Duration::from_micros(below(2_500))).await;
         }
-        if below(10) < 6 {
+        // Vẫn rút `below(10)` khi bị ablation: lịch rng của các nhánh còn lại không đổi.
+        if below(10) < 6 && !sh.no_process_crash {
             sh.count("crash_process");
             let _ = sim::crash_process(sh.t.p);
         } else {
@@ -645,7 +649,7 @@ impl<const B: u32> Workload for BtreeEngine<B> {
     async fn run(ctx: Ctx) -> History {
         let m = create_machine(AzId(0)).expect("root alive");
         let p = spawn_process_on(m).expect("up");
-        let sh = Rc::new(Shared::new(Topo { m, p }));
+        let sh = Rc::new(Shared::new(Topo { m, p }, ctx.no_process_crash));
         let _ = spawn_in(p, engine_task::<B>(Rc::clone(&sh)));
         // Giám sát: bắt process tự crash (`crash_self`) và dựng lại sau mọi crash.
         {
