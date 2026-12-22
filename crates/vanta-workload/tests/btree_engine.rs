@@ -23,6 +23,24 @@ fn retreat_two_commits_after_misdirected_meta_is_accepted() {
     }
 }
 
+/// Seed 463775 từng đỏ vì oracle ghi đè `states[2]` khi phát lại `D=2`: lần phát đầu bị crash, `open` lùi về `D=1` (LSE ở page
+/// của cây `D=2`), writer phát lại `D=2` với batch khác, crash máy xé ghi đè page đó (giữ sector cũ) nên `open` sau thấy lại
+/// chính lần phát đầu (meta slot cũ + cây nguyên vẹn). Snapshot hợp lệ phải khớp MỘT lần phát của `D`.
+#[test]
+fn reissued_d_may_come_back_as_first_issue() {
+    if !SIM_BACKEND {
+        return;
+    }
+    let r = (find("btree-engine").expect("registered").run)(
+        463775,
+        &Opts {
+            liveness_k: 3,
+            ..Opts::default()
+        },
+    );
+    assert_eq!(r.verdict, Verdict::Pass);
+}
+
 /// E14 (`open` bỏ quiesce) chỉ lộ khi có process crash: mọi nguồn "việc của incarnation chết hoàn tất sau restart" (write đáp
 /// muộn kể cả không có `zombie_ppm`, `sync` lỗi muộn `discard` write mà `open` đã đọc thấy) đều cần một process chết còn I/O đang
 /// bay; crash máy làm I/O đang bay biến mất. `--disable-fault process_crash` tắt cả crash của driver lẫn crasher của workload.

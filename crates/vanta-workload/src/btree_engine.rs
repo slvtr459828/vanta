@@ -10,7 +10,11 @@
 //! # Mô hình và oracle
 //! Mỗi commit có `D` riêng (`D = số thứ tự`) và trạng thái đầy đủ `BTreeMap` của nó (`states`). `acked_d` là commit ack cuối,
 //! `issued_d` là commit đang bay (nếu có).
-//! - Sau mỗi `open`: `D` phải là một commit đã phát; mọi khoá của vũ trụ khoá phải đọc ra ĐÚNG nội dung của `states[D]`.
+//! - Sau mỗi `open`: `D` phải là một commit đã phát; mọi khoá của vũ trụ khoá phải đọc ra ĐÚNG nội dung của một lần phát `D` (`states[D]`).
+//!   Một `D` có thể được phát hơn một lần: commit `D` bị crash giữa chừng, `open` thấy `D' < D` (page/meta của nó chưa bền,
+//!   hoặc root bị LSE nên `open` lùi slot, ADR-0018 E-5), writer phát lại `D` với batch khác. Bản phát đầu vẫn nằm trên đĩa
+//!   (meta slot cũ, page chưa bị ghi đè trọn: ghi xé giữ nguyên sector cũ) nên lần `open` sau có thể thấy chính nó. Snapshot
+//!   đọc ra phải khớp trọn MỘT lần phát, không trộn.
 //!   `D < acked_d` (lùi) chỉ hợp lệ khi sổ fault có sector hỏng còn sống ở page meta của slot mới hơn hoặc ở một page thuộc
 //!   cây của slot đó.
 //! - `Corrupt{page}` của `get`/`commit` chỉ hợp lệ khi sổ fault báo sector của page đó hỏng. `Corrupt{page}` của `open`
@@ -247,7 +251,9 @@ struct Shared {
     /// `--disable-fault process_crash`: crasher của workload không crash process (chỉ crash máy).
     no_process_crash: bool,
     /// Trạng thái của mọi commit còn có thể là kết quả hợp lệ của `open`: `D -> nội dung`.
-    states: RefCell<BTreeMap<u64, Rc<Map>>>,
+    /// Mọi lần phát `D`, cũ tới mới. Hơn một phần tử khi một commit `D` bị bỏ dở (crash) rồi `open` thấy `D' < D` và phát lại `D`
+    /// với batch khác: bản cũ vẫn có thể là cái bền (xem `scan`). Phần tử cuối là lần phát hiện hành.
+    states: RefCell<BTreeMap<u64, Vec<Rc<Map>>>>,
     acked_d: Cell<u64>,
     issued_d: Cell<u64>,
     in_commit: Cell<bool>,
@@ -267,7 +273,7 @@ struct Shared {
 impl Shared {
     fn new(t: Topo, no_process_crash: bool) -> Shared {
         let mut st = BTreeMap::new();
-        st.insert(0, Rc::new(Map::new()));
+        st.insert(0, vec![Rc::new(Map::new())]);
         Shared {
             mode: Mode::draw(),
             t,
@@ -386,7 +392,9 @@ impl Shared {
         let _ = disk::remove(PATH);
         let _ = disk::sync_dir();
         self.states.borrow_mut().clear();
-        self.states.borrow_mut().insert(0, Rc::new(Map::new()));
+        self.states
+            .borrow_mut()
+            .insert(0, vec![Rc::new(Map::new())]);
         self.acked_d.set(0);
         self.issued_d.set(0);
         true
@@ -474,7 +482,10 @@ async fn verify_open<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>) -> Verify {
         sh.count("inflight_durable");
     }
     match scan(sh, e, &want, d).await {
-        Scan::Ok => {}
+        Scan::Ok(m) => {
+            // Từ đây `D` chỉ còn một nội dung: cái engine vừa đọc ra.
+            sh.states.borrow_mut().insert(d, vec![m]);
+        }
         Scan::Failed => return Verify::Stop,
         Scan::Corrupt => {
             sh.count("corrupt_scan");
@@ -497,7 +508,8 @@ async fn verify_open<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>) -> Verify {
 }
 
 enum Scan {
-    Ok,
+    /// Trạng thái trong `want` khớp mọi khoá và `range` toàn vũ trụ.
+    Ok(Rc<Map>),
     Corrupt,
     Failed,
 }
@@ -535,13 +547,16 @@ fn full() -> KeyRange {
     KeyRange::new(Vec::new(), vec![0xff; 2])
 }
 
-/// Đọc mọi khoá của vũ trụ (từng `get`, rồi một `range` toàn vũ trụ) và so với `want`.
-async fn scan<const B: u32>(sh: &Shared, e: &Engine<B>, want: &Map, d: u64) -> Scan {
+/// Đọc mọi khoá của vũ trụ (từng `get`, rồi một `range` toàn vũ trụ) và so với `want` (các lần phát của một `D`): phải còn
+/// ít nhất MỘT trạng thái khớp trọn vẹn cả snapshot, không trộn khoá của hai lần phát.
+async fn scan<const B: u32>(sh: &Shared, e: &Engine<B>, want: &[Rc<Map>], d: u64) -> Scan {
+    let mut alive: Vec<&Rc<Map>> = want.iter().collect();
     for i in 0..sh.mode.span {
         let k = sh.mode.key(i);
         match e.get(&k).await {
             Ok(v) => {
-                if !same(v.as_ref(), want.get(&k)) {
+                alive.retain(|m| same(v.as_ref(), m.get(&k)));
+                if alive.is_empty() {
                     sh.fail(format!("scan: khoá {i} sai nội dung (D={d})"));
                     return Scan::Failed;
                 }
@@ -562,11 +577,11 @@ async fn scan<const B: u32>(sh: &Shared, e: &Engine<B>, want: &Map, d: u64) -> S
     let r = full();
     match e.range(&r, usize::MAX).await {
         Ok(got) => {
-            if !range_eq(want, &r.begin, &r.end, usize::MAX, &got) {
+            alive.retain(|m| range_eq(m, &r.begin, &r.end, usize::MAX, &got));
+            if alive.is_empty() {
                 sh.fail(format!(
-                    "scan: range toàn vũ trụ lệch mô hình (D={d}, {} khoá, mô hình {})",
-                    got.len(),
-                    want.len()
+                    "scan: range toàn vũ trụ lệch mô hình (D={d}, {} khoá)",
+                    got.len()
                 ));
                 return Scan::Failed;
             }
@@ -584,14 +599,14 @@ async fn scan<const B: u32>(sh: &Shared, e: &Engine<B>, want: &Map, d: u64) -> S
         }
     }
     sh.count("scan");
-    Scan::Ok
+    Scan::Ok(Rc::clone(alive[0]))
 }
 
 fn range_has(sh: &Shared, lo: u64, hi: u64, k: &[u8], v: Option<&Vec<u8>>) -> bool {
     sh.states
         .borrow()
         .range(lo..=hi)
-        .any(|(_, m)| same(v, m.get(k)))
+        .any(|(_, ms)| same(v, ms.last().and_then(|m| m.get(k))))
 }
 
 /// Kết quả `range` bằng kết quả của MỘT trạng thái trong `[lo, hi]`.
@@ -602,10 +617,10 @@ fn range_has_all(
     limit: usize,
     got: &[(Vec<u8>, Vec<u8>)],
 ) -> bool {
-    sh.states
-        .borrow()
-        .range(lo..=hi)
-        .any(|(_, m)| range_eq(m, &r.begin, &r.end, limit, got))
+    sh.states.borrow().range(lo..=hi).any(|(_, ms)| {
+        ms.last()
+            .is_some_and(|m| range_eq(m, &r.begin, &r.end, limit, got))
+    })
 }
 
 /// Một lần đọc `range` của getter: scan dài (cả vũ trụ) 1/4, còn lại khoảng ngẫu nhiên với `limit` nhỏ hoặc không giới hạn.
@@ -701,7 +716,10 @@ async fn writer<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>, me: u64) {
     while !sh.stop.get() && sh.inc.get() == me {
         n += 1;
         let acked = sh.acked_d.get();
-        let base = sh.states.borrow()[&acked].clone();
+        let base = sh.states.borrow()[&acked]
+            .last()
+            .expect("có lần phát")
+            .clone();
         let d = acked + 1;
         let mut edits: BTreeMap<Vec<u8>, Option<Rc<Vec<u8>>>> = BTreeMap::new();
         for _ in 0..=below(mode.batch) {
@@ -732,7 +750,11 @@ async fn writer<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>, me: u64) {
                 (k, v.map(|v| (*v).clone()))
             })
             .collect();
-        sh.states.borrow_mut().insert(d, Rc::new(next));
+        sh.states
+            .borrow_mut()
+            .entry(d)
+            .or_default()
+            .push(Rc::new(next));
         sh.issued_d.set(d);
         sh.in_commit.set(true);
         let t0 = now();
@@ -746,7 +768,14 @@ async fn writer<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>, me: u64) {
             }
             Err(x) => {
                 // Commit hỏng không đổi trạng thái: bỏ trạng thái đã phát.
-                sh.states.borrow_mut().remove(&d);
+                // Chỉ bỏ lần phát vừa hỏng; lần phát cũ của `d` (nếu có) vẫn là ứng viên.
+                let mut st = sh.states.borrow_mut();
+                let ms = st.get_mut(&d).expect("vừa phát");
+                ms.pop();
+                if ms.is_empty() {
+                    st.remove(&d);
+                }
+                drop(st);
                 sh.issued_d.set(acked);
                 match x {
                     EngineError::NoSpace if sh.full_since(t0) => sh.count("nospace_commit"),
@@ -766,10 +795,15 @@ async fn writer<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>, me: u64) {
         }
         // Đọc lại vài khoá ngay sau commit (và định kỳ quét toàn bộ): bắt page ghi hụt mà engine tưởng đã xong.
         let want_d = sh.acked_d.get();
-        let want = sh.states.borrow()[&want_d].clone();
+        let want = vec![
+            sh.states.borrow()[&want_d]
+                .last()
+                .expect("có lần phát")
+                .clone(),
+        ];
         if n.is_multiple_of(8) || below(6) == 0 {
             match scan(sh, e, &want, want_d).await {
-                Scan::Ok => {}
+                Scan::Ok(_) => {}
                 Scan::Failed => return,
                 Scan::Corrupt => {
                     sh.count("corrupt_scan");
