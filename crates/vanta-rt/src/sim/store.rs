@@ -140,6 +140,9 @@ fn fold_durable(
                     if kept == 0 {
                         m.retain(|k| k.origin != op.seq); // write mất hẳn: không hỏng gì
                     } else if lost > 0 {
+                        // Trade-off: đánh dấu CẢ extent của write xé, kể cả sector đã đáp trọn vẹn. Sổ lỏng hơn thực tế
+                        // (oracle chấp nhận `Corrupt` ở sector lành của write xé), không sai: xét lại nếu oracle cần phân biệt
+                        // sector nào đã mất.
                         mark_range(m, unit, *off, end, BadReason::Torn, op.seq);
                     }
                 }
@@ -150,6 +153,9 @@ fn fold_durable(
 }
 
 /// Write phủ trọn sector `[pos, stop)` (đúng một sector, căn `unit`) che mọi dấu cũ hơn (`origin < seq`) của sector đó.
+/// Trade-off: sector CUỐI của file dài không bội `unit` không bao giờ được phủ trọn bằng một write nằm trong file, nên LSE
+/// ở đó không xoá được bằng ghi phần đuôi. Engine chỉ ghi page 4096 căn nên file luôn bội sector và không chạm trường hợp
+/// này; xét lại khi có thành phần ghi đuôi lẻ (log, WAL) vào phạm vi fault đĩa.
 fn shadow(marks: &mut BTreeSet<Mark>, unit: u64, pos: u64, stop: u64, seq: u64) {
     if !marks.is_empty() && pos.is_multiple_of(unit) && stop - pos == unit {
         let s = pos / unit;
@@ -231,6 +237,8 @@ impl Disk {
     }
 
     /// `scoped` của mỗi file = có tên đang nhìn thấy bắt đầu bằng `scope` (rỗng: không file nào).
+    /// Trade-off: sổ chỉ ghi từ lúc file vào phạm vi; fault xảy ra trước đó (file tạo ngoài tiền tố rồi `rename` vào) không
+    /// có trong sổ. Engine tạo `eng-btree` ngay trong phạm vi và không rename vào; xét lại nếu có thành phần làm vậy.
     fn refresh_scope(&mut self) {
         for fd in &mut self.files {
             fd.scoped = false;
