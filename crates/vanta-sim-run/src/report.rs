@@ -165,7 +165,8 @@ pub fn print_run(
         } else {
             format!(" --disable-fault {}", off_names)
         };
-        format!("vsim repro --workload {workload} --seed {s}{f}{d}")
+        let p = if opts.pause { " --with-pause" } else { "" };
+        format!("vsim repro --workload {workload} --seed {s}{f}{p}{d}")
     };
     let mut shown = 0;
     for (kind, list) in [("safety", &a.safety), ("liveness", &a.liveness)] {

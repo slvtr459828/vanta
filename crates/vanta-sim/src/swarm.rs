@@ -189,6 +189,21 @@ pub fn with_disk_faults(f: &mut FaultConfig, seed: u64, window: Duration, prefix
     f.enabled = any_on(f);
 }
 
+/// Núm swarm của pause process (nhóm 18, M3a phase 01b), TẮT mặc định: `swarm`/`plan` không gọi nó (cấu hình và digest của mọi
+/// workload hiện có không đổi); chỉ `vsim --with-pause` (`Opts::pause`) hoặc workload tự gọi. Cùng quy tắc với
+/// `with_disk_faults`: luồng con riêng `(seed, 18)`, nhóm cũ không bị đụng; bật cho một workload là đổi lịch của nó nên phải
+/// tăng `vanta_rt::SEED_EPOCH` (M3a: một lần, ở phase 04a).
+pub fn with_pause(f: &mut FaultConfig, seed: u64, window: Duration) {
+    let w = window.as_nanos().max(1_000_000);
+    // 18: pause process; độ dài tối đa cỡ `[w/100, w/10]` để vượt timeout RPC/lease (120 ms ở cửa sổ 10 s) trong phần lớn seed bật
+    let mut r = Rng::new(seed, 18);
+    if r.pct(50) {
+        f.pause_every = Duration::from_nanos(r.range(w / 20, w));
+        f.pause_len_max = Duration::from_nanos(r.range(w / 100, w / 10));
+    }
+    f.enabled = any_on(f);
+}
+
 /// Có ít nhất một nhóm fault bật (không có nhóm nào bật thì chính là `FaultConfig::none()`).
 fn any_on(f: &FaultConfig) -> bool {
     f.survive_ppm > 0
@@ -209,6 +224,7 @@ fn any_on(f: &FaultConfig) -> bool {
         || f.lse_ppm > 0
         || f.misdirect_ppm > 0
         || f.disk_full_every.as_nanos() > 0
+        || f.pause_every.as_nanos() > 0
 }
 
 /// Ablation (`vsim run --disable-fault`): ép các loại fault trong `kinds` về 0 trên cấu hình đã rút (hàm thuần, không rút
@@ -268,6 +284,9 @@ pub fn disable(f: &mut FaultConfig, kinds: &[FaultKind]) {
     }
     if has(FaultKind::DiskFull) {
         f.disk_full_every = Duration::ZERO;
+    }
+    if has(FaultKind::Pause) {
+        f.pause_every = Duration::ZERO;
     }
     let (sym, asym) = (has(FaultKind::PartitionSym), has(FaultKind::PartitionAsym));
     if (sym && asym) || has(FaultKind::Heal) || has(FaultKind::PartitionBlocked) {
@@ -383,6 +402,47 @@ mod tests {
         assert!(f.enabled, "đĩa đầy vẫn bật");
         disable(&mut f, &[FaultKind::DiskFull]);
         assert_eq!(f.disk_full_every, Duration::ZERO);
+        assert!(!f.enabled);
+    }
+
+    /// `swarm` không bật pause (giữ digest mọi workload hiện có); `with_pause` chỉ đổi hai trường pause và `enabled`.
+    #[test]
+    fn pause_is_off_in_swarm_and_group_is_independent() {
+        let n = 2000u32;
+        let mut on = 0;
+        for s in 0..u64::from(n) {
+            let old = swarm(s, W);
+            assert_eq!(
+                (old.pause_every, old.pause_len_max),
+                (Duration::ZERO, Duration::ZERO)
+            );
+            let mut f = old;
+            with_pause(&mut f, s, W);
+            let mut g = f;
+            with_pause(&mut g, s, W);
+            assert_eq!(f, g, "hàm thuần của seed");
+            let back = FaultConfig {
+                pause_every: Duration::ZERO,
+                pause_len_max: Duration::ZERO,
+                enabled: old.enabled,
+                ..f
+            };
+            assert_eq!(back, old, "seed {s}");
+            assert_eq!(f.enabled, any_on(&f));
+            assert_eq!(f.pause_every.as_nanos() > 0, f.pause_len_max.as_nanos() > 0);
+            on += u32::from(f.pause_every.as_nanos() > 0);
+        }
+        assert!(
+            (35..=65).contains(&(on * 100 / n)),
+            "pause bật ở {on}/{n} seed"
+        );
+        // `--disable-fault pause` tắt đúng núm
+        let mut f = FaultConfig::none();
+        f.enabled = true;
+        f.pause_every = Duration::from_millis(1);
+        f.pause_len_max = Duration::from_millis(1);
+        disable(&mut f, &[FaultKind::Pause]);
+        assert_eq!(f.pause_every, Duration::ZERO);
         assert!(!f.enabled);
     }
 

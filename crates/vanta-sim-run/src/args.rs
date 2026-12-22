@@ -23,7 +23,7 @@ const VALUED: &[&str] = &[
     "--other-binary",
     "--file",
 ];
-const BOOLS: &[&str] = &["--trace", "--update", "--force"];
+const BOOLS: &[&str] = &["--trace", "--update", "--force", "--with-pause"];
 
 pub struct Flags {
     vals: BTreeMap<String, String>,
@@ -106,6 +106,7 @@ impl Flags {
                 o.disable.push(k);
             }
         }
+        o.pause = self.has("--with-pause");
         o.trace = self.has("--trace");
         Ok(o)
     }
