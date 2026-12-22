@@ -60,6 +60,8 @@ pub struct Txn {
 pub struct Recorder {
     txns: RefCell<Vec<Txn>>,
     next_id: Cell<u64>,
+    /// `corrupt_reached_client` (M3a phase 04b): số value nhận được mà mở không ra, và mô tả lần đầu. Không vào digest.
+    corrupt: RefCell<(u64, Option<String>)>,
 }
 
 impl Recorder {
@@ -89,6 +91,15 @@ impl Recorder {
         let mut t = self.txns.borrow_mut();
         t[idx].response = Some(now().as_nanos());
         t[idx].outcome = outcome;
+    }
+    /// Ghi một vi phạm `corrupt_reached_client` (người gọi tự kết thúc transaction).
+    pub fn corrupt(&self, what: String) {
+        let mut c = self.corrupt.borrow_mut();
+        c.0 += 1;
+        c.1.get_or_insert(what);
+    }
+    pub fn corrupt_seen(&self) -> (u64, Option<String>) {
+        self.corrupt.borrow().clone()
     }
     pub fn snapshot(&self) -> Vec<Txn> {
         self.txns.borrow().clone()

@@ -22,7 +22,7 @@
 use std::cell::Cell;
 
 use vanta_kv::BugFlags;
-use vanta_kv::client::{Client, Error, Transaction};
+use vanta_kv::client::{Client, Error};
 use vanta_kv::resolver::WINDOW;
 use vanta_kv::types::KeyRange;
 use vanta_rt::{Duration, now, sleep};
@@ -30,7 +30,7 @@ use vanta_sim::{Ctx, Verdict, Workload};
 
 use crate::history::{Op, Outcome, Recorder};
 use crate::kv_harness::{
-    History, Scenario, abort, begin, below, check_kv, commit_marked, run_kv, stats,
+    History, KvTxn, Scenario, abort, begin, below, check_kv, commit_marked, run_kv, stats,
 };
 use crate::kv_sched::Sched;
 use crate::witness;
@@ -95,6 +95,9 @@ pub const S3: u8 = 30;
 pub const S4: u8 = 31;
 pub const S5: u8 = 32;
 pub const S6: u8 = 33;
+/// Mutant engine E1 (M3a phase 04b) trên đường storage: storage chạy `Engine<E1>` (bỏ kiểm crc khi đọc page). Chỉ `corrupt_reached_client` bắt được
+/// byte rác nằm trong value mà cấu trúc page vẫn hợp lệ.
+pub const E1: u8 = 34;
 /// Ablation của M2a phase 06b: đột biến D8 nhưng KHÔNG lịch `LogRot`; chỉ có fault ngẫu nhiên của swarm (crash máy, mất AZ, bit flip).
 pub const D8_RAND: u8 = 27;
 
@@ -113,7 +116,7 @@ fn rand_range() -> KeyRange {
     KeyRange::new(key(a.min(b)), key(a.max(b) + u64::from(a == b)))
 }
 
-async fn get_op(rec: &Recorder, idx: usize, t: &mut Transaction<'_>) -> Result<(), Error> {
+async fn get_op(rec: &Recorder, idx: usize, t: &mut KvTxn<'_>) -> Result<(), Error> {
     let k = key(below(KEYS));
     let value = t.get(&k).await?;
     rec.op(idx, Op::Get { key: k, value });
@@ -123,7 +126,7 @@ async fn get_op(rec: &Recorder, idx: usize, t: &mut Transaction<'_>) -> Result<(
 async fn range_op(
     rec: &Recorder,
     idx: usize,
-    t: &mut Transaction<'_>,
+    t: &mut KvTxn<'_>,
     range: KeyRange,
     limit: usize,
 ) -> Result<(), Error> {
@@ -138,7 +141,7 @@ async fn run_ops(
     idx: usize,
     id: u64,
     mode: u64,
-    t: &mut Transaction<'_>,
+    t: &mut KvTxn<'_>,
 ) -> Result<(), Error> {
     for n in 0..=below(4) {
         // mode 0 = blind write, 1 = chỉ đọc, 2 = trộn.
@@ -178,7 +181,7 @@ async fn run_ops(
 /// `TooOld` ngay khi flush đẩy `D` qua `rv` (abort hợp lệ theo witness (c), (d)); bản bỏ kiểm `rv < D` (S4) hoặc chụp RAM rồi mới lấy vé
 /// engine (S6) trả giá trị của engine tại `D' > rv`, khác trạng thái tại `rv`: witness đối chiếu đọc của transaction chỉ đọc với
 /// snapshot tại `rv`.
-async fn stale_reads(rec: &Recorder, idx: usize, mut t: Transaction<'_>) -> bool {
+async fn stale_reads(rec: &Recorder, idx: usize, mut t: KvTxn<'_>) -> bool {
     sleep(Duration::from_micros(WINDOW)).await;
     let end = now() + STALE_READS_FOR;
     while now() < end {
@@ -275,6 +278,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         S4 => "kv-s4",
         S5 => "kv-s5",
         S6 => "kv-s6",
+        E1 => "kv-e1",
         _ => "kv-?",
     };
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
@@ -315,6 +319,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             s4: BUG == S4,
             s5: BUG == S5,
             s6: BUG == S6,
+            e1: BUG == E1,
             ..BugFlags::default()
         };
         run_kv::<Self>(ctx, bugs).await
@@ -512,6 +517,7 @@ mod tests {
             stuck: Some("heal phase did not finish within T: stuck at step 'barrier'".into()),
             valid_stuck: false,
             gate: Vec::new(),
+            corrupt: (0, None),
         };
         let v = KvRandom::<OK>::check(&h);
         assert_eq!(v.kind(), "liveness");
@@ -529,8 +535,28 @@ mod tests {
             stuck: Some("heal phase did not finish within T".into()),
             valid_stuck: true,
             gate: Vec::new(),
+            corrupt: (0, None),
         };
         assert_eq!(KvRandom::<OK>::check(&h).kind(), "pass");
         assert!(KvRandom::<OK>::stats(&h).contains(&("valid_stuck", 1)));
+    }
+
+    #[test]
+    fn corrupt_reached_client_is_a_safety_violation_even_if_heal_hangs() {
+        let h = History {
+            txns: Vec::new(),
+            gens: Vec::new(),
+            fin: None,
+            expires: 0,
+            rec: Vec::new(),
+            stuck: Some("heal phase did not finish within T".into()),
+            valid_stuck: true,
+            gate: Vec::new(),
+            corrupt: (2, Some("writer-txn 7 read key k01".into())),
+        };
+        let v = KvRandom::<OK>::check(&h);
+        assert_eq!(v.kind(), "safety");
+        assert!(v.message().contains("corrupt_reached_client x2"), "{v:?}");
+        assert!(KvRandom::<OK>::stats(&h).contains(&("corrupt_reached_client", 2)));
     }
 }

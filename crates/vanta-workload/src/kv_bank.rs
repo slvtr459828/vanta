@@ -18,7 +18,7 @@
 //!   ngủ kết thúc trước heal: client đang ngủ khi heal bắt đầu thì không commit nổi transaction mới trong ngân sách `T`.
 use std::collections::BTreeMap;
 
-use vanta_kv::client::{Client, Error, Transaction};
+use vanta_kv::client::{Client, Error};
 use vanta_kv::resolver::WINDOW;
 use vanta_kv::types::{Batch, KeyRange, Mutation};
 use vanta_rt::{Duration, now, sleep};
@@ -26,7 +26,7 @@ use vanta_sim::{Ctx, Verdict, Workload};
 
 use crate::history::{Op, Outcome, Recorder, Txn};
 use crate::kv_harness::{
-    History, Scenario, abort, begin, below, check_kv, commit_marked, run_kv, stats,
+    History, KvTxn, Scenario, abort, begin, below, check_kv, commit_marked, run_kv, stats,
 };
 use crate::witness;
 
@@ -65,7 +65,7 @@ fn balance(v: Option<&[u8]>) -> i64 {
 async fn transfer(
     rec: &Recorder,
     idx: usize,
-    t: &mut Transaction<'_>,
+    t: &mut KvTxn<'_>,
     pause: Option<Duration>,
 ) -> Result<(), Error> {
     let a = below(ACCOUNTS);

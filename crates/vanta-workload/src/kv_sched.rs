@@ -28,7 +28,7 @@ use vanta_rt::sync::oneshot;
 use vanta_rt::{Duration, Instant, IoBuf, disk, kill, now, process_alive, sleep, spawn_in};
 
 use crate::history::{Op, Outcome};
-use crate::kv_harness::{Cluster, Scenario, below};
+use crate::kv_harness::{Cluster, Scenario, below, seal};
 use crate::witness::MARKER;
 
 /// Lịch tường minh của một fixture (`Scenario::SCHED`).
@@ -344,10 +344,11 @@ async fn raw_commit<S: Scenario>(
             value: mvalue.clone(),
         },
     );
+    let (sk, smk) = (seal(&key, id, &value), seal(&mk, id, &mvalue));
     let req = PxReq::Commit {
         rv,
         reads: Vec::new(),
-        writes: vec![Mutation::Set(key, value), Mutation::Set(mk, mvalue)],
+        writes: vec![Mutation::Set(key, sk), Mutation::Set(mk, smk)],
         wranges: Vec::new(),
     };
     let px = RpcClient::<PxReq, PxResp>::new(proxy);

@@ -25,7 +25,7 @@ pub const MAX_TXN_BYTES: usize = 16 * 1024;
 /// trình ở client, không phải lỗi runtime ở storage. Value đã bị `MAX_TXN_BYTES` chặn thấp hơn nhiều so với `MAX_VALUE` của engine.
 pub const MAX_KEY: usize = vanta_btree::format::MAX_KEY;
 /// Số hàng tối đa mỗi lần hỏi storage trong `get_range`.
-const SCAN_CHUNK: usize = 256;
+pub const SCAN_CHUNK: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

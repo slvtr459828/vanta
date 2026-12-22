@@ -118,6 +118,8 @@ pub struct BugFlags {
     pub s5: bool,
     /// Storage (S6): thêm điểm `await` (buggify) giữa lúc quyết định phần RAM và lúc lấy vé đọc engine, nên một flush chen vào được.
     pub s6: bool,
+    /// Engine (E1): storage chạy trên `Engine<E1>`, bỏ kiểm crc khi đọc page (`vanta_btree::E1`), nên page hỏng trả byte rác lên client.
+    pub e1: bool,
 }
 
 /// Timeout của mọi `call` RPC trong M1. Lớn hơn `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) và nhỏ hơn partition
