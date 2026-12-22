@@ -493,6 +493,44 @@ fn stuck_core_does_not_exhaust_proxy_slots_and_grv_recovers_after_heal() {
     });
 }
 
+/// (2c) Client bị pause quá `COMMIT_WAIT` khi commit kẹt (partition proxy-log): proxy đã trả reply bỏ đi `Grv(0)`, và khi
+/// resume reply đó nằm sẵn cùng timer của `call`; thứ tự giữa hai thứ phụ thuộc seed (~1/3 trong 40 seed đầu thấy `Unexpected`
+/// trước khi sửa), nên quét 40 seed. Kết quả phải là `Unknown` (commit có thể đã vào log), không
+/// phải `Unexpected`.
+#[test]
+fn commit_reply_discarded_by_proxy_during_client_pause_is_unknown() {
+    if !SIM_BACKEND {
+        return;
+    }
+    for seed in 0..40 {
+        run(seed, async move {
+            let c = boot(sequencer::run);
+            let (px, st) = (c.px_addr(), c.st_addr());
+            let (pxm, logm, client) = (c.px, c.logs[1], c.client);
+            let (tx, rx) = oneshot::channel();
+            spawn_in(client, async move {
+                let cl = Client::new(px, st);
+                let mut t = cl.begin().await.expect("grv");
+                // GRV đi qua append 3/3 (R4) nên cắt sau `begin`: chỉ commit kẹt.
+                sim::partition(Domain::Machine(pxm), Domain::Machine(logm), Cut::Both)
+                    .expect("root");
+                t.set(b"k", b"v");
+                let _ = tx.send(t.commit().await);
+            })
+            .expect("alive");
+            sleep(Duration::from_millis(100)).await;
+            sim::pause_process(client).expect("alive");
+            sleep(COMMIT_WAIT + Duration::from_millis(200)).await;
+            sim::resume_process(client).expect("alive");
+            assert_eq!(
+                rx.await.expect("commit xong"),
+                Err(Error::Unknown),
+                "seed {seed}"
+            );
+        });
+    }
+}
+
 /// (3) Rảnh 30 s giả lập rồi commit: thành công, GRV không lạc hậu quá vài chu kỳ heartbeat (V3).
 #[test]
 fn idle_for_30s_then_commit_succeeds_with_a_fresh_grv() {

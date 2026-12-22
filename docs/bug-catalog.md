@@ -572,3 +572,18 @@ Ghi chú:
 - **Pause:** không gài mutant P1. Bằng chứng của fault là D12 (GRV không qua batch append) đo dưới pause (phase 01b).
 - **Bug cần fault mới có bug chứng minh:** LSE = E6; misdirected = E2, E3; đĩa đầy = E4, E7, S1. Phase 01 chỉ làm sim; bug chứng minh đóng ở cổng của phase 02.
 - Bug engine tương tác với fault log/coordinator (nợ 1 và 3) không nằm trong catalog này; xem `plans/261222-m3a-engine-ben/plan.md`.
+
+### Sửa lỗi bản đúng M2a do pause làm lộ (phase 01b)
+
+Bật `--with-pause`, `kv-d12` panic "client: phản hồi ngoài giao thức" ở seed 47, 53, 158 (3/300 seed đầu), ngoài các fail safety của D12. Không phải
+do D12: nó là bug của bản đúng, lộ ở cặp (proxy kẹt commit) x (client bị pause).
+Trace seed 47: client process 20 gọi `commit` ở 5,890 s (proxy đang kẹt, vì core không append được); `RPC_TIMEOUT` (120 ms) hết hạn ở 6,010 s lúc client
+đang bị pause (6,001 s, dài 558 ms); proxy hết `COMMIT_WAIT` (240 ms) ở 6,130 s và trả reply bỏ đi `PxResp::Grv(0)` (xem `proxy::submit`) vào socket; client
+resume ở 6,559 s, timer của `call` và reply cùng sẵn sàng, `select2` ưu tiên reply nên `call` trả `Ok(Grv(0))` cho một `Commit`, `client::commit` coi là
+`Error::Unexpected` và harness panic. Giả định gãy: `begin` đã xử lý `Grv(0)` nhưng ghi chú ở đó nói "với `RPC_TIMEOUT < COMMIT_WAIT` reply này không tới được
+một `call` còn sống", đúng chỉ khi client luôn được chạy đúng lúc timer hết hạn; pause phá điều đó. Thứ tự reply/timer lúc resume phụ thuộc seed
+(~1/3).
+Sửa (`crates/vanta-kv/src/client.rs`): `commit` coi `Ok(Grv(0))` là `Unknown` (commit có thể đã vào log), cùng nhánh với `RpcError::Unknown`. Test
+`commit_reply_discarded_by_proxy_during_client_pause_is_unknown` (`crates/vanta-kv/tests/chain.rs`, 40 seed, bản đúng không `BugFlags`): trước sửa 14/40 seed `Unexpected`,
+sau sửa 0/40. Sau sửa: `kv-d12` 300 seed `--with-pause` hết panic (53 safety); `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register` 300 seed sạch (không thấy panic
+này ở bản đúng trong 300 seed vì cần proxy kẹt >= `COMMIT_WAIT` trùng pause của client; test mức proxy tạo đúng điều kiện đó).

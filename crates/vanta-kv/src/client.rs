@@ -374,6 +374,13 @@ impl Transaction<'_> {
             Ok(PxResp::Committed { cv, idx }) => Ok((cv, idx)),
             Ok(PxResp::Conflict) => Err(Error::Conflict),
             Ok(PxResp::TooOld) => Err(Error::TooOld),
+            // `Grv(0)` là reply bỏ đi của `proxy::submit` khi hết `COMMIT_WAIT` (xem `begin`): commit có thể đã vào log nên là
+            // `Unknown`. Client bị pause quá `COMMIT_WAIT` thì reply này nằm sẵn cùng timer của `call` và thắng nó, nên bất
+            // đẳng thức `RPC_TIMEOUT < COMMIT_WAIT` không đủ để loại reply này.
+            Ok(PxResp::Grv(0)) | Err(RpcError::Unknown) => {
+                self.client.stale.set(true);
+                Err(Error::Unknown)
+            }
             Ok(_) => {
                 self.client.stale.set(true);
                 Err(Error::Unexpected)
@@ -381,10 +388,6 @@ impl Transaction<'_> {
             Err(RpcError::NotSent) => {
                 self.client.stale.set(true);
                 Err(Error::NotSent)
-            }
-            Err(RpcError::Unknown) => {
-                self.client.stale.set(true);
-                Err(Error::Unknown)
             }
         }
     }
