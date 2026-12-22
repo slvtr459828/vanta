@@ -606,6 +606,24 @@ cột này nếu lệch > 10x. Bug có p ước < 10^-4 ghi kèm **chế độ w
 Đo local S1..S6 (M3a phase 04a, `SEED_EPOCH` 20, `--liveness-k 3`, `kv-random` làm base vì là workload duy nhất có cờ S nối vào):
 - **Cách hiện thực** (cờ trong `BugFlags`): S1 = `commit` trả `NoSpace` mà vẫn `settle` (đặt `D`, dọn RAM `<= D'`); S2 = dọn RAM `<= D'` trước `engine.commit`; S3 = sau restart có `D > 0` bỏ batch đầu tiên log giao (`from` của `Pull` là cận trên mở, nên "kéo từ D + 1" chỉ mất đúng một batch khi chỉ số batch lệch một, không phải khi `from` lệch một đơn vị version: một batch hiếm khi có version đúng `D + 1`); S4 = bỏ kiểm `rv < D` (engine phục vụ); S5 = bỏ `rtombs.push`; S6 = `await` buggify (40 ms) giữa quyết định phần RAM và `engine.get` / `engine.range`, chỉ khi cờ bật.
 - **S3, S4, S6 đã đỏ sau khi `kv-random` đổi** (commit `cf110c8`). Trước đó GitHub 10^4 seed (`--liveness-k 3`, epoch 20): S1 9, S2 12, S5 556 đỏ; S3, S4, S6 = 0, và K7 (`kv-bank`) 7/10^4 (run 51127839526: seed 906, 1572, 2051, 7371, 8169, 8495, 9525). Nguyên nhân 0/10^4: không `kv-*` nào đọc ở `rv` cũ hơn `D` (S4, S6; `aborted_too_old` của `kv-random` = 0), và key nóng ghi lại sau ~0,3 s nên dữ liệu S3 mất bị che. Ba thứ thêm vào `kv-random`: (1) transaction ghi lạnh (1/3 transaction, một `Set` key `c<số>` trong 2^20); S3 bỏ đúng batch KẾ `D`, mà ~95% batch là rỗng (GRV, đẩy KCV, nhịp tim; 3/65 lần bỏ có commit trong một lần đo trước khi có ghi lạnh), nên không có ghi lạnh riêng thì batch bị bỏ gần như luôn rỗng (với ghi lạnh lẫn trong transaction thường: 0/300); (2) scan lạnh `["c", "d")` (1/8 lần đọc range); (3) transaction đọc cũ (client 0 và 1, 2 s đầu, 1/5 transaction): giữ tới tuổi `WINDOW` rồi đọc dày 1,5 s qua một flush; bản đúng nhận `TooOld` (`aborted_too_old` 1680/2000 seed tổng, ~0,8 mỗi seed), S4 trả giá trị engine tại `D'` khác snapshot tại `rv` (witness đối chiếu đọc của transaction chỉ đọc), S6 lộ khi flush rơi đúng khe 40 ms của một `get`. S6 thấp nhất (0,8%) vì cần đồng thời buggify bật, key không có entry RAM `<= rv` (không ghi trong `(D cũ, rv]`) mà ghi trong `(rv, D']`, và một flush rơi trong khe; `range` không lộ S6 vì kiểm điểm bền sau lượt đọc làm lại. Mỗi lỗi mạng/crash giết transaction đọc cũ (`Transaction` giữ lỗi đầu): ~40-50% transaction đọc tới được flush. Chi phí: `kv-random` còn ~405 transaction/seed (trước 588); độ phủ storage (2000 seed, trước -> sau): `st_engine_reads` 1284 -> 1983, `st_restart_d` 419 -> 385, `st_crash_in_commit` 256 -> 229, `st_corrupt_rebuild` 30 -> 23, `st_nospace_retry` 77 -> 72, `st_rtomb_deployed` 1965 -> 1921 seed (đều >= 1% của 2000 = 20; `st_corrupt_rebuild` sát ngưỡng nhất). Điều kiện xét lại: `st_corrupt_rebuild_seeds` < 20/2000 thì giảm `STALE_ONE_IN`/số client đọc cũ.
+- **Cổng 3a-3 phần cluster, GitHub, commit `3b57311`, epoch 20, `--liveness-k 3`, pause và đĩa đầy dày bật mặc định cho `kv-*`.**
+  Bản đúng (run 51150886096): `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register` mỗi cái 10^5 seed (10 shard x 10^4), 0 fail.
+  Mutant 10^4 seed (run 51150895164), số seed đỏ: S1 293, S2 1293, S3 63, S4 4083, S5 535, S6 78; K1 7562, K2 3180, K3 575,
+  K4 8907, K5 3491, K6 9269, K7 7, K9 1498, K10 4362, C1 1160, noresolver 7494; D5 581, D6 94, D7 5778 (liveness), D8 4038,
+  D9 1036 (panic), D10 68, D11 165, D12 4161, D13 173, D14 3578, D16 1225 (liveness). Độ phủ storage, số seed có bộ đếm > 0 trên
+  10^5 (ngưỡng 1% = 1000):
+
+  | Bộ đếm | kv-random | kv-bank | kv-write-skew | kv-register |
+  |---|---|---|---|---|
+  | `st_engine_reads` | 98838 | 25461 | 19624 | 98535 |
+  | `st_restart_d` | 20309 | 19447 | 20392 | 20088 |
+  | `st_crash_in_commit` | 11971 | 11742 | 12027 | 11846 |
+  | `st_corrupt_rebuild` | 1282 | 2199 | 1280 | 1237 |
+  | `st_nospace_retry` | 3405 | 26169 | 3469 | 3449 |
+  | `st_rtomb_deployed` | 95920 | 0 | 0 | 0 |
+
+  `st_rtomb_deployed` = 0 ở bank, write-skew, register là do cấu trúc (ba workload không phát `ClearRange`), không phải cửa sổ
+  quá dài: range-tombstone được phủ bởi `kv-random` (96%) và mutant S5. Không đổi trade-off "cửa sổ = `WINDOW`".
 
 Ghi chú:
 - Cột p ước là cận dưới thô để biết cần chế độ workload nào **trước khi gài**; không phải số đo và không dùng làm tiêu chí đóng cổng.

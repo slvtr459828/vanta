@@ -27,17 +27,21 @@ của người dùng ở đầu report). Đọc thêm: ADR-0008, 0012, 0013 (K1)
 |---|---|---|---|---|---|
 | 0 | ADR-0018 (quiesce lúc `open`, meta fallback), sửa ADR-0012/0008, hợp đồng đĩa, catalog dự kiến có p ước | §16.1–2 | Done | 3d | [phase-00](./phase-00-adr-hop-dong.md) |
 | 1 | Fault đĩa trong sim: sổ fault theo sector, LSE, misdirected, đĩa đầy (tiền tố `eng-`); không cổng riêng | 3a-0 | Done | 1w | [phase-01](./phase-01-fault-sim.md) |
-| 1b | Pause trong executor; D12 đo dưới pause (track riêng) | 3a-0 | Done | 1w | [phase-01b](./phase-01b-pause.md) (D12 đo xong; bằng chứng pause = bug client `e3e1c87`; còn "4 `kv-*` sạch 10⁵ khi bật pause" chạy cùng 04a) |
+| 1b | Pause trong executor; D12 đo dưới pause (track riêng) | 3a-0 | Done | 1w | [phase-01b](./phase-01b-pause.md) (D12 đo xong; bằng chứng pause = bug client `e3e1c87`; "4 `kv-*` sạch 10⁵ khi bật pause" xong cùng 04a, run 51150886096) |
 | 2 | `vanta-btree`: pager, page, meta, commit, insert/split/get; workload `btree-engine`; chứng minh fault đĩa | 3a-1 | Done | 3w | [phase-02](./phase-02-pager-cay.md) |
 | 3 | Xoá, range scan, overflow, cache nhỏ; đo ms/seed tầng E và thời gian `open` | 3a-2 | Done (10⁶ sạch, E1..E14 đỏ, -j1 21,9 ms/seed) | 1.5w | [phase-03](./phase-03-cay-day-du.md) |
-| 4a | Storage trên engine: cửa sổ RAM, range-tombstone, flush `D`, `TooOld`, restart từ `D`, `Corrupt`, bộ đếm độ phủ | 3a-3 | Pending | 2.5w | [phase-04a](./phase-04a-storage-tren-engine.md) |
+| 4a | Storage trên engine: cửa sổ RAM, range-tombstone, flush `D`, `TooOld`, restart từ `D`, `Corrupt`, bộ đếm độ phủ | 3a-3 | Done (4 `kv-*` 10⁵ sạch, S1..S6 và catalog M1/M2a đỏ ở 10⁴, độ phủ ≥ 1% trừ `rtomb_deployed` ở 3 workload không có `ClearRange`; ms/seed M3a/M2a ≈ 1,0) | 2.5w | [phase-04a](./phase-04a-storage-tren-engine.md) |
 | 4b | Value tự mô tả, `corrupt_reached_client` | 3a-3 | Pending | 1w | [phase-04b](./phase-04b-value-tu-mo-ta.md) |
-| 5 | Kiểm đĩa thật trên GitHub (spike, replay prefix bất kỳ, binary engine) | 3a-3 | Pending | 1.5w | [phase-05](./phase-05-dia-that.md) |
+| 5 | Kiểm đĩa thật trên GitHub (spike, replay prefix bất kỳ, binary engine) | 3a-3 | Done (bản đúng 100 chu kỳ sạch, E5 bắt ở điểm đổi thứ tự) | 1.5w | [phase-05](./phase-05-dia-that.md) |
 | 6 | Cổng ra M3a: E 10⁷, 4 `kv-*` 10⁶, determinism, golden | cổng M3a | Pending | 1w | [phase-06](./phase-06-cong-ra.md) |
 
 Đường găng 0 → 1 → 2 → 3 → 4a → 4b → 6 có base 10.6w; cộng 20% dự phòng thì ≈ 12.7w. Con số này vượt cận trên 12w của
 report. Phần tăng do red team thêm quiesce/zombie, chế độ reuse cao, range-tombstone và tách 04b. Phase 01b và 05 chạy song song,
 không nằm trên đường găng.
+
+**ms/seed cluster M3a/M2a (điểm dừng 3), đo cùng job** (run 51127918272, 7 vòng xen kẽ x 150 seed, -j1): `kv-random` 105,9 →
+106,6 ms (≈ 1,01), `kv-bank` 78,4 → 74,4 ms (≈ 0,95). Xa ngưỡng 2×. Phía M3a đo trên cây đã bật pause và đĩa đầy dày mặc định
+cho `kv-*` (04a phần B).
 
 **Điểm dừng xét lại** (kế thừa từ M2a): (1) một cổng đỏ mà sửa quá 3 vòng chạy lại; (2) ms/seed tầng E > 30 ms ở phase
 03; (3) ms/seed cluster M3a/M2a > 2× trong cùng job ở phase 04a; (4) CPU-h luỹ kế vượt 780. Chạm một trong bốn điểm thì

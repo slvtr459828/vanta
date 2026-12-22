@@ -11,7 +11,7 @@ K9/C1), `crates/vanta-kv/src/{msg,client,resolver,sequencer}.rs` (`StResp`, `res
 ADR-0015 V4/V5, ADR-0017 R6, ADR-0018.
 
 ## Overview
-- Ưu tiên P1 · Pending · 2.5w.
+- Ưu tiên P1 · Done (cổng 3a-3 phần cluster xanh, xem `docs/bug-catalog.md` mục cổng 3a-3) · 2.5w.
 - Storage giữ cửa sổ `(D, applied]` trong RAM bằng `Store` hiện có, phần `≤ D` nằm trong `vanta-btree`. Restart mở engine
   tại `D` rồi kéo log từ đó, thay cho việc dựng lại từ 0.
 - Value tự mô tả và `corrupt_reached_client` nằm ở phase 04b.
