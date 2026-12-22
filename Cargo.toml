@@ -12,6 +12,7 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
+vanta-btree = { path = "crates/vanta-btree" }
 vanta-io = { path = "crates/vanta-io" }
 vanta-kv = { path = "crates/vanta-kv" }
 vanta-rt = { path = "crates/vanta-rt" }
