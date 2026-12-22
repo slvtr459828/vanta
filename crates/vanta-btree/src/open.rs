@@ -1,17 +1,19 @@
-//! `open` (ADR-0018 E-4, E-5, E-8): quiesce, chọn meta, đi cây dựng tập trống, ghi meta khởi động.
+//! `open` (ADR-0018 E-4, E-5, E-5b, E-8): quiesce, chọn meta, đi cây dựng tập trống, quét `write_gen` đã có trên đĩa.
 //!
-//! Meta khởi động (làm rõ E-2/E-4, ghi ở ADR): mỗi `open` ghi một meta mới (cùng root, cùng `D`) với `seq` lớn hơn mọi `seq`
-//! đã thấy. Lý do: `write_gen = seq`, và một commit chết giữa chừng để lại page `wgen = seq_cũ + 1` ở chỗ trống; nếu commit
-//! kế của incarnation sau cũng mang `seq` đó, một lost write ở đúng page đó để lại page cũ tự nhất quán và qua được E-3.
+//! `open` không ghi meta (trừ khi tạo file mới) mà chỉ `sync` để trạng thái đã chọn bền. `seq` kế của commit phải lớn hơn mọi `write_gen` có thể còn trên đĩa: một
+//! commit chết giữa chừng (hoặc hỏng `NoSpace`) để lại page `wgen = seq` của nó ở chỗ chưa thuộc cây nào, kể cả ngoài
+//! `page_count`; nếu commit sau dùng lại đúng `seq` đó và write của nó vào page trùng số bị lost, page cũ tự nhất quán
+//! cùng `write_gen` lọt qua kiểm E-3. Nên `open` đọc header mọi page và đặt sàn `seq` qua `max_wgen`, không dựa vào meta
+//! (meta chỉ nhớ `seq` của commit ĐÃ xong).
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use vanta_io::IoBuf;
-use vanta_rt::{IoError, disk, sleep};
+use vanta_rt::{File, IoError, disk, sleep};
 
 use crate::commit::sync;
 use crate::meta::{self, Meta};
-use crate::page::{self, Child, Node, PAGE, Page};
+use crate::page::{self, Child, Node, PAGE, Page, check_header};
 use crate::pager::{CACHE_PAGES, CACHE_PAGES_TINY, Inner, io};
 use crate::{E10, E14, Engine, EngineError, ZOMBIE_MAX};
 
@@ -29,6 +31,27 @@ async fn read_slot(
         Err(IoError::Io(_)) => Ok(None),
         Err(e) => Err(io(e)),
     }
+}
+
+/// `write_gen` lớn nhất của page có crc hợp lệ trong `[2, len / PAGE)` (mọi `kind`, mọi `page_no`: page lạc chỗ vẫn mang
+/// `wgen` thật). Page EIO hoặc hỏng crc bỏ qua: nếu sau này nó được cấp lại mà write bị lost thì đọc lại vẫn hỏng, ra
+/// `Corrupt` chứ không lọt. Gọi sau quiesce: không còn write mồ côi nào đáp xuống sau lần quét.
+async fn max_wgen(file: &File) -> Result<u64, EngineError> {
+    let pages = file.len().map_err(io)? / PAGE as u64;
+    let mut max = 0;
+    for no in 2..pages {
+        let (r, buf) = file.read_at(IoBuf::zeroed(PAGE), no * PAGE as u64).await;
+        match r {
+            Ok(PAGE) => {
+                if let Ok((_, _, wgen)) = check_header(&buf, true) {
+                    max = max.max(wgen);
+                }
+            }
+            Ok(_) | Err(IoError::Io(_)) => {}
+            Err(e) => return Err(io(e)),
+        }
+    }
+    Ok(max)
 }
 
 pub(crate) async fn open<const B: u32>(path: &str) -> Result<Engine<B>, EngineError> {
@@ -78,33 +101,28 @@ pub(crate) async fn open<const B: u32>(path: &str) -> Result<Engine<B>, EngineEr
     }
 
     // E-5: slot hợp lệ có `seq` lớn nhất trước (E10: slot 0 trước), root của nó phải đọc được, không thì lùi.
-    let mut cands: Vec<(u64, Meta)> = (0..2u64)
-        .filter_map(|s| slots[s as usize].map(|m| (s, m)))
-        .collect();
+    let mut cands: Vec<Meta> = slots.into_iter().flatten().collect();
     if B != E10 {
-        cands.sort_by_key(|(_, m)| std::cmp::Reverse(m.seq));
+        cands.sort_by_key(|m| std::cmp::Reverse(m.seq));
     }
-    let max_seen = cands.iter().map(|(_, m)| m.seq).max().unwrap_or(0);
-    let Some(&(_, first)) = cands.first() else {
+    let max_seen = cands.iter().map(|m| m.seq).max().unwrap_or(0);
+    let Some(&first) = cands.first() else {
         return Err(EngineError::Corrupt { page: 0 });
     };
     let inner = Rc::new(Inner::<B>::new(Rc::clone(&file), first, cap));
     let mut chosen = None;
-    for (i, (slot, m)) in cands.iter().enumerate() {
-        inner.meta.set(*m);
+    for m in cands {
+        inner.meta.set(m);
         match inner.read_node(m.root, m.root_gen).await {
             Ok(_) => {
-                // Lùi, hoặc có slot không giải mã được mà không trắng (có thể là meta mới hơn đã hỏng): `seq` kế phải nhảy
-                // qua mọi wgen còn dở dang của slot đó.
-                let hurt = slots.iter().zip(blank).any(|(s, z)| s.is_none() && !z);
-                chosen = Some((*slot, *m, i > 0 || hurt));
+                chosen = Some(m);
                 break;
             }
             Err(EngineError::Corrupt { .. }) => {}
             Err(e) => return Err(e),
         }
     }
-    let Some((_, m, fell_back)) = chosen else {
+    let Some(m) = chosen else {
         return Err(EngineError::Corrupt { page: 0 });
     };
 
@@ -124,17 +142,11 @@ pub(crate) async fn open<const B: u32>(path: &str) -> Result<Engine<B>, EngineEr
     }
     *inner.free.borrow_mut() = (2..m.page_count).filter(|p| !live.contains(p)).collect();
 
-    // Meta khởi động.
-    let mut seq = max_seen.max(m.seq) + 1 + if fell_back { 2 } else { 0 };
-    if seq % 2 == m.seq % 2 {
-        seq += 1;
-    }
-    let boot = Meta { seq, ..m };
-    file.write_at(meta::encode(seq % 2, &boot), (seq % 2) * PAGE as u64)
-        .await
-        .0
-        .map_err(io)?;
+    // Trạng thái đã chọn có thể mới chỉ NHÌN THẤY (write của incarnation trước chưa sync): `durable_point()` báo `D` của nó
+    // nên nó phải bền trước khi trả, không thì crash máy sau đó làm `D` lùi dù engine đã báo. `sync` lỗi thì `crash_self`.
     sync::<B>(&file).await?;
-    inner.meta.set(boot);
+    // Sàn `seq` cho commit: qua mọi `seq` của meta hợp lệ và mọi `write_gen` còn trên đĩa. Commit chọn `seq` cùng chẵn lẻ
+    // với slot đối diện meta đang dùng nên không bao giờ ghi đè bản hợp lệ duy nhất.
+    inner.burned.set(max_seen.max(max_wgen(&file).await?));
     Ok(Engine { inner })
 }

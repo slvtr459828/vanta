@@ -257,3 +257,57 @@ fn zombie_max_covers_the_sim_fault_config() {
         worst_write.as_nanos()
     );
 }
+
+/// Commit chết giữa chừng để lại page `wgen` lớn hơn mọi `seq` của meta, kể cả ngoài `page_count`: sau `open`, `seq` của commit
+/// kế phải vượt nó (không thì lost write ở page đó để lại page cũ cùng `write_gen` lọt qua kiểm E-3). Page hỏng crc bỏ qua.
+#[test]
+fn open_floors_seq_above_every_wgen_left_on_disk() {
+    use vanta_btree::format::{Node, PAGE, Page, decode_meta, encode_page};
+    if !SIM_BACKEND {
+        return;
+    }
+    const STRAY: u64 = 1000;
+    run(3, async move {
+        let p = machine();
+        on(p, async move {
+            let e = E::open("eng-t").await.unwrap();
+            e.commit(&batch(100, 20, 1), 1).await.unwrap(); // meta.seq = 1
+        })
+        .await;
+        sim::crash_process(p).unwrap();
+        restart(p).unwrap();
+        on(p, async move {
+            // Page mồ côi: một ngoài `page_count` (nối dài file) với wgen = STRAY; một ngay sau đó hỏng crc (không được tính).
+            let f = disk::open("eng-t", false).unwrap();
+            let stray = Page {
+                no: 40,
+                wgen: STRAY,
+                node: Node::Leaf(Vec::new()),
+            };
+            f.write_at(encode_page(&stray), 40 * PAGE as u64)
+                .await
+                .0
+                .unwrap();
+            let mut junk = encode_page(&Page {
+                wgen: 5_000_000,
+                no: 41,
+                ..stray.clone()
+            });
+            junk[100] ^= 1;
+            f.write_at(junk, 41 * PAGE as u64).await.0.unwrap();
+            f.sync().await.unwrap();
+            let e = E::open("eng-t").await.unwrap();
+            assert_eq!(e.durable_point(), 1);
+            e.commit(&batch(100, 20, 2), 2).await.unwrap();
+            let mut seq = 0;
+            for s in 0..2u64 {
+                let (r, b) = f.read_at(IoBuf::zeroed(PAGE), s * PAGE as u64).await;
+                r.unwrap();
+                seq = seq.max(decode_meta(s, &b).map_or(0, |m| m.seq));
+            }
+            assert!(seq > STRAY, "seq {seq} không vượt wgen mồ côi {STRAY}");
+            assert!(seq < 5_000_000, "page hỏng crc không được tính vào sàn");
+        })
+        .await;
+    });
+}

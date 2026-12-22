@@ -21,10 +21,15 @@ Engine là một B+tree COW **một version** trên một file `Disk` (crate `va
 
 **E-5b Làm rõ khi hiện thực (phase 02).**
 - Hai slot meta đều toàn byte 0 nghĩa là file chưa từng commit (tạo dở, crash trước lần sync đầu): `open` khởi tạo cây rỗng (page 2 là leaf rỗng, meta seq 0). Slot hỏng không toàn 0 thì vẫn là `Corrupt`.
-- Meta khởi động: sau khi chọn meta và dựng `free`, `open` ghi lại một meta mới với `seq = max(seq đã thấy ở cả hai slot, seq đã chọn) + 1` (cộng thêm 2 khi phải lùi hoặc có slot hỏng), cùng root/`D`, rồi `sync`. Lý do: commit chết giữa chừng đã ghi page dở dang mang `write_gen = seq` của nó; nếu commit kế tiếp dùng lại đúng `seq` đó thì page dở dang lọt qua kiểm E-3 (lost write cùng `write_gen`). Đẩy `seq` qua mọi giá trị đã từng xuất hiện đóng lỗ này.
-- Slot đích của meta khởi động đảo chẵn lẻ nếu `seq%2` trùng slot đang giữ meta được chọn, để không bao giờ ghi đè bản hợp lệ duy nhất.
+- `open` không ghi meta (ngoài tạo file mới). Meta đang dùng là bản được chọn; commit kế đi vào slot đối diện (xem E-5c). `open` `sync` file trước khi trả: meta được chọn có thể mới chỉ nhìn thấy (write của incarnation trước chưa sync, process crash không làm mất nó), mà `durable_point()` báo `D` của nó; không `sync` thì crash máy sau đó làm `D` lùi dù engine đã báo.
 
-**E-5c `seq` đã đốt.** Commit hỏng (NoSpace, lỗi write) hoặc bị huỷ sau khi đã phát write để lại page dở dang mang `write_gen = seq` của nó. Commit kế trong cùng process không được dùng lại `seq` đó: nếu write của nó tới page trùng số bị lost write, page dở dang cùng `write_gen` lọt qua kiểm E-3. Engine nhớ `seq` lớn nhất đã phát write và chọn `seq` kế cùng chẵn lẻ (slot meta) nhưng lớn hơn nó. Đi cây có trần `MAX_DEPTH` (32 tầng): vòng con trỏ cho `Corrupt`, không đệ quy vô hạn.
+**E-5c Sàn `seq`.** Commit chết giữa chừng (crash), hỏng (NoSpace, lỗi write) hoặc bị huỷ sau khi đã phát write để lại page dở dang mang `write_gen = seq` của nó, ở chỗ chưa thuộc cây nào, kể cả ngoài `page_count`. Commit kế không được dùng lại `seq` đó: nếu write của nó tới page trùng số bị lost write, page dở dang cùng `write_gen` lọt qua kiểm E-3. Meta không nhớ được `seq` này (nó chỉ nhớ commit đã xong; crash trước meta, hoặc meta lùi, làm mất), nên:
+- Sau quiesce, `open` đọc header mọi page trong `[2, file_len / PAGE)` (kể cả ngoài `page_count`), lấy `max_wgen` trên các page có crc hợp lệ (mọi `kind`, mọi `page_no`: page lạc chỗ vẫn mang `wgen` thật). Sàn `seq` = `max(seq meta hợp lệ, max_wgen)`.
+- Commit chọn `seq` nhỏ nhất lớn hơn sàn và khác chẵn lẻ với `seq` của meta đang dùng (slot đối diện, không đè bản hợp lệ duy nhất). Trong một incarnation, sàn nâng lên `seq` của mỗi commit đã phát write (kể cả commit hỏng).
+- Page EIO hoặc hỏng crc bị bỏ qua. Nếu sau này nó được cấp lại mà write bị lost, đọc lại vẫn EIO/hỏng crc (LSE, xé, bit rot chỉ mất khi page được ghi đè trọn), tức `Corrupt`, không lọt. Page crc hợp lệ nhìn thấy lúc `open` đều có mặt trong `max_wgen`; phiên bản cũ hơn của cùng chỗ mà crash máy có thể làm lộ lại luôn có `wgen` không lớn hơn phiên bản đang nhìn thấy (seq tăng đơn điệu qua mọi incarnation theo quy nạp).
+Bản đầu của ADR này ghi một meta khởi động với `seq` đẩy lên (cộng 2 khi lùi) để đoán `seq` đã mất; quét page đọc thẳng nó nên meta khởi động bỏ.
+
+Đi cây có trần `MAX_DEPTH` (32 tầng): vòng con trỏ cho `Corrupt`, không đệ quy vô hạn.
 
 **E-6 Thứ tự commit.** Mọi write COW hoàn tất, `sync`, ghi meta, `sync`, rồi mới nhả page cũ. Chờ N write: `spawn` mỗi write kèm `oneshot`, commit chờ tất cả; không thêm `join_all` vào runtime (hai người dùng chưa tồn tại). `sync` lỗi thì `crash_self` (`disk-contract.md`), không retry. `NoSpace` giữa commit thì **chờ mọi write đã phát của commit đó trả về** rồi mới đưa page vừa cấp về tập trống (write chưa về có thể vẫn đáp xuống page đó).
 
@@ -41,7 +46,8 @@ Engine là một B+tree COW **một version** trên một file `Disk` (crate `va
 ## Trade-off
 - Giá phải trả:
   - Mỗi `open` tốn thêm `ZOMBIE_MAX` sim-time; đúng đắn dựa vào giả định trần trễ zombie trên backend thật.
-  - `open` đi cây nên restart O(số page sống); không merge page khi xoá nên số page tăng theo lịch sử xoá.
+  - `open` đi cây (O(số page sống)) và đọc header mọi page trong file để đặt sàn `seq` (E-5c), nên restart O(số page trong file), kể cả page trống chưa dùng lại; file chỉ thu khi cắt thủ công; không merge page khi xoá nên số page tăng theo lịch sử xoá.
+  - `open` không ghi meta khởi động nên từ `open` tới commit đầu tiên chỉ có một bản meta hợp lệ: hỏng nó (bit rot, LSE) trong khoảng đó là `Corrupt{0}` và dựng lại, thay vì lùi về bản sao.
   - Không có đọc ở `rv < D`; mỗi storage giữ cửa sổ mutation (`WINDOW`) trong RAM.
   - Không có prefix compression: chỗ chứa lớn hơn.
   - Value tối đa 128 KiB, key tối đa 1 KiB; vượt là lỗi lập trình ở client, chưa có lỗi có kiểu.

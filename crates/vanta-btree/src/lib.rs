@@ -4,7 +4,7 @@
 //! - Format: `page` (page cây), `meta` (page 0/1). Mọi trường little-endian, `PAGE_EPOCH` riêng.
 //! - Commit (E-6): xây cây mới trong RAM, ghi mọi page COW song song, `sync`, ghi meta `seq % 2`, `sync`, rồi nhả page cũ vào
 //!   hàng chờ tới khi không còn vé đọc của root cũ (E-7).
-//! - `open` (E-4, E-5, E-8): chờ `ZOMBIE_MAX`, chọn meta theo `seq` (có fallback), đi cây dựng tập trống, ghi meta khởi động.
+//! - `open` (E-4, E-5, E-8): chờ `ZOMBIE_MAX`, chọn meta theo `seq` (có fallback), đi cây dựng tập trống, quét `write_gen` trên đĩa để đặt sàn `seq`.
 //!
 //! `Engine<const B: u32>`: `B != OK` gài một mutant (E1..E10, E14) cho workload `btree-engine`; bản đúng không có nhánh runtime.
 #![forbid(unsafe_code)]
@@ -79,7 +79,8 @@ pub struct Engine<const B: u32 = OK> {
 }
 
 impl<const B: u32> Engine<B> {
-    /// Mở (tạo mới nếu file chưa có hoặc chưa từng commit), chờ `ZOMBIE_MAX`, chọn meta, đi cây dựng tập trống.
+    /// Mở (tạo mới nếu file chưa có hoặc chưa từng commit), chờ `ZOMBIE_MAX`, chọn meta, đi cây dựng tập trống, đọc header
+    /// mọi page để `seq` kế vượt mọi `write_gen` còn trên đĩa (tốn O(số page trong file)).
     pub async fn open(path: &str) -> Result<Engine<B>, EngineError> {
         open::open::<B>(path).await
     }
