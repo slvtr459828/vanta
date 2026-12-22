@@ -111,14 +111,14 @@ fn kv_bank_reaches_resolver_expire_and_too_old() {
 const BUGS: [(&str, u64); 10] = [
     ("kv-noresolver", 0),
     ("kv-k1", 0),
-    ("kv-k2", 0),
-    ("kv-k3", 22),
+    ("kv-k2", 11),
+    ("kv-k3", 24),
     ("kv-k4", 0),
     ("kv-k5", 1),
     ("kv-k6", 0),
-    ("kv-k9", 7),
+    ("kv-k9", 0),
     ("kv-k10", 0),
-    ("kv-c1", 5),
+    ("kv-c1", 12),
 ];
 
 #[test]
@@ -160,20 +160,21 @@ fn try_run(name: &str, seed: u64) -> Result<SeedReport, String> {
 /// Fixture M2a (phase 05b) và K7 (về bảng sau khi checker đo lại tuổi `too_old` theo `WINDOW`): (workload, seed fail thấp
 /// nhất ở dải đã đo). K7 p thấp (2/10^4) nên bảng này KHÔNG quét các seed nhỏ hơn như `BUGS`; test chỉ khẳng định seed đó đỏ
 /// (verdict hoặc panic) và repro cho đúng kết quả cũ. D5/D8/D10/D11 chạy lịch chaos tường minh (`kv_sched`).
-const M2A_BUGS: [(&str, u64); 11] = [
-    // K7 (p ~ 2/10^4) hết đỏ trong 300 seed sau khi storage chạy trên engine (digest đổi); đo lại bằng 10^4 seed trên GitHub ở phần B rồi thêm lại.
-    // Seed bên dưới đo lại ở `SEED_EPOCH` 20 (pause và đĩa đầy dày bật mặc định cho `kv-*`), 300 seed đầu mỗi mutant.
-    ("kv-d5", 9),
-    ("kv-d6", 58),
-    ("kv-d7", 2),
+const M2A_BUGS: [(&str, u64); 12] = [
+    // K7 (kv-bank, p ~ 7/10^4): seed đỏ thấp nhất của 10^4 seed GitHub (run 51127839526), repro cùng digest ở local.
+    ("kv-k7", 906),
+    // Seed bên dưới đo lại sau khi `kv-random` thêm transaction ghi lạnh, scan lạnh và đọc cũ (`SEED_EPOCH` 20), 300 seed đầu mỗi mutant.
+    ("kv-d5", 4),
+    ("kv-d6", 4),
+    ("kv-d7", 1),
     ("kv-d8", 1),
     ("kv-d9", 4),
-    ("kv-d10", 85),
-    ("kv-d11", 45),
-    ("kv-d12", 1),
-    ("kv-d13", 8),
+    ("kv-d10", 205),
+    ("kv-d11", 27),
+    ("kv-d12", 0),
+    ("kv-d13", 37),
     ("kv-d14", 2),
-    ("kv-d16", 3),
+    ("kv-d16", 0),
 ];
 
 #[test]
@@ -195,10 +196,17 @@ fn m2a_mutants_fail_at_their_first_seed_and_repro_is_identical() {
     }
 }
 
-/// Mutant S của storage trên engine (M3a phase 04a): seed fail thấp nhất ở dải đã đo (`docs/bug-catalog.md`). Như `M2A_BUGS`, bảng KHÔNG
-/// quét các seed nhỏ hơn (p thấp: S1/S2 ~ 2-3/10^3). S3, S4 và S6 chưa bị bắt ở 10^3 seed trên `kv-random` (cần đọc ở `rv` cũ hơn
-/// `D` hoặc khoá lạnh được đọc sau khi mất; xem catalog): chưa có dòng ở đây cho tới khi đo 10^4 seed trên GitHub.
-const S_BUGS: [(&str, u64); 3] = [("kv-s1", 426), ("kv-s2", 111), ("kv-s5", 20)];
+/// Mutant S của storage trên engine (M3a phase 04a): seed fail thấp nhất ở dải đã đo, 300 seed đầu (`docs/bug-catalog.md`). Như `M2A_BUGS`,
+/// bảng KHÔNG quét các seed nhỏ hơn. S3 cần restart sau flush có batch KẾ `D` mang một ghi lạnh, S4 và S6 cần đọc ở `rv` cũ hơn `D`:
+/// `kv-random` có transaction ghi lạnh, scan lạnh và đọc cũ cho các điều kiện đó.
+const S_BUGS: [(&str, u64); 6] = [
+    ("kv-s1", 45),
+    ("kv-s2", 17),
+    ("kv-s3", 63),
+    ("kv-s4", 8),
+    ("kv-s5", 1),
+    ("kv-s6", 132),
+];
 
 #[test]
 fn storage_mutants_fail_at_their_first_seed_and_repro_is_identical() {

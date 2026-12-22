@@ -4,7 +4,8 @@
 //!
 //! # Bản đúng và fixture đột biến
 //! `KvRandom<OK>` (`kv-random`) chạy ba kiểu transaction: ghi mù, chỉ đọc, và trộn đọc-ghi trên 16 key chung (tranh chấp
-//! cao): resolver phải bắt `Conflict` để lịch sử vẫn serializable theo `(cv, idx)`. Các fixture CỐ Ý fail
+//! cao): resolver phải bắt `Conflict` để lịch sử vẫn serializable theo `(cv, idx)`. Thêm cho storage trên engine (M3a phase 04a):
+//! transaction ghi key lạnh, scan key lạnh và transaction đọc cũ (`stale_reads`, xem các hằng `COLD_*`, `STALE_*`). Các fixture CỐ Ý fail
 //! (`golden = false`, không vào CI), mỗi cái chứng minh witness có răng:
 //! - `NORESOLVER` (`kv-noresolver`): proxy bỏ qua resolver (`BugFlags::no_resolver`) => lost update/write skew;
 //! - `K4` (`kv-k4`): storage trả đọc khi `applied < rv` (`BugFlags::k4`);
@@ -18,10 +19,13 @@
 //!   khi chưa có recovery.
 //! - `C1` (`kv-c1`): storage sau restart bỏ chờ khi log im lặng, tức cần cả restart storage lẫn cú cắt làm log im (`BugFlags::c1`).
 //!   K7 và K10 nằm ở `kv-bank` (transaction ngủ; marker trùng).
+use std::cell::Cell;
+
 use vanta_kv::BugFlags;
 use vanta_kv::client::{Client, Error, Transaction};
+use vanta_kv::resolver::WINDOW;
 use vanta_kv::types::KeyRange;
-use vanta_rt::Duration;
+use vanta_rt::{Duration, now, sleep};
 use vanta_sim::{Ctx, Verdict, Workload};
 
 use crate::history::{Op, Outcome, Recorder};
@@ -32,6 +36,24 @@ use crate::kv_sched::Sched;
 use crate::witness;
 
 const KEYS: u64 = 16;
+/// Key lạnh `c<số>` (storage trên engine, M3a phase 04a): không gian rộng nên hiếm bị ghi lại, giá trị ghi một lần nằm yên trong engine.
+/// Key nóng bị ghi đè sau ~0,3 s nên không đọc lại được dữ liệu mất do restart (S3). Hai việc: transaction "ghi lạnh" (`1/COLD_PUT_ONE_IN`
+/// transaction, chỉ một `Set` key lạnh) và scan `["c", "d")` trong transaction đọc (`1/COLD_SCAN_ONE_IN` mỗi lần đọc range).
+/// Lý do cần transaction ghi lạnh riêng: restart kéo log từ `D` mà S3 bỏ đúng batch KẾ `D`, và gần như mọi batch là rỗng (GRV, đẩy KCV,
+/// nhịp tim; chỉ ~5% mang commit), nên batch bị bỏ phải có xác suất đáng kể là một ghi lạnh.
+const COLD: u64 = 1 << 20;
+const COLD_PUT_ONE_IN: u64 = 3;
+const COLD_SCAN_ONE_IN: u64 = 8;
+/// Số key lạnh tối đa một lần scan (đủ cả seed).
+const COLD_SCAN_LIMIT: usize = 1024;
+/// Transaction đọc cũ (S4, S6): client 0 và 1 giữ transaction tới tuổi `WINDOW` rồi đọc liên tục thêm `STALE_READS_FOR`, qua một lần flush
+/// của storage, để có đọc ở `rv` thấp hơn `D`. Chỉ khởi động trong `STALE_START_WITHIN` đầu của seed (giữ xong trước pha heal, nếu không
+/// client đó không kịp commit transaction mới cho liveness), xác suất `1/STALE_ONE_IN` mỗi transaction. Đọc dày (`STALE_GAP` nhỏ) vì S6
+/// chỉ lộ khi một flush rơi vào đúng khe 40 ms của một đọc.
+const STALE_READS_FOR: Duration = Duration::from_millis(1_500);
+const STALE_START_WITHIN: Duration = Duration::from_secs(2);
+const STALE_GAP: Duration = Duration::from_millis(1);
+const STALE_ONE_IN: u64 = 5;
 
 pub const OK: u8 = 0;
 pub const NORESOLVER: u8 = 1;
@@ -91,6 +113,25 @@ fn rand_range() -> KeyRange {
     KeyRange::new(key(a.min(b)), key(a.max(b) + u64::from(a == b)))
 }
 
+async fn get_op(rec: &Recorder, idx: usize, t: &mut Transaction<'_>) -> Result<(), Error> {
+    let k = key(below(KEYS));
+    let value = t.get(&k).await?;
+    rec.op(idx, Op::Get { key: k, value });
+    Ok(())
+}
+
+async fn range_op(
+    rec: &Recorder,
+    idx: usize,
+    t: &mut Transaction<'_>,
+    range: KeyRange,
+    limit: usize,
+) -> Result<(), Error> {
+    let rows = t.get_range(&range, limit).await?;
+    rec.op(idx, Op::Range { range, limit, rows });
+    Ok(())
+}
+
 /// Chạy phần đọc/ghi của một transaction. `Err` = bỏ giữa chừng.
 async fn run_ops(
     rec: &Recorder,
@@ -107,19 +148,19 @@ async fn run_ops(
             _ => below(4),
         };
         match kind {
-            0 => {
-                let k = key(below(KEYS));
-                let value = t.get(&k).await?;
-                rec.op(idx, Op::Get { key: k, value });
+            0 => get_op(rec, idx, t).await?,
+            1 if below(COLD_SCAN_ONE_IN) == 0 => {
+                // Scan cả không gian key lạnh ("c" < "d"): chỗ duy nhất đọc lại dữ liệu lạnh sau restart.
+                let r = KeyRange::new(b"c".to_vec(), b"d".to_vec());
+                range_op(rec, idx, t, r, COLD_SCAN_LIMIT).await?;
             }
             1 => {
-                let range = rand_range();
                 let limit = 1 + usize::try_from(below(5)).expect("small");
-                let rows = t.get_range(&range, limit).await?;
-                rec.op(idx, Op::Range { range, limit, rows });
+                range_op(rec, idx, t, rand_range(), limit).await?;
             }
             2 => {
-                let (k, value) = (key(below(KEYS)), format!("{id}.{n}").into_bytes());
+                let k = key(below(KEYS));
+                let value = format!("{id}.{n}").into_bytes();
                 t.set(&k, &value);
                 rec.op(idx, Op::Set { key: k, value });
             }
@@ -133,8 +174,33 @@ async fn run_ops(
     Ok(())
 }
 
+/// Đọc cũ: transaction đã giữ tới tuổi `WINDOW`, rồi đọc liên tục (get nóng, thỉnh thoảng range) trong `STALE_READS_FOR`. Bản đúng nhận
+/// `TooOld` ngay khi flush đẩy `D` qua `rv` (abort hợp lệ theo witness (c), (d)); bản bỏ kiểm `rv < D` (S4) hoặc chụp RAM rồi mới lấy vé
+/// engine (S6) trả giá trị của engine tại `D' > rv`, khác trạng thái tại `rv`: witness đối chiếu đọc của transaction chỉ đọc với
+/// snapshot tại `rv`.
+async fn stale_reads(rec: &Recorder, idx: usize, mut t: Transaction<'_>) -> bool {
+    sleep(Duration::from_micros(WINDOW)).await;
+    let end = now() + STALE_READS_FOR;
+    while now() < end {
+        let r = if below(4) == 0 {
+            let limit = 1 + usize::try_from(below(5)).expect("small");
+            range_op(rec, idx, &mut t, rand_range(), limit).await
+        } else {
+            get_op(rec, idx, &mut t).await
+        };
+        // Mọi lỗi (kể cả `TooOld`, `Reset` do fault) kết thúc transaction: `Transaction` giữ lỗi đầu tiên.
+        if let Err(e) = r {
+            return abort(rec, idx, e);
+        }
+        sleep(STALE_GAP).await;
+    }
+    rec.finish(idx, Outcome::ReadOnly);
+    false
+}
+
 impl<const BUG: u8> Scenario for KvRandom<BUG> {
-    type State = ();
+    /// Lúc `txn` đầu tiên của seed (ns, 0 = chưa có): mốc cho `STALE_START_WITHIN`.
+    type State = Cell<u64>;
     const SCHED: Sched = match BUG {
         D5 | D5_CTL => Sched::LockedLogsRestart,
         D8 | D8_CTL => Sched::LogRot,
@@ -143,10 +209,24 @@ impl<const BUG: u8> Scenario for KvRandom<BUG> {
         _ => Sched::None,
     };
 
-    async fn txn(rec: &Recorder, _: &(), cl: &Client, cid: u8) -> bool {
+    async fn txn(rec: &Recorder, start: &Cell<u64>, cl: &Client, cid: u8) -> bool {
         let Some((id, idx, mut t)) = begin(rec, cl, cid).await else {
             return false;
         };
+        if start.get() == 0 {
+            start.set(now().as_nanos());
+        }
+        let early = now().as_nanos() - start.get() < STALE_START_WITHIN.as_nanos();
+        if cid < 2 && early && below(STALE_ONE_IN) == 0 {
+            return stale_reads(rec, idx, t).await;
+        }
+        if below(COLD_PUT_ONE_IN) == 0 {
+            let k = format!("c{:07}", below(COLD)).into_bytes();
+            let value = id.to_be_bytes().to_vec();
+            t.set(&k, &value);
+            rec.op(idx, Op::Set { key: k, value });
+            return commit_marked(rec, idx, id, cid, t).await;
+        }
         let mode = below(MODES);
         if let Err(e) = run_ops(rec, idx, id, mode, &mut t).await {
             return abort(rec, idx, e);
