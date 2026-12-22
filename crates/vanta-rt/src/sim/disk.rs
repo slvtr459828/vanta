@@ -212,19 +212,26 @@ pub(crate) fn complete(e: &Executor, id: u64) {
                     }
                 }
                 DiskIo::Write { off } => {
-                    if f.enabled && e.incarnation(who.0) != who.1 {
-                        faults::fault(e, FaultKind::ZombieWrite, u64::from(who.0.as_u32()), off);
-                    }
                     let len = buf.len() as u64;
                     if !m.disk.fits(file, off + len) {
                         // Đĩa đầy: từ chối đồng bộ, không byte nào được ghi.
                         e.event(TAG_DISK_DONE, off, u64::MAX - len);
                         Err(IoError::NoSpace)
                     } else {
+                        // Chỉ write thật sự đáp xuống mới là zombie (write bị từ chối `NoSpace` không để lại gì).
+                        if f.enabled && e.incarnation(who.0) != who.1 {
+                            faults::fault(
+                                e,
+                                FaultKind::ZombieWrite,
+                                u64::from(who.0.as_u32()),
+                                off,
+                            );
+                        }
                         match faults::misdirect_target(e, &f, &m.disk, file, off, len) {
                             Some(to) => {
-                                m.disk.write_misdirected(file, off, to, &buf, who);
-                                faults::fault(e, FaultKind::MisdirectedWrite, off, to);
+                                if m.disk.write_misdirected(file, off, to, &buf, who) {
+                                    faults::fault(e, FaultKind::MisdirectedWrite, off, to);
+                                }
                             }
                             None => m.disk.write(file, off, &buf, who),
                         }

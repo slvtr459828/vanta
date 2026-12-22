@@ -388,7 +388,8 @@ impl Disk {
 
     /// Write bị chuyển hướng: file dài ra như write đúng chỗ (kích thước là metadata, không đi lạc), nhưng dữ liệu đáp xuống
     /// `actual`. Đích đúng giữ dữ liệu cũ, chỗ đáp bị đè; sổ fault ghi cả hai (`MisdirectTarget`/`MisdirectVictim`).
-    /// Chỉ gọi cho file trong phạm vi.
+    /// Chỉ gọi cho file trong phạm vi. Trả `false` (không làm gì) khi write rỗng hoặc file đã giải phóng: người gọi không
+    /// đếm fault.
     pub(crate) fn write_misdirected(
         &mut self,
         f: FileId,
@@ -396,9 +397,9 @@ impl Disk {
         actual: u64,
         data: &[u8],
         who: Who,
-    ) {
+    ) -> bool {
         if data.is_empty() || self.files[f].freed {
-            return;
+            return false;
         }
         let len = data.len() as u64;
         if intended + len > self.files[f].vis_len {
@@ -422,6 +423,7 @@ impl Disk {
             BadReason::MisdirectVictim,
             seq,
         );
+        true
     }
 
     fn push_write(&mut self, f: FileId, off: u64, data: &[u8], who: Who) -> u64 {
