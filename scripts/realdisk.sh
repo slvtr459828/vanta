@@ -51,7 +51,7 @@ for ((s = FIRST; s < FIRST + CYCLES; s++)); do
   wait "$pid" 2>/dev/null || true
   umount "$MNT"; dmsetup remove lw
 
-  nr=$(replay-log --log "$L" --number-entries)
+  nr=$(replay-log --log "$L" --num-entries)
   # Mọi entry: FUA (điểm cắt ngay sau nó) và MARK (mark thứ i = done-i).
   listing=$(replay-log --log "$L" --replay /dev/null -v |
     awk '/^replaying/ { split($2, a, "@"); if ($0 ~ /FUA/) print "F", a[1]; if ($0 ~ /MARK/) print "M", a[1] }')
