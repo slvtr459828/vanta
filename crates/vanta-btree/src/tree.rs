@@ -1,15 +1,16 @@
 //! Cây B+ COW: áp một batch đã sắp xếp lên cây, trả các "mảnh" thay thế gốc con. Sửa một leaf thì sinh page mới cho leaf
-//! đó và mọi tổ tiên tới root; subtree không có sửa đổi giữ nguyên con trỏ. Chưa có xoá/gộp page (phase 03).
+//! đó và mọi tổ tiên tới root; subtree không có sửa đổi giữ nguyên con trỏ. Xoá: leaf rỗng gỡ khỏi cha, branch còn một con
+//! thu về con đó (kể cả root); không merge hay chia lại page thiếu (cây có thể lệch tầng, mọi đường đi theo kind của page).
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use crate::EngineError;
-use crate::page::{Child, Key, Node, Page, Value, branch_cap, branch_cell, leaf_cap, leaf_cell};
+use crate::page::{Child, Key, Node, Page, Val, branch_cap, branch_cell, leaf_cap, leaf_cell};
 use crate::pager::{Inner, Plan};
+use crate::{E11, EngineError};
 
-/// Một cặp `(key, value)` của batch (đã sắp xếp, không trùng khoá).
-pub(crate) type Edit<'a> = (&'a [u8], &'a [u8]);
+/// Một sửa đổi của batch (đã sắp xếp, không trùng khoá): `None` là xoá. Value lớn đã được dựng chuỗi overflow.
+pub(crate) type Edit<'a> = (&'a [u8], &'a Option<Val>);
 
 /// Kết quả thay một node: một hoặc nhiều page. `low` của mảnh `j >= 1` là khoá phân cách đưa lên cha.
 pub(crate) struct Piece {
@@ -31,7 +32,7 @@ fn emit<const B: u32>(inner: &Inner<B>, plan: &mut Plan, node: Node, low: Key) -
 fn emit_leaves<const B: u32>(
     inner: &Inner<B>,
     plan: &mut Plan,
-    entries: Vec<(Key, Value)>,
+    entries: Vec<(Key, Val)>,
 ) -> Vec<Piece> {
     let total: usize = entries.iter().map(|(k, v)| leaf_cell(k, v)).sum();
     let n = total.div_ceil(leaf_cap()).max(1);
@@ -49,6 +50,10 @@ fn emit_leaves<const B: u32>(
                 std::mem::replace(&mut low, k.clone()),
             ));
             used = 0;
+            // E11: cell biên của chỗ cắt không vào leaf nào.
+            if B == E11 {
+                continue;
+            }
         }
         used += c;
         cur.push((k, v));
@@ -93,8 +98,8 @@ fn emit_branches<const B: u32>(
     out
 }
 
-/// Gộp hai dãy đã sắp xếp: `edits` đè `old` khi trùng khoá.
-fn merge(old: &[(Key, Value)], edits: &[Edit<'_>]) -> Vec<(Key, Value)> {
+/// Gộp hai dãy đã sắp xếp: `edits` đè (hoặc xoá, khi `None`) `old` khi trùng khoá. Value overflow của cell bị đè/xoá vào `dead`.
+fn merge(old: &[(Key, Val)], edits: &[Edit<'_>], dead: &mut Vec<(Child, u32)>) -> Vec<(Key, Val)> {
     let mut out = Vec::with_capacity(old.len() + edits.len());
     let (mut i, mut j) = (0, 0);
     while i < old.len() || j < edits.len() {
@@ -103,9 +108,14 @@ fn merge(old: &[(Key, Value)], edits: &[Edit<'_>]) -> Vec<(Key, Value)> {
             i += 1;
         } else {
             if i < old.len() && old[i].0.as_slice() == edits[j].0 {
+                if let Val::Overflow { len, head } = old[i].1 {
+                    dead.push((head, len));
+                }
                 i += 1;
             }
-            out.push((edits[j].0.to_vec(), edits[j].1.to_vec()));
+            if let Some(v) = edits[j].1 {
+                out.push((edits[j].0.to_vec(), v.clone()));
+            }
             j += 1;
         }
     }
@@ -133,8 +143,17 @@ pub(crate) fn apply<'a, const B: u32>(
         let page = inner.read_node(node.no, node.wgen).await?;
         match &page.node {
             Node::Leaf(es) => {
+                let mut dead = Vec::new();
+                let merged = merge(es, edits, &mut dead);
+                for (head, len) in dead {
+                    inner.retire_chain(plan, head, len).await?;
+                }
                 inner.retire(plan, node.no);
-                Ok(emit_leaves(inner, plan, merge(es, edits)))
+                // Leaf rỗng: không còn page nào, cha gỡ con này.
+                if merged.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(emit_leaves(inner, plan, merged))
             }
             Node::Branch { keys, kids } => {
                 let (mut nk, mut nc) = (Vec::new(), Vec::new());
@@ -148,11 +167,16 @@ pub(crate) fn apply<'a, const B: u32>(
                     if mine.is_empty() {
                         nc.push(*kid);
                     } else {
-                        for (j, p) in apply(inner, *kid, mine, plan, depth + 1)
-                            .await?
-                            .into_iter()
-                            .enumerate()
-                        {
+                        let pieces = apply(inner, *kid, mine, plan, depth + 1).await?;
+                        if pieces.is_empty() {
+                            // Con bị gỡ: bỏ luôn một khoá phân cách. Con cuối: khoá dưới của nó (đã đẩy sau con trước);
+                            // con khác: khoá trên của nó (không đẩy), con kế thừa khoảng của nó.
+                            if i + 1 == kids.len() {
+                                nk.pop();
+                            }
+                            continue;
+                        }
+                        for (j, p) in pieces.into_iter().enumerate() {
                             if j > 0 {
                                 nk.push(p.low);
                             }
@@ -164,18 +188,30 @@ pub(crate) fn apply<'a, const B: u32>(
                     }
                 }
                 inner.retire(plan, node.no);
-                Ok(emit_branches(inner, plan, nk, nc))
+                match nc.len() {
+                    0 => Ok(Vec::new()),
+                    // Branch còn một con: thu về con đó (không page mới). `low` chỉ dùng cho mảnh thứ hai trở đi.
+                    1 => Ok(vec![Piece {
+                        low: Key::new(),
+                        child: nc[0],
+                    }]),
+                    _ => Ok(emit_branches(inner, plan, nk, nc)),
+                }
             }
         }
     })
 }
 
-/// Root mới từ các mảnh của root cũ: thêm tầng cho tới khi còn một page.
+/// Root mới từ các mảnh của root cũ: thêm tầng cho tới khi còn một page (không có mảnh: leaf rỗng).
 pub(crate) fn grow_root<const B: u32>(
     inner: &Inner<B>,
     plan: &mut Plan,
     mut pieces: Vec<Piece>,
 ) -> Child {
+    // Xoá hết: cây rỗng là một leaf rỗng.
+    if pieces.is_empty() {
+        pieces.push(emit(inner, plan, Node::Leaf(Vec::new()), Key::new()));
+    }
     while pieces.len() > 1 {
         let mut keys = Vec::new();
         let mut kids = Vec::new();

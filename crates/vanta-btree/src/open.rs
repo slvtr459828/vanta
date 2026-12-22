@@ -13,7 +13,7 @@ use vanta_rt::{File, IoError, disk, sleep};
 
 use crate::commit::sync;
 use crate::meta::{self, Meta};
-use crate::page::{self, Child, Node, PAGE, Page, check_header};
+use crate::page::{self, Child, Node, PAGE, Page, Val, check_header};
 use crate::pager::{CACHE_PAGES, CACHE_PAGES_TINY, Inner, io};
 use crate::{E10, E14, Engine, EngineError, ZOMBIE_MAX};
 
@@ -132,12 +132,26 @@ pub(crate) async fn open<const B: u32>(path: &str) -> Result<Engine<B>, EngineEr
         no: m.root,
         wgen: m.root_gen,
     }];
-    while let Some(c) = stack.pop() {
-        if c.no < 2 || c.no >= m.page_count || !live.insert(c.no) {
-            return Err(EngineError::Corrupt { page: c.no });
+    let mut mark = |no: u64| {
+        if no < 2 || no >= m.page_count || !live.insert(no) {
+            return Err(EngineError::Corrupt { page: no });
         }
-        if let Node::Branch { kids, .. } = &inner.read_node(c.no, c.wgen).await?.node {
-            stack.extend(kids.iter().copied());
+        Ok(())
+    };
+    while let Some(c) = stack.pop() {
+        mark(c.no)?;
+        match &inner.read_node(c.no, c.wgen).await?.node {
+            Node::Branch { kids, .. } => stack.extend(kids.iter().copied()),
+            // Chuỗi overflow cũng sống (và được kiểm như page cây).
+            Node::Leaf(es) => {
+                for (_, v) in es {
+                    if let Val::Overflow { len, head } = v {
+                        for no in inner.walk_chain(*head, *len, None).await? {
+                            mark(no)?;
+                        }
+                    }
+                }
+            }
         }
     }
     *inner.free.borrow_mut() = (2..m.page_count).filter(|p| !live.contains(p)).collect();

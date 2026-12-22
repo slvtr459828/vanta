@@ -8,8 +8,10 @@ use vanta_io::IoBuf;
 use vanta_rt::{File, IoError};
 
 use crate::meta::Meta;
-use crate::page::{Child, Node, PAGE, Page, decode};
-use crate::{E1, E2, E3, E4, E6, E9, EngineError};
+use crate::page::{
+    Child, Node, OVF_CAP, PAGE, Page, Val, decode, decode_overflow, encode_overflow,
+};
+use crate::{E1, E2, E3, E4, E6, E9, E12, EngineError};
 
 pub(crate) const CACHE_PAGES: usize = 256;
 /// Cache nhỏ khi `buggify!()` nổ lúc `open`: ép đường đọc từ đĩa.
@@ -180,6 +182,104 @@ impl<const B: u32> Inner<B> {
         Ok(p)
     }
 
+    /// Đọc thô page `no`, không qua cache (page overflow không vào cache: 128 KiB value không được đẩy page cây ra).
+    async fn read_buf(&self, no: u64) -> Result<IoBuf, EngineError> {
+        let (r, buf) = self
+            .file
+            .read_at(IoBuf::zeroed(PAGE), no * PAGE as u64)
+            .await;
+        match r {
+            Ok(PAGE) => Ok(buf),
+            Ok(_) | Err(IoError::Io(_)) => Err(EngineError::Corrupt { page: no }),
+            Err(e) => Err(io(e)),
+        }
+    }
+
+    /// Đi chuỗi overflow của value `len` byte từ `head`, kiểm từng page như page cây (E-3: crc, kind, `page_no`, `write_gen`),
+    /// cộng tổng độ dài đúng `len` và `next_no = 0` đúng ở page cuối. Trả số page của chuỗi; nối data vào `out` nếu có.
+    pub async fn walk_chain(
+        &self,
+        head: Child,
+        len: u32,
+        mut out: Option<&mut Vec<u8>>,
+    ) -> Result<Vec<u64>, EngineError> {
+        let want = len as usize;
+        let max_pages = want.div_ceil(OVF_CAP).max(1);
+        let (mut pages, mut got, mut cur) = (Vec::new(), 0usize, head);
+        loop {
+            let bad = EngineError::Corrupt { page: cur.no };
+            if pages.len() >= max_pages {
+                return Err(bad);
+            }
+            let buf = self.read_buf(cur.no).await?;
+            let o = decode_overflow(&buf, B != E1).map_err(|_| bad)?;
+            if (o.no != cur.no && B != E2) || (o.wgen != cur.wgen && B != E3) {
+                return Err(bad);
+            }
+            pages.push(cur.no);
+            got += o.data.len();
+            if got > want {
+                return Err(bad);
+            }
+            if let Some(out) = out.as_deref_mut() {
+                out.extend_from_slice(o.data);
+            }
+            if o.next.no == 0 {
+                return if got == want { Ok(pages) } else { Err(bad) };
+            }
+            cur = o.next;
+        }
+    }
+
+    /// Nội dung của một value (đọc chuỗi overflow khi cần).
+    pub async fn value(&self, v: &Val) -> Result<Vec<u8>, EngineError> {
+        match v {
+            Val::Inline(v) => Ok(v.clone()),
+            Val::Overflow { len, head } => {
+                let mut out = Vec::with_capacity(*len as usize);
+                self.walk_chain(*head, *len, Some(&mut out)).await?;
+                Ok(out)
+            }
+        }
+    }
+
+    /// Nhả chuỗi overflow của value bị đè/xoá. Phải đọc chuỗi để biết số page (không có danh sách page ở leaf).
+    /// E12: vào tập trống NGAY, trong khi root bền cũ (và vé đọc) còn trỏ tới chuỗi.
+    pub async fn retire_chain(
+        &self,
+        plan: &mut Plan,
+        head: Child,
+        len: u32,
+    ) -> Result<(), EngineError> {
+        for no in self.walk_chain(head, len, None).await? {
+            if B == E12 {
+                self.free.borrow_mut().insert(no);
+            } else {
+                plan.freed.push(no);
+            }
+        }
+        Ok(())
+    }
+
+    /// Cấp page và dựng sẵn chuỗi overflow cho `v` (`len > INLINE_MAX`); page ghi cùng đợt với page cây.
+    pub fn make_chain(&self, plan: &mut Plan, v: &[u8]) -> Val {
+        let nos: Vec<u64> = v.chunks(OVF_CAP).map(|_| self.alloc(plan)).collect();
+        for (i, chunk) in v.chunks(OVF_CAP).enumerate() {
+            let next = nos
+                .get(i + 1)
+                .map_or(Child { no: 0, wgen: 0 }, |&no| Child { no, wgen: plan.seq });
+            plan.ovf
+                .push((nos[i], encode_overflow(nos[i], plan.seq, next, chunk)));
+        }
+        Val::Overflow {
+            len: u32::try_from(v.len()).expect("MAX_VALUE"),
+            head: Child {
+                no: nos[0],
+                wgen: plan.seq,
+            },
+        }
+    }
+
     /// Nhả page cũ của cây đang COW. E4: vào tập trống NGAY (trước khi meta mới bền).
     pub fn retire(&self, plan: &mut Plan, no: u64) {
         if B == E4 {
@@ -200,13 +300,15 @@ impl<const B: u32> Inner<B> {
     }
 }
 
-/// Kế hoạch của một commit: page đã cấp, page mới (bẩn), page cây cũ bị thay.
+/// Kế hoạch của một commit: page đã cấp, page mới (bẩn, cây và overflow), page cũ bị thay.
 pub(crate) struct Plan {
     pub seq: u64,
     /// Page nối dài tiếp theo (khởi đầu `page_count` của meta cũ).
     pub next: u64,
     pub reused: Vec<u64>,
     pub dirty: Vec<Rc<Page>>,
+    /// Page overflow đã encode: `(page_no, nội dung)`.
+    pub ovf: Vec<(u64, IoBuf)>,
     pub freed: Vec<u64>,
 }
 
@@ -217,6 +319,7 @@ impl Plan {
             next: page_count,
             reused: Vec::new(),
             dirty: Vec::new(),
+            ovf: Vec::new(),
             freed: Vec::new(),
         }
     }

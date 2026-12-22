@@ -1,12 +1,13 @@
 //! `vanta-btree`: engine bền một version, B+tree COW trên MỘT file `Disk` (ADR-0018). Engine không biết version của KV:
-//! nó lưu `key -> value` và một số mờ `D`. Bề mặt: `Engine::{open, durable_point, get, commit}`.
+//! nó lưu `key -> value` và một số mờ `D`. Bề mặt: `Engine::{open, durable_point, get, range, commit}`.
 //!
 //! - Format: `page` (page cây), `meta` (page 0/1). Mọi trường little-endian, `PAGE_EPOCH` riêng.
 //! - Commit (E-6): xây cây mới trong RAM, ghi mọi page COW song song, `sync`, ghi meta `seq % 2`, `sync`, rồi nhả page cũ vào
 //!   hàng chờ tới khi không còn vé đọc của root cũ (E-7).
-//! - `open` (E-4, E-5, E-8): chờ `ZOMBIE_MAX`, chọn meta theo `seq` (có fallback), đi cây dựng tập trống, quét `write_gen` trên đĩa để đặt sàn `seq`.
+//! - Value > `INLINE_MAX` nằm ở chuỗi page overflow (ADR-0018 E-9); xoá là `None` trong batch (leaf rỗng gỡ khỏi cha, không merge).
+//! - `open` (E-4, E-5, E-8): chờ `ZOMBIE_MAX`, chọn meta theo `seq` (có fallback), đi cây (cả chuỗi overflow) dựng tập trống, quét `write_gen` trên đĩa để đặt sàn `seq`.
 //!
-//! `Engine<const B: u32>`: `B != OK` gài một mutant (E1..E10, E14) cho workload `btree-engine`; bản đúng không có nhánh runtime.
+//! `Engine<const B: u32>`: `B != OK` gài một mutant (E1..E14) cho workload `btree-engine`; bản đúng không có nhánh runtime.
 #![forbid(unsafe_code)]
 
 mod commit;
@@ -21,8 +22,9 @@ mod tree;
 pub mod format {
     pub use crate::meta::{Meta, decode as decode_meta, encode as encode_meta};
     pub use crate::page::{
-        Child, HDR, KIND_BRANCH, KIND_LEAF, KIND_META, MAGIC, MAX_INLINE_VALUE, MAX_KEY, Node,
-        PAGE, PAGE_EPOCH, Page, PageError, decode as decode_page, encode as encode_page,
+        Child, HDR, INLINE_MAX, KIND_BRANCH, KIND_LEAF, KIND_META, KIND_OVERFLOW, MAGIC, MAX_KEY,
+        MAX_VALUE, Node, OVF_CAP, Overflow, PAGE, PAGE_EPOCH, Page, PageError, Val,
+        decode as decode_page, decode_overflow, encode as encode_page, encode_overflow,
     };
 }
 
@@ -61,8 +63,31 @@ pub const E8: u32 = 8;
 pub const E9: u32 = 9;
 /// `open` chọn meta theo slot (slot 0 trước) thay vì theo `seq`.
 pub const E10: u32 = 10;
+/// Split leaf làm mất cell biên.
+pub const E11: u32 = 11;
+/// Nhả chuỗi overflow của value bị đè/xoá ngay, trước khi meta mới bền và khi vé đọc còn giữ root cũ.
+pub const E12: u32 = 12;
+/// `range` bỏ key đầu của mỗi leaf sau leaf đầu.
+pub const E13: u32 = 13;
 /// `open` bỏ quiesce.
 pub const E14: u32 = 14;
+
+/// Khoảng nửa mở `[begin, end)`; `begin >= end` là khoảng rỗng. Cùng nghĩa với `vanta_kv::types::KeyRange` (crate này ở lớp
+/// trên `vanta-kv` trong `layers.txt`, không phụ thuộc được vào nó).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyRange {
+    pub begin: Key,
+    pub end: Key,
+}
+
+impl KeyRange {
+    pub fn new(begin: impl Into<Key>, end: impl Into<Key>) -> Self {
+        KeyRange {
+            begin: begin.into(),
+            end: end.into(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineError {
@@ -98,10 +123,10 @@ impl<const B: u32> Engine<B> {
             let page = self.inner.read_node(cur.no, cur.wgen).await?;
             match &page.node {
                 page::Node::Leaf(es) => {
-                    return Ok(es
-                        .binary_search_by(|(k, _)| k.as_slice().cmp(key))
-                        .ok()
-                        .map(|i| es[i].1.clone()));
+                    let Ok(i) = es.binary_search_by(|(k, _)| k.as_slice().cmp(key)) else {
+                        return Ok(None);
+                    };
+                    return self.inner.value(&es[i].1).await.map(Some);
                 }
                 page::Node::Branch { keys, kids } => {
                     cur = kids[keys.partition_point(|k| k.as_slice() <= key)];
@@ -115,13 +140,80 @@ impl<const B: u32> Engine<B> {
         Err(EngineError::Corrupt { page: cur.no })
     }
 
+    /// Tối đa `limit` cặp `(key, value)` của `r`, tăng dần, ở MỘT root đã bền: vé đọc giữ suốt lượt scan (chạy chồng được với
+    /// `commit`). Không có con trỏ anh em: sau mỗi leaf quay lại cha chọn con kế. Kết quả dồn vào một `Vec` (không streaming).
+    pub async fn range(
+        &self,
+        r: &KeyRange,
+        limit: usize,
+    ) -> Result<Vec<(Key, Value)>, EngineError> {
+        let mut out = Vec::new();
+        if limit == 0 || r.begin >= r.end {
+            return Ok(out);
+        }
+        let (_ticket, root): (Ticket<B>, _) = self.inner.ticket();
+        // Đường từ root xuống leaf đang đọc: (branch, chỉ số con kế tiếp cần đi).
+        let mut path: Vec<(Rc<page::Page>, usize)> = Vec::new();
+        let mut next = Some(root);
+        let mut first_leaf = true;
+        loop {
+            while let Some(c) = next.take() {
+                if path.len() > tree::MAX_DEPTH as usize {
+                    return Err(EngineError::Corrupt { page: c.no });
+                }
+                let page = self.inner.read_node(c.no, c.wgen).await?;
+                match &page.node {
+                    page::Node::Branch { keys, kids } => {
+                        let i = keys.partition_point(|k| k <= &r.begin);
+                        next = Some(kids[i]);
+                        path.push((Rc::clone(&page), i + 1));
+                    }
+                    page::Node::Leaf(es) => {
+                        let from = es.partition_point(|(k, _)| k < &r.begin);
+                        // E13: key đầu của mỗi leaf sau leaf đầu bị bỏ.
+                        let from = if B == E13 && !first_leaf { 1 } else { from };
+                        first_leaf = false;
+                        for (k, v) in es.iter().skip(from) {
+                            if k >= &r.end {
+                                return Ok(out);
+                            }
+                            out.push((k.clone(), self.inner.value(v).await?));
+                            if out.len() == limit {
+                                return Ok(out);
+                            }
+                        }
+                    }
+                }
+            }
+            // Leaf xong: lên cha gần nhất còn con chưa đi, và còn nằm trong khoảng (khoá dưới của con < `end`).
+            loop {
+                let Some((page, i)) = path.last_mut() else {
+                    return Ok(out);
+                };
+                let page::Node::Branch { keys, kids } = &page.node else {
+                    unreachable!("path chỉ chứa branch")
+                };
+                if *i < kids.len() && keys[*i - 1] < r.end {
+                    next = Some(kids[*i]);
+                    *i += 1;
+                    break;
+                }
+                path.pop();
+            }
+            // Kéo dài scan qua nhiều bước của commit: bắt E9.
+            if vanta_rt::buggify!() {
+                sleep(Duration::from_micros(300)).await;
+            }
+        }
+    }
+
     /// Commit một batch (mỗi khoá nhiều nhất một lần) và đặt `D = d`. Hai commit chồng nhau là lỗi lập trình.
     ///
     /// KHÔNG an toàn khi future bị huỷ giữa chừng: các write đã `spawn` vẫn còn bay; page lấy từ tập trống bị rò (không vào lại
     /// tập trống tới lần `open` sau), còn page nối dài thì `page_count` không đổi nên commit kế cấp lại đúng số đó trong khi write
     /// cũ còn bay. Người gọi không được huỷ future này; cờ `committing` được trả lại khi drop chỉ để cờ không kẹt, không phải
     /// để cho phép huỷ.
-    /// `None` (xoá) chưa hỗ trợ ở phase này: lỗi lập trình.
+    /// `None` là xoá (key không có thì không làm gì). Key <= `MAX_KEY`, value <= `MAX_VALUE`: vượt là lỗi lập trình.
     pub async fn commit(&self, batch: &[(Key, Option<Value>)], d: u64) -> Result<(), EngineError> {
         commit::commit(&self.inner, batch, d).await
     }

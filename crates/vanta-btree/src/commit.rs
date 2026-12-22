@@ -1,11 +1,12 @@
 //! `commit` (ADR-0018 E-6): cây mới trong RAM -> write song song -> sync -> meta -> sync -> nhả page cũ.
 use std::rc::Rc;
 
+use vanta_io::IoBuf;
 use vanta_rt::sync::oneshot;
 use vanta_rt::{File, IoError, crash_self, spawn};
 
 use crate::meta::{self, Meta};
-use crate::page::{self, Child, MAX_INLINE_VALUE, MAX_KEY, PAGE};
+use crate::page::{self, Child, INLINE_MAX, MAX_KEY, MAX_VALUE, PAGE, Val};
 use crate::pager::{Inner, Plan, io};
 use crate::tree::{Edit, apply, grow_root};
 use crate::{E5, E7, E8, EngineError};
@@ -39,17 +40,16 @@ pub(crate) async fn commit<const B: u32>(
 ) -> Result<(), EngineError> {
     assert!(!inner.committing.replace(true), "hai commit chồng nhau");
     let _busy = Busy(&inner.committing);
-    let mut edits: Vec<Edit<'_>> = batch
+    let mut sorted: Vec<(&[u8], Option<&[u8]>)> = batch
         .iter()
         .map(|(k, v)| {
-            let v = v.as_deref().expect("xoá chưa hỗ trợ ở phase 02");
-            assert!(k.len() <= MAX_KEY && v.len() <= MAX_INLINE_VALUE);
-            (k.as_slice(), v)
+            assert!(k.len() <= MAX_KEY && v.as_ref().is_none_or(|v| v.len() <= MAX_VALUE));
+            (k.as_slice(), v.as_deref())
         })
         .collect();
-    edits.sort_by(|a, b| a.0.cmp(b.0));
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
     assert!(
-        edits.windows(2).all(|w| w[0].0 < w[1].0),
+        sorted.windows(2).all(|w| w[0].0 < w[1].0),
         "khoá trùng trong batch"
     );
 
@@ -60,7 +60,21 @@ pub(crate) async fn commit<const B: u32>(
         seq += 2;
     }
     let mut plan = Plan::new(seq, old.page_count);
-    // (1) cây mới trong RAM. Lỗi đọc: trả page đã cấp (chưa write nào bay).
+    // (1) cây mới trong RAM. Value lớn dựng chuỗi overflow mới (value không có trong batch giữ chuỗi cũ: leaf mới trỏ lại).
+    // Lỗi đọc: trả page đã cấp (chưa write nào bay).
+    let vals: Vec<Option<Val>> = sorted
+        .iter()
+        .map(|(_, v)| {
+            v.map(|v| {
+                if v.len() > INLINE_MAX {
+                    inner.make_chain(&mut plan, v)
+                } else {
+                    Val::Inline(v.to_vec())
+                }
+            })
+        })
+        .collect();
+    let edits: Vec<Edit<'_>> = sorted.iter().map(|(k, _)| *k).zip(&vals).collect();
     let root = if edits.is_empty() {
         Child {
             no: old.root,
@@ -90,9 +104,15 @@ pub(crate) async fn commit<const B: u32>(
 
     // (2) phát mọi write rồi chờ TẤT CẢ (kể cả khi một cái lỗi): write chưa về có thể còn đáp xuống page vừa cấp.
     inner.burned.set(plan.seq);
-    let mut waits = Vec::with_capacity(plan.dirty.len());
-    for p in &plan.dirty {
-        let (buf, off) = (page::encode(p), p.no * PAGE as u64);
+    let bufs: Vec<(u64, IoBuf)> = plan
+        .dirty
+        .iter()
+        .map(|p| (p.no, page::encode(p)))
+        .chain(std::mem::take(&mut plan.ovf))
+        .collect();
+    let mut waits = Vec::with_capacity(bufs.len());
+    for (no, buf) in bufs {
+        let off = no * PAGE as u64;
         let (tx, rx) = oneshot::channel();
         let file = Rc::clone(&inner.file);
         spawn(async move {

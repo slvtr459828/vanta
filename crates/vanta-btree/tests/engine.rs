@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::rc::Rc;
 
-use vanta_btree::{Engine, OK, ZOMBIE_MAX};
+use vanta_btree::{Engine, KeyRange, OK, ZOMBIE_MAX};
 use vanta_rt::sim::{self, AzId, FaultConfig, create_machine, spawn_process_on};
 use vanta_rt::sync::oneshot;
 use vanta_rt::{
-    Config, Duration, IoBuf, ProcessId, Runtime, SIM_BACKEND, Stream, disk, restart, sleep, spawn,
-    spawn_in, with_rng,
+    Config, Duration, IoBuf, ProcessId, Runtime, SIM_BACKEND, Stream, disk, now, restart, sleep,
+    spawn, spawn_in, with_rng,
 };
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -313,4 +313,215 @@ fn open_floors_seq_above_every_wgen_left_on_disk() {
         })
         .await;
     });
+}
+
+/// Giá trị bất kỳ: ~1/4 lớn (overflow, tới `MAX_VALUE`), phần còn lại inline.
+fn any_value(tag: u8) -> Vec<u8> {
+    let len = match below(8) {
+        0 => 321 + usize::try_from(below(9000)).unwrap(),
+        1 => 100_000 + usize::try_from(below(31_072)).unwrap(),
+        _ => usize::try_from(below(300)).unwrap(),
+    };
+    (0..len).map(|i| (i as u8) ^ tag).collect()
+}
+
+fn model_range(m: &Model, b: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if b >= e {
+        return Vec::new();
+    }
+    m.range(b.to_vec()..e.to_vec())
+        .take(limit)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Xoá (kể cả cả khoảng), value overflow, `range` có `limit`: so với `BTreeMap` sau mỗi commit và sau restart; chuỗi overflow
+/// của value bị đè/xoá được nhả (file không phình mãi).
+#[test]
+fn delete_range_overflow_match_the_model() {
+    if !SIM_BACKEND {
+        return;
+    }
+    for seed in 0..4 {
+        run(seed, async move {
+            let p = machine();
+            let model = on(p, async move {
+                let e = E::open("eng-t").await.unwrap();
+                let mut model = Model::new();
+                for c in 1..=60u64 {
+                    let mut b: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+                    for _ in 0..1 + below(20) {
+                        let k = key(below(150));
+                        b.insert(k, (below(4) != 0).then(|| any_value(c as u8)));
+                    }
+                    if below(5) == 0 {
+                        // xoá cả khoảng
+                        let (lo, hi) = (below(150), below(150));
+                        for (k, _) in model.range(key(lo.min(hi))..key(lo.max(hi))) {
+                            b.insert(k.clone(), None);
+                        }
+                    }
+                    let batch: Vec<_> = b.into_iter().collect();
+                    for (k, v) in &batch {
+                        match v {
+                            Some(v) => model.insert(k.clone(), v.clone()),
+                            None => model.remove(k),
+                        };
+                    }
+                    e.commit(&batch, c).await.unwrap();
+                    check_all(&e, &model, 150).await;
+                    for _ in 0..4 {
+                        let (i, j) = (below(150), below(150));
+                        let (b, en) = (key(i), key(j));
+                        let limit = [1usize, 3, 10, usize::MAX][below(4) as usize];
+                        let got = e.range(&KeyRange::new(b.clone(), en.clone()), limit).await;
+                        assert_eq!(got.unwrap(), model_range(&model, &b, &en, limit));
+                    }
+                }
+                model
+            })
+            .await;
+            sim::crash_process(p).unwrap();
+            restart(p).unwrap();
+            on(p, async move {
+                let e = E::open("eng-t").await.unwrap();
+                check_all(&e, &model, 150).await;
+                let all = e
+                    .range(&KeyRange::new(vec![], vec![0xff; 2]), usize::MAX)
+                    .await;
+                assert_eq!(
+                    all.unwrap(),
+                    model_range(&model, &[], &[0xff; 2], usize::MAX)
+                );
+                // xoá hết: cây về một leaf rỗng, rồi dùng lại được
+                let del: Vec<_> = model.keys().map(|k| (k.clone(), None)).collect();
+                e.commit(&del, 99).await.unwrap();
+                assert!(
+                    e.range(&KeyRange::new(vec![], vec![0xff; 2]), 10)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                e.commit(&[(key(1), Some(vec![1; 200_000 / 2]))], 100)
+                    .await
+                    .unwrap();
+                assert_eq!(e.get(&key(1)).await.unwrap().unwrap().len(), 100_000);
+                let len = disk::open("eng-t", false).unwrap().len().unwrap();
+                // 60 commit x ~20 khoá, mỗi value lớn <= 33 page: không có nhả thì file vượt xa mức này
+                assert!(
+                    len < 4096 * 4000,
+                    "file {len} B: chuỗi overflow không được nhả?"
+                );
+            })
+            .await;
+        });
+    }
+}
+
+/// Page sống (cây + chuỗi overflow) và số page của file, đọc thô từ file: đầu vào của phép đo `open`.
+async fn live_and_file_pages(path: &str) -> (u64, u64) {
+    use vanta_btree::format::{
+        Child, Node, OVF_CAP, PAGE, Val, decode_meta, decode_overflow, decode_page,
+    };
+    let f = disk::open(path, false).unwrap();
+    let mut best = None;
+    for s in 0..2u64 {
+        let (r, b) = f.read_at(IoBuf::zeroed(PAGE), s * PAGE as u64).await;
+        r.unwrap();
+        best = best.max(decode_meta(s, &b).map(|m| (m.seq, m.root, m.root_gen)));
+    }
+    let (_, root, root_gen) = best.expect("meta");
+    let (mut live, mut stack) = (
+        0,
+        vec![Child {
+            no: root,
+            wgen: root_gen,
+        }],
+    );
+    while let Some(c) = stack.pop() {
+        live += 1;
+        let (r, b) = f.read_at(IoBuf::zeroed(PAGE), c.no * PAGE as u64).await;
+        r.unwrap();
+        match decode_page(&b, true).unwrap().node {
+            Node::Branch { kids, .. } => stack.extend(kids),
+            Node::Leaf(es) => {
+                for (_, v) in es {
+                    if let Val::Overflow { len, head } = v {
+                        let mut cur = head;
+                        for _ in 0..(len as usize).div_ceil(OVF_CAP) {
+                            live += 1;
+                            let (r, b) = f.read_at(IoBuf::zeroed(PAGE), cur.no * PAGE as u64).await;
+                            r.unwrap();
+                            cur = decode_overflow(&b, true).unwrap().next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (live, f.len().unwrap() / PAGE as u64)
+}
+
+/// Phép đo của phase 03 (ADR-0018, trade-off "đi cây lúc `open`"): thời gian sim của `open` (trừ quiesce) theo số page sống. Mỗi
+/// page sống được đọc một lần (đi cây) và header của mọi page trong file được đọc một lần (sàn `seq`), nên số page đọc ~
+/// `live + file_pages`. Chạy với `--nocapture` để thấy bảng; đây là số đưa vào `docs/bug-catalog.md`.
+#[test]
+fn open_time_grows_linearly_with_live_pages() {
+    if !SIM_BACKEND {
+        return;
+    }
+    let mut rows = Vec::new();
+    for (name, keys, big) in [
+        ("nhỏ", 30u64, 0u64),
+        ("vừa", 600, 0),
+        ("lớn", 6000, 0),
+        ("overflow", 200, 20),
+    ] {
+        let t = run(7, async move {
+            let p = machine();
+            on(p, async move {
+                let e = E::open("eng-t").await.unwrap();
+                let mut b: Vec<_> = (0..keys)
+                    .map(|i| (key(i), Some(vec![i as u8; 100 + (i % 150) as usize])))
+                    .collect();
+                for i in 0..big {
+                    b.push((key(keys + i), Some(vec![i as u8; 128 * 1024])));
+                }
+                b.sort();
+                for part in b.chunks(500) {
+                    e.commit(part, 1).await.unwrap();
+                }
+            })
+            .await;
+            sim::crash_process(p).unwrap();
+            restart(p).unwrap();
+            let (live, file) = on(p, async { live_and_file_pages("eng-t").await }).await;
+            let t = on(p, async {
+                let t0 = now();
+                let e = E::open("eng-t").await.unwrap();
+                let t = now().duration_since(t0);
+                drop(e);
+                t
+            })
+            .await;
+            (
+                live,
+                file,
+                Duration::from_nanos(t.as_nanos() - ZOMBIE_MAX.as_nanos()),
+            )
+        });
+        println!(
+            "open {name}: live={} file_pages={} sim-time (không tính quiesce)={:?}",
+            t.0, t.1, t.2
+        );
+        rows.push(t);
+    }
+    // Chi phí tăng theo số page sống (không phải hằng số).
+    rows.sort_by_key(|r| r.0);
+    for w in rows.windows(2) {
+        assert!(
+            w[0].2 < w[1].2,
+            "open không chậm hơn khi nhiều page sống hơn: {rows:?}"
+        );
+    }
 }
