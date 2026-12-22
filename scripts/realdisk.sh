@@ -12,7 +12,7 @@
 # Cần: replay-log (xfstests) trong PATH, dmsetup, losetup, mkfs.ext4.
 set -euo pipefail
 BIN=$(realpath "$1"); FIRST=$2; CYCLES=$3; MUTANT=${4:-}
-PREFIXES=${PREFIXES:-10}       # prefix ngẫu nhiên mỗi chu kỳ, ngoài các mốc FUA
+PREFIXES=${PREFIXES:-10}       # prefix ngẫu nhiên mỗi chu kỳ, ngoài các mốc FUA; "all" = mọi prefix 1..N
 COMMITS=${COMMITS:-40}         # trần số commit mỗi chu kỳ
 KILL_MIN_MS=${KILL_MIN_MS:-250}
 KILL_MAX_MS=${KILL_MAX_MS:-600}
@@ -38,7 +38,7 @@ checks=0; caught=0
 for ((s = FIRST; s < FIRST + CYCLES; s++)); do
   RANDOM=$s
   cp --sparse=always "$W/base.img" "$W/data.img"
-  rm -f "$W/log.img" "$W/oracle"; truncate -s 128M "$W/log.img"
+  rm -f "$W/log.img"; : > "$W/oracle"; truncate -s 128M "$W/log.img"
   D=$(attach "$W/data.img"); L=$(attach "$W/log.img"); LOOPS+=("$D" "$L")
   dmsetup create lw --table "0 $(blockdev --getsz "$D") log-writes $D $L"
   mount /dev/mapper/lw "$MNT"
@@ -61,7 +61,8 @@ for ((s = FIRST; s < FIRST + CYCLES; s++)); do
   marks=("${marks[@]:0:nA}")
   cuts=$( { awk '$1 == "F" { print $2 + 1 }' <<<"$listing"
             echo "$nr"
-            for ((i = 0; i < PREFIXES; i++)); do echo $((1 + (RANDOM * 32768 + RANDOM) % nr)); done
+            [ "$PREFIXES" = all ] && seq 1 "$nr"
+            for ((i = 0; i < ${PREFIXES/all/0}; i++)); do echo $((1 + (RANDOM * 32768 + RANDOM) % nr)); done
           } | sort -nu)
 
   cp --sparse=always "$W/base.img" "$W/replay.img"
