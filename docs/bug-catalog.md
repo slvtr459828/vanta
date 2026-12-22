@@ -636,6 +636,11 @@ Workload `btree-engine` thêm xoá (20% mỗi khoá của batch, cộng xoá c�
   - Ngân sách: E ở 10^7 seed x ~22 ms ~ 61 CPU-giờ.
   - Review phase 03 (8,5/10, không critical): test `delete_range_overflow_match_the_model` không bắt rò page overflow; siết theo đỉnh số page sống (`8695418`). Hai trade-off ghi vào ADR-0018 (`fffd1ce`).
 
+- Kiểm đĩa thật (phase 05, không chặn cổng M3a), XANH ở `19b7110`, run `51108056347` (workflow `realdisk`, `scripts/realdisk.sh`, `crashtest-engine`):
+  - Runner `ubuntu-24.04` kernel `7.0.0-1020-azure` có `dm-log-writes` và `replay-log` build được từ xfstests, nên chọn cách (a): ext4 trên `log-writes`, `kill -9`, replay log tới mọi mốc FUA, 10 prefix ngẫu nhiên và 20 điểm đảo thứ tự trong một epoch mỗi chu kỳ.
+  - Bản đúng 100 chu kỳ, 9825 điểm kiểm: 0 `open` lỗi, 0 state lệch (oracle ghi trước commit trên đĩa khác, đối chiếu `D` và digest cả cây).
+  - E5 bị bắt 4/4 shard, nhưng CHỈ ở điểm đảo thứ tự (`open` lỗi `Corrupt{page}`); 6564 prefix thuần (mọi prefix, 12 chu kỳ) không bắt được: ext4 đẩy page theo offset nên meta đi trước và `open` lùi về meta cũ. Prefix thuần là chưa đủ để chứng minh phép kiểm có răng.
+
 ### Sửa lỗi bản đúng M2a do pause làm lộ (phase 01b)
 
 Bật `--with-pause`, `kv-d12` panic "client: phản hồi ngoài giao thức" ở seed 47, 53, 158 (3/300 seed đầu), ngoài các fail safety của D12. Không phải

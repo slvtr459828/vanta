@@ -5,7 +5,7 @@ Report mục 8. `crates/vanta-sim-run/src/bin/kill9_log.rs` (khuôn binary chạ
 (io_uring qua page cache, không dùng O_DIRECT: `vanta-rt-real/src/lib.rs:136-142`), `.github/workflows/`, tài liệu dm-log-writes ở kernel.org.
 
 ## Overview
-- Ưu tiên P2 · Pending · 1.5w · chạy song song với phase 04a (chỉ cần engine của phase 03). 
+- Ưu tiên P2 · Done (kiểm đĩa thật xanh, E5 bị bắt) · 1.5w · chạy song song với phase 04a (chỉ cần engine của phase 03). 
   <!-- Updated: Validation Session 1 - 2026-12-22 --> **Không chặn cổng M3a**: kết quả ghi vào bảng cổng, đỏ thì báo lại. Thành điều kiện chặn
   ở M3b, khi cắt log làm page hỏng thành mất dữ liệu thật.
 - <!-- Red Team: rủi ro thật là page cache, không phải O_DIRECT - 2026-12-22 --> Sim không mô hình hoá metadata ext4, kích
@@ -37,11 +37,36 @@ workflow, một chế độ replay.
    `D'` đã ghi trong oracle, không nhỏ hơn `D` cuối cùng đã xong trước điểm replay, và state phải khớp digest tại `D` đó.
 4. **Workflow `realdisk.yml`**: `workflow_dispatch` cộng lịch hằng tuần, N seed mỗi lần chạy. Không chạy trong mỗi push.
 
-## Tiêu chí xong (không chặn cổng M3a)
-- Spike đã ghi kết quả, đã chọn cách và nêu lý do.
-- Cách (a): replay ít nhất 100 chu kỳ ghi-crash, mỗi chu kỳ gồm mọi mốc FUA cộng ít nhất 10 prefix ngẫu nhiên. Cách (b)/(c):
+## Kết quả spike (2026-12-22, runs 51096730261, 51096982152, 51097245079; branch tạm `spike-realdisk`, đã xoá)
+- Runner `ubuntu-24.04`, kernel `7.0.0-1020-azure`. `sudo modprobe dm-log-writes`, `dm-flakey`, `dm-mod`, `loop` đều rc=0 (module có sẵn
+  dạng `.ko.zst`); `dmsetup targets`: `log-writes v1.1.0`, `flakey v1.5.0`. `/dev/kvm` có (root:kvm), `/dev/loop-control` có. `dmsetup`
+  cần `sudo` (`/dev/mapper/control` chỉ root).
+- `replay-log`: gói `xfstests` không có trên apt; build từ nguồn được: cài `build-essential libattr1-dev libacl1-dev libaio-dev uuid-dev
+  libtool automake autoconf libgdbm-dev xfslibs-dev`, `git clone` xfstests-dev, `make configure && ./configure && make -C src/log-writes`
+  (~1 phút, bản 1.1.1). Cờ `--num-entries` (không phải `--number-entries` như usage in ra).
+- Đường ống đầy đủ chạy được: ext4 trên `log-writes` (hai loop device), mount, ghi, `replay-log --replay <loop>` tới mark.
+- **Chọn (a) dm-log-writes**: có module và `replay-log` build được, nên không cần dự phòng (b)/(c).
+
+## Kết quả chạy (commit `19b7110`, run 51108056347)
+Cơ chế: `scripts/realdisk.sh` + `crashtest-engine` (`crates/vanta-sim-run/src/bin/crashtest_engine.rs`) + `.github/workflows/realdisk.yml`.
+- **Bản đúng: 100 chu kỳ ghi-crash** (4 shard x 25, seed 0..99), mỗi chu kỳ replay tới MỌI mốc FUA (~60-70) cộng 10 prefix ngẫu nhiên cộng 20
+  điểm đảo thứ tự: **9825 điểm kiểm, 0 `open` lỗi, 0 state lệch**, mount ext4 không lỗi lần nào. Chu kỳ 40 commit (trần) hoặc bị `kill -9` sớm hơn
+  (kể cả lúc `open`, trước commit đầu).
+- **E5 bị bắt trên đĩa thật**, 4/4 shard (e5, 25 chu kỳ, dừng ở lần bắt đầu tiên): `open` lỗi `Corrupt{page}` ở điểm đảo thứ tự (338..1751 điểm
+  tới lần bắt đầu tiên). Các lần trước (run 51099951552, 51105305765): E5 bắt 3/4 shard với 20 điểm đảo thứ tự/chu kỳ; không bắt ở một shard trong 500 điểm
+  => tỉ lệ thấp, nên job e5 dùng 100 điểm/chu kỳ.
+- **Phát hiện quan trọng về mô hình: prefix thuần KHÔNG bắt được E5.** Hai run thử mọi prefix 1..N (6 chu kỳ x 2 shard, 6564 prefix, run
+  51101970655): 0 lần bắt. Lý do: ext4 đẩy page theo thứ tự offset nên meta (page 0/1) đi trước dữ liệu, và `open` lùi về meta cũ khi root
+  mới chưa tới; chỉ lộ khi một tập con có root nhưng thiếu lá. Phần "chỉ replay tới mốc flush thì không bắt được E5" của spec đúng, nhưng
+  "prefix giữa hai mốc" cũng chưa đủ. Nên thêm điểm **đảo thứ tự trong một epoch**: ở prefix c, mọi write trước FLUSH cuối đã bền, các write sau đó tới
+  c (cùng epoch) chỉ cần một tập con ngẫu nhiên đáp xuống (write FUA luôn đáp). Đó là hợp đồng thật của đĩa (chỉ FLUSH/FUA áp thứ tự).
+- Không đo `ZOMBIE_MAX` (binary không thấy được I/O mồ côi); không kiểm cả cụm, không kiểm log server (theo spec).
+
+## Tiêu chí xong (không chặn cổng M3a): ĐẠT
+- [x] Spike đã ghi kết quả, đã chọn cách và nêu lý do.
+- [x] Cách (a): replay ít nhất 100 chu kỳ ghi-crash, mỗi chu kỳ gồm mọi mốc FUA cộng ít nhất 10 prefix ngẫu nhiên. Cách (b)/(c):
   ít nhất 1000 lần cắt. Không có điểm nào cho `open` lỗi hoặc state lệch.
-- Mutant E5 (meta trước `sync` dữ liệu) bị bắt trên đĩa thật, để chứng minh phép kiểm có răng. Với cách (b)/(c), nếu E5
+- [x] Mutant E5 (meta trước `sync` dữ liệu) bị bắt trên đĩa thật, để chứng minh phép kiểm có răng. Với cách (b)/(c), nếu E5
   không lộ trong ngân sách job thì ghi rõ cách đó yếu hơn (a), không coi là đạt.
 
 ## Rủi ro

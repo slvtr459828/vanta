@@ -15,7 +15,13 @@ path = "src/main.rs"
 name = "kill9-log"
 path = "src/bin/kill9_log.rs"
 
+# Kiểm engine trên đĩa thật dưới dm-log-writes (phase 05 M3a): chỉ chạy trên GitHub Actions, `scripts/realdisk.sh`.
+[[bin]]
+name = "crashtest-engine"
+path = "src/bin/crashtest_engine.rs"
+
 [dependencies]
+vanta-btree.workspace = true
 vanta-rt.workspace = true
 vanta-rt-real.workspace = true
 vanta-sim.workspace = true

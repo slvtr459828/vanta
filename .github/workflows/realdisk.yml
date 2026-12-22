@@ -1,0 +1,85 @@
+# Kiểm engine `vanta-btree` trên đĩa thật: ext4 trên dm-log-writes, kill -9, replay log tới mọi mốc FUA cộng prefix ngẫu nhiên
+# (scripts/realdisk.sh, crashtest-engine). Phase 05 M3a. Không chạy trong mỗi push của main.
+# Mỗi variant ("ok" = engine đúng, phải sạch; "e5" = mutant E5, phải bị bắt) chạy `shards` shard, mỗi shard `cycles` chu kỳ.
+name: realdisk
+on:
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: "số chu kỳ ghi-crash mỗi shard"
+        default: "25"
+      shards:
+        description: "JSON mảng chỉ số shard (seed của shard i: i*cycles..)"
+        default: "[0, 1, 2, 3]"
+      variants:
+        description: 'JSON mảng variant ("ok", "e5")'
+        default: '["ok", "e5"]'
+  schedule:
+    - cron: "17 3 * * 1"
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install || rustup show
+      - run: cargo build --release -p vanta-sim-run --bin crashtest-engine
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crashtest-engine
+          path: target/release/crashtest-engine
+  run:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(inputs.variants || '["ok", "e5"]') }}
+        shard: ${{ fromJSON(inputs.shards || '[0, 1, 2, 3]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crashtest-engine
+      - name: kernel và module
+        run: |
+          uname -r
+          sudo modprobe dm-log-writes
+          sudo dmsetup targets | grep -E 'log-writes|flakey'
+      - name: replay-log (xfstests)
+        id: rl
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/replay-log
+          key: replay-log-xfstests-v1
+      - name: build replay-log
+        if: steps.rl.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential libattr1-dev libacl1-dev libaio-dev uuid-dev libtool automake autoconf libgdbm-dev xfslibs-dev
+          git clone --depth 1 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git /tmp/xfstests
+          cd /tmp/xfstests && make configure && ./configure && make -C src/log-writes
+          install -m755 src/log-writes/replay-log ~/replay-log
+      - name: kiểm đĩa thật
+        env:
+          N: ${{ inputs.cycles || '25' }}
+          SHARD: ${{ matrix.shard }}
+          VARIANT: ${{ matrix.variant }}
+          # Mutant E5 chỉ lộ ở một phần nhỏ điểm đảo thứ tự: tăng số điểm (job dừng ngay khi bắt được).
+          REORDER: ${{ matrix.variant == 'e5' && '100' || '20' }}
+          OUT: ${{ github.workspace }}/realdisk-out
+        run: |
+          chmod +x crashtest-engine ~/replay-log
+          sudo install -m755 ~/replay-log /usr/local/bin/replay-log
+          MUT=""; [ "$VARIANT" = e5 ] && MUT=e5
+          sudo -E scripts/realdisk.sh ./crashtest-engine $(( SHARD * N )) "$N" $MUT 2>&1 | tee out.txt
+          exit ${PIPESTATUS[0]}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: realdisk-${{ matrix.variant }}-${{ matrix.shard }}
+          path: |
+            out.txt
+            realdisk-out
