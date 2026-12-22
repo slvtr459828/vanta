@@ -164,7 +164,13 @@ pub fn swarm(seed: u64, window: Duration) -> FaultConfig {
 /// hiện có không đổi. Workload nào có file engine (tên bắt đầu `prefix`) gọi nó trên cấu hình `swarm` đã rút. Nhóm có luồng con
 /// riêng `(seed, id)` như mọi nhóm, và nhóm cũ không bị đụng tới. Bật hàm này cho một workload là đổi lịch của nó: phải tăng
 /// `vanta_rt::SEED_EPOCH` (M3a: một lần, ở phase 04a).
-pub fn with_disk_faults(f: &mut FaultConfig, seed: u64, window: Duration, prefix: &'static str) {
+pub fn with_disk_faults(
+    f: &mut FaultConfig,
+    seed: u64,
+    window: Duration,
+    prefix: &'static str,
+    dense_full: bool,
+) {
     assert!(
         !prefix.is_empty(),
         "fault đĩa cần một tiền tố, rỗng = không áp"
@@ -183,9 +189,16 @@ pub fn with_disk_faults(f: &mut FaultConfig, seed: u64, window: Duration, prefix
     }
     // 17: đĩa đầy do Driver xếp lịch
     let mut r = Rng::new(seed, 17);
-    if r.pct(40) {
-        f.disk_full_every = Duration::from_nanos(r.range(w / 5, w * 2));
-        f.disk_full_len = Duration::from_nanos(r.range(w / 100, w / 10));
+    if r.pct(if dense_full { 70 } else { 40 }) {
+        // `dense_full`: cửa sổ đầy dài và dày hơn, vì đích của `Driver` là một máy trong ~12 và storage chỉ ghi `eng-storage` mỗi nhịp
+        // flush: lịch thưa hiếm khi trùng một `commit` (M3a 04a: 0 `NoSpace` trong 1500 seed).
+        let (every, len) = if dense_full {
+            ((w / 100, w / 10), (w / 20, w / 5))
+        } else {
+            ((w / 5, w * 2), (w / 100, w / 10))
+        };
+        f.disk_full_every = Duration::from_nanos(r.range(every.0, every.1));
+        f.disk_full_len = Duration::from_nanos(r.range(len.0, len.1));
     }
     f.enabled = any_on(f);
 }
@@ -357,9 +370,9 @@ mod tests {
         for s in 0..u64::from(n) {
             let old = swarm(s, W);
             let mut f = old;
-            with_disk_faults(&mut f, s, W, "eng-");
+            with_disk_faults(&mut f, s, W, "eng-", false);
             let mut g = f;
-            with_disk_faults(&mut g, s, W, "eng-");
+            with_disk_faults(&mut g, s, W, "eng-", false);
             assert_eq!(f, g, "hàm thuần của seed");
             // chỉ các trường mới (và `enabled`) đổi
             let back = FaultConfig {

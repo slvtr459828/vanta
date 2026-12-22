@@ -66,6 +66,11 @@ pub trait Workload: 'static {
     /// Tiền tố tên file mà fault đĩa M3a (LSE, write chuyển hướng, đĩa đầy) áp lên; rỗng = không áp (mặc định: digest
     /// của workload cũ không đổi). Khác rỗng thì `run_seed` gọi `swarm::with_disk_faults` trên cấu hình đã rút.
     const DISK_FAULT_PREFIX: &'static str = "";
+    /// Đĩa đầy dày và dài hơn (`swarm::with_disk_faults`, `dense_full`) cho workload mà file có fault chỉ được ghi theo nhịp thưa
+    /// (storage trên engine: một `commit` mỗi nhịp flush). Mặc định `false`: lịch của `btree-engine` không đổi.
+    const DISK_FULL_DENSE: bool = false;
+    /// Bật nhóm swarm pause (`swarm::with_pause`) mặc định; `--disable-fault pause` tắt lại. Mặc định `false`.
+    const PAUSE: bool = false;
 
     fn run(ctx: Ctx) -> impl Future<Output = Self::History> + 'static;
     fn check(history: &Self::History) -> Verdict;

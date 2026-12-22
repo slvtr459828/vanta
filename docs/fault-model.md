@@ -229,7 +229,7 @@ Máy/AZ tắt 200..2000 ms rồi bật lại: `restart_machine`, dựng lại wo
 `FaultKind::Pause`, `FaultConfig::{pause_every, pause_len_max}` (cuối struct, `Duration::ZERO` = tắt), `sim::pause_process`/`resume_process`
 (tường minh, luôn dùng được), `Driver` xếp lịch trên `Targets.processes` (bỏ qua process của máy 0, tự resume, `stop_scheduling` resume hết).
 Tắt = không rút RNG, không thêm task: digest giữ nguyên. Núm swarm là nhóm 18 `swarm::with_pause`, KHÔNG nằm trong `swarm()`: chỉ bật
-bằng `vsim run|repro --with-pause` (hoặc workload gọi nó) cho tới khi `SEED_EPOCH` tăng ở phase 04a. `kv-*` không có đích process cho
+bằng `vsim run|repro --with-pause` hoặc workload đặt `Workload::PAUSE`. Từ `SEED_EPOCH` 20 (phase 04a) bốn workload `kv-*` bật nó mặc định (`--disable-fault pause` tắt lại; đĩa đầy của chúng cũng dày hơn: `Workload::DISK_FULL_DENSE`, để một cửa sổ đầy trùng được một `commit` của storage). `kv-*` không có đích process cho
 `Driver` nên tự xếp lịch bằng `pauser` (`kv_harness.rs`): mỗi lần một process (cùng tập đích với crash), resume trước khi sang heal. Ngữ nghĩa:
 - **Đồng hồ vẫn chạy**: đồng hồ toàn cục và đồng hồ cục bộ của process (offset/trôi phase 03) tiếp tục; pause không dừng thời gian.
 - **Task không được poll**: mọi task của process bị loại khỏi hàng đợi sẵn sàng; wake trong lúc pause chỉ đặt cờ `queued`.

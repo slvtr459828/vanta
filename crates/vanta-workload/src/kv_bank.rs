@@ -218,6 +218,8 @@ impl<const BUG: u8> Workload for KvBank<BUG> {
     const FAULT_WINDOW: Duration = Duration::from_secs(10);
     // Storage chạy trên file `eng-storage` (engine, M3a phase 04a): fault đĩa của M3a áp lên nó.
     const DISK_FAULT_PREFIX: &'static str = "eng-";
+    const DISK_FULL_DENSE: bool = true;
+    const PAUSE: bool = true;
     // Hiệu chỉnh từ `vsim run --workload kv-bank --faults off` (`heal_max` = 353 ms ở 10^3 seed, phase 03).
     const HEAL_BASE: Duration = Duration::from_millis(420 + vanta_kv::fd::DETECT_MS);
 

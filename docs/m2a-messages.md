@@ -181,11 +181,11 @@ Domain = Node { label: bytes, children: Vec<Domain> } | Leaf { worker: Addr }
   thuộc epoch 2. 52 pin trong `golden_fixture_pins_every_byte` (`crates/vanta-kv/src/msg/tests.rs`) phủ cả 49 `kind` của
   `*_KINDS` (1, 2, 10–15, 20–24, 26, 30–35, 38, 39, 40–42, 50–60, 70–76, 80, 81, 90–93), gồm `Hb` (90), `LogStuck` (92), `Recruit` (80).
   Từ đây đổi byte của một message = tăng `FORMAT_EPOCH` lên 3 (đổi format có chủ ý, không sinh lại pin trong epoch 2).
-- `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 19): 11 → 12 ở commit `288f879` (phase 00 quyết định, hoà cả log server và
+- `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 20): 11 → 12 ở commit `288f879` (phase 00 quyết định, hoà cả log server và
   coordinator); 12 → 13 ở phase 03 (topology tĩnh mới: 3 log trên 3 AZ, GRV qua append, đẩy KCV làm đổi lịch sử mọi workload `kv-*`);
   13 → 14 ở phase 05a (worker, master recovery 8 bước, `Recruit`/`Open`, client dò gen: đổi topology, lịch spawn và số lần rút RNG của
-  mọi workload `kv-*`; `codec-fuzz-kv` đổi vì thêm message 38/39/80/81); sửa harness (barrier dò lại gen, kicker dựng lại log của core ghi dở) 14 → 15 ở commit sửa liveness soak 10⁶ vòng 1; 15 → 16 ở vòng 2 (kicker không dựng lại log đã bị gen sau thay trên cùng máy); 16 → 17 ở phase 06a (bỏ kicker của harness, master tự động, failure detector, `Hb`/`LogStuck`: đổi lịch process và RNG của mọi `kv-*`; `codec-fuzz-kv` đổi vì thêm message 90–93 và 56 qua `CtlReq`/`CtlResp`); 17 → 18 ở phase 06b (`AzLoss`/`AzPartition`); 18 → 19 ở vòng sửa 1 của cổng 10⁶ 06b (`DETECT`, công thức `T`).
-  `crates/vanta-rt/tests/golden.rs` (`assert_eq!(SEED_EPOCH, 19, …)`, dòng 19) phải sửa mỗi lần `SEED_EPOCH` đổi, cùng `golden/digests.txt`.
+  mọi workload `kv-*`; `codec-fuzz-kv` đổi vì thêm message 38/39/80/81); sửa harness (barrier dò lại gen, kicker dựng lại log của core ghi dở) 14 → 15 ở commit sửa liveness soak 10⁶ vòng 1; 15 → 16 ở vòng 2 (kicker không dựng lại log đã bị gen sau thay trên cùng máy); 16 → 17 ở phase 06a (bỏ kicker của harness, master tự động, failure detector, `Hb`/`LogStuck`: đổi lịch process và RNG của mọi `kv-*`; `codec-fuzz-kv` đổi vì thêm message 90–93 và 56 qua `CtlReq`/`CtlResp`); 17 → 18 ở phase 06b (`AzLoss`/`AzPartition`); 18 → 19 ở vòng sửa 1 của cổng 10⁶ 06b (`DETECT`, công thức `T`); 19 → 20 ở M3a phase 04a (storage `kv-*` trên engine: fault đĩa M3a, đĩa đầy dày và pause bật mặc định cho `kv-*`; lần duy nhất của M3a).
+  `crates/vanta-rt/tests/golden.rs` (`assert_eq!(SEED_EPOCH, 20, …)`, dòng 19) phải sửa mỗi lần `SEED_EPOCH` đổi, cùng `golden/digests.txt`.
 
 ## Giả định đã dùng (chốt ở phase 01)
 - Giữ trường M1 của `Commit` (`reads/writes/wranges`) và `Committed{cv, idx}`, thêm `gen`: phase 01 viết gọn `Commit{rv, txn}`,

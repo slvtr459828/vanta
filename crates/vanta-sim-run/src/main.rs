@@ -29,7 +29,7 @@ fn usage() -> &'static str {
       báo cáo coverage. Thoát 1 nếu có seed fail/panic/quá watchdog hoặc coverage dưới ngưỡng.
       --disable-fault: ablation, ép các loại fault (tên như cột coverage: machine_crash, partition_sym, ...) về 0
       sau khi swarm rút cấu hình; bật thì repro phải dùng cùng cờ.
-      --with-pause: bật nhóm swarm pause process (tắt mặc định: `swarm` không bật nó). Đổi lịch của seed, nên `repro` phải
+      --with-pause: bật nhóm swarm pause process (tắt mặc định: `swarm` không bật nó; `kv-*` bật sẵn). Đổi lịch của seed, nên `repro` phải
       cùng cờ; `--disable-fault pause` tắt lại. Workload không có đích process cho `Driver` thì pause tự xếp lịch (kv-*: `pauser`).
       --one-fault: cổng thời gian (06b), thay fault ngẫu nhiên bằng đúng một lần tiêm giữa cửa sổ fault; in p50/p99/max
       của `gate_ns` và từng bước (seed không xong tính là ∞), thoát 1 nếu p99 của `gate_ns` >= 5 s. Dùng kèm --preload-bytes.

@@ -112,13 +112,13 @@ const BUGS: [(&str, u64); 10] = [
     ("kv-noresolver", 0),
     ("kv-k1", 0),
     ("kv-k2", 0),
-    ("kv-k3", 0),
+    ("kv-k3", 22),
     ("kv-k4", 0),
     ("kv-k5", 1),
     ("kv-k6", 0),
-    ("kv-k9", 2),
-    ("kv-k10", 1),
-    ("kv-c1", 2),
+    ("kv-k9", 7),
+    ("kv-k10", 0),
+    ("kv-c1", 5),
 ];
 
 #[test]
@@ -162,17 +162,18 @@ fn try_run(name: &str, seed: u64) -> Result<SeedReport, String> {
 /// (verdict hoặc panic) và repro cho đúng kết quả cũ. D5/D8/D10/D11 chạy lịch chaos tường minh (`kv_sched`).
 const M2A_BUGS: [(&str, u64); 11] = [
     // K7 (p ~ 2/10^4) hết đỏ trong 300 seed sau khi storage chạy trên engine (digest đổi); đo lại bằng 10^4 seed trên GitHub ở phần B rồi thêm lại.
-    ("kv-d5", 1),
-    ("kv-d6", 24),
+    // Seed bên dưới đo lại ở `SEED_EPOCH` 20 (pause và đĩa đầy dày bật mặc định cho `kv-*`), 300 seed đầu mỗi mutant.
+    ("kv-d5", 9),
+    ("kv-d6", 58),
     ("kv-d7", 2),
     ("kv-d8", 1),
-    ("kv-d9", 1),
-    ("kv-d10", 3),
-    ("kv-d11", 12),
-    ("kv-d12", 12),
-    ("kv-d13", 1),
-    ("kv-d14", 5),
-    ("kv-d16", 2),
+    ("kv-d9", 4),
+    ("kv-d10", 85),
+    ("kv-d11", 45),
+    ("kv-d12", 1),
+    ("kv-d13", 8),
+    ("kv-d14", 2),
+    ("kv-d16", 3),
 ];
 
 #[test]
@@ -235,5 +236,6 @@ fn stale_commit_schedule_reaches_the_generation_too_old_path() {
     if !SIM_BACKEND {
         return;
     }
-    assert!(total("kv-d11-ctl", 0, 30, "aborted_too_old") > 0);
+    // 60 seed: ở `SEED_EPOCH` 20 dải 0..30 không còn seed nào chạm (hai hit nằm ở 30..60).
+    assert!(total("kv-d11-ctl", 0, 60, "aborted_too_old") > 0);
 }
