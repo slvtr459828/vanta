@@ -5,7 +5,7 @@ Phase 02 (`vanta-btree`, workload `btree-engine`), ADR-0018 (overflow, `MAX_KEY`
 tầng E), `crates/vanta-workload/src/kv_harness.rs:978` (preload dùng value 128 KiB, nên storage phase 04a cần overflow).
 
 ## Overview
-- Ưu tiên P1 · Code xong, chờ cổng 3a-2 trên GitHub · 1.5w.
+- Ưu tiên P1 · Done, cổng 3a-2 xanh (xem `docs/bug-catalog.md`, phase 03) · 1.5w.
 - Engine đủ cho storage dùng: xoá, đọc khoảng, value lớn. Đo chi phí tầng E để chốt ngân sách 10⁷.
 
 ## Yêu cầu

@@ -625,7 +625,12 @@ Workload `btree-engine` thêm xoá (20% mỗi khoá của batch, cộng xoá c�
   | 200 khoá + 20 value 128 KiB | 691 | 694 | 104 ms |
 
   Tuyến tính ~0,15 ms (sim) mỗi page sống, chủ yếu là độ trễ đọc tuần tự (không có đọc song song trong `open`); chuỗi overflow tính như page cây. Ngoại suy: 1 GiB engine (~262k page) ~ 40 s sim-time cho `open`. Đây là dữ liệu cho trade-off "đi cây lúc `open`" (ADR-0018, plan.md): xét lại khi ngân sách phục hồi của storage ngắn hơn mức đó.
-- Cổng 3a-2 chạy trên GitHub: lệnh ở `plans/261222-m3a-engine-ben/phase-03-cay-day-du.md`, mục "Lệnh cổng".
+- Cổng 3a-2 (GitHub, lệnh ở `plans/261222-m3a-engine-ben/phase-03-cay-day-du.md`, mục "Lệnh cổng"), XANH ở `3e4dc49`:
+  - Bản đúng 10^6 seed (`--liveness-k 3`, fault bật): pass=1000000, fail=0. Vòng trước (code `cbb1a8e`) có 1 fail, seed 463775 "scan: khoá 0 sai nội dung (D=2)": lỗi oracle, không phải engine. Sau khi `open` lùi D 2 -> 1, workload phát lại D=2 với nội dung khác rồi crash trước khi bền; `open` sau thấy lại lần phát cũ (meta cũ còn hợp lệ, page xé giữ sector cũ). Oracle giờ nhận mọi lần phát của một `D` chưa được báo bền (`4ba930f`); ADR-0018 E-5b ghi quy tắc (`3e4dc49`). Seed ghim thành test `reissued_d_may_come_back_as_first_issue`.
+  - Mutant, seed đỏ / 10^4: E1 662, E2 337, E3 1817, E4 9961, E5 618, E6 1417, E7 372, E8 3039, E9 4090, E10 7987, E11 7774, E12 8450, E13 7776, E14 251. Cả 14 đỏ.
+  - ms/seed `-j 1` trên GitHub (7 shard x 300 seed, mỗi shard một job): trước tối ưu median các shard 25,9..40,5, trung vị 36,0 ms (vượt trần 30 ms, điểm dừng 2). Profile: crc32c từng byte chiếm ~48% (inline trong `check_header`/`encode`). Đổi sang slicing-by-8 (`6238d32`, cùng giá trị, golden không đổi): 16,3..24,9, trung vị 21,9 ms. `kv-random` cùng run: 68..134 ms (nhiễu giữa runner ~2x). Cache page overflow đã thử: giảm 3,6% instruction, làm đổi digest, bỏ.
+  - Ngân sách: E ở 10^7 seed x ~22 ms ~ 61 CPU-giờ.
+  - Review phase 03 (8,5/10, không critical): test `delete_range_overflow_match_the_model` không bắt rò page overflow; siết theo đỉnh số page sống (`8695418`). Hai trade-off ghi vào ADR-0018 (`fffd1ce`).
 
 ### Sửa lỗi bản đúng M2a do pause làm lộ (phase 01b)
 

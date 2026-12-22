@@ -1,7 +1,7 @@
 ---
 title: "M3a — Engine bền thay storage RAM"
 description: "Crate vanta-btree (B+tree COW một version, page tự nhận dạng, write_gen không dùng lại, meta luân phiên, durable point D); storage giữ cửa sổ MVCC trong RAM phủ lên engine; fault đĩa mới (LSE, misdirected, đĩa đầy) trên file engine; cổng phân tầng E 10⁷, cluster 10⁶."
-status: pending
+status: in-progress
 priority: P1
 effort: 12-13w
 branch: main
@@ -29,7 +29,7 @@ của người dùng ở đầu report). Đọc thêm: ADR-0008, 0012, 0013 (K1)
 | 1 | Fault đĩa trong sim: sổ fault theo sector, LSE, misdirected, đĩa đầy (tiền tố `eng-`); không cổng riêng | 3a-0 | Done | 1w | [phase-01](./phase-01-fault-sim.md) |
 | 1b | Pause trong executor; D12 đo dưới pause (track riêng) | 3a-0 | Done | 1w | [phase-01b](./phase-01b-pause.md) (D12 đo xong; bằng chứng pause = bug client `e3e1c87`; còn "4 `kv-*` sạch 10⁵ khi bật pause" chạy cùng 04a) |
 | 2 | `vanta-btree`: pager, page, meta, commit, insert/split/get; workload `btree-engine`; chứng minh fault đĩa | 3a-1 | Done | 3w | [phase-02](./phase-02-pager-cay.md) |
-| 3 | Xoá, range scan, overflow, cache nhỏ; đo ms/seed tầng E và thời gian `open` | 3a-2 | Code xong, chờ cổng GitHub | 1.5w | [phase-03](./phase-03-cay-day-du.md) |
+| 3 | Xoá, range scan, overflow, cache nhỏ; đo ms/seed tầng E và thời gian `open` | 3a-2 | Done (10⁶ sạch, E1..E14 đỏ, -j1 21,9 ms/seed) | 1.5w | [phase-03](./phase-03-cay-day-du.md) |
 | 4a | Storage trên engine: cửa sổ RAM, range-tombstone, flush `D`, `TooOld`, restart từ `D`, `Corrupt`, bộ đếm độ phủ | 3a-3 | Pending | 2.5w | [phase-04a](./phase-04a-storage-tren-engine.md) |
 | 4b | Value tự mô tả, `corrupt_reached_client` | 3a-3 | Pending | 1w | [phase-04b](./phase-04b-value-tu-mo-ta.md) |
 | 5 | Kiểm đĩa thật trên GitHub (spike, replay prefix bất kỳ, binary engine) | 3a-3 | Pending | 1.5w | [phase-05](./phase-05-dia-that.md) |
