@@ -70,12 +70,12 @@ for B in lb4 lb5 lb11 k8 d4 d17 d18; do
   if "$VSIM" run --workload "log-server-$B" --seeds 0..2000 >/dev/null 2>&1; then echo "FAIL: log-server-$B không bị bắt"; exit 1; fi
 done
 # btree-engine (M3a phase 02, ADR-0018): engine B+tree COW chạy một mình với fault đĩa (LSE, write chuyển hướng, đĩa đầy).
-# 10^3 seed ở đây; cổng 10^5 (bản đúng) và 10^4 (mỗi mutant) chạy ở soak.yml. Mutant có p thấp nhất ~2% (E9), nên 1000 seed đủ.
+# 10^3 seed ở đây; cổng 10^5 (bản đúng) và 10^4 (mỗi mutant) chạy ở soak.yml. Mutant có p thấp nhất ~2% (E14), nên 1000 seed đủ.
 step "btree-engine: 10^3 seed sạch, fault on"
 "$VSIM" run --workload btree-engine --seeds 0..1000 >/dev/null
 step "btree-engine: 300 seed, fault off (lần chạy sạch, hiệu chỉnh heal)"
 "$VSIM" run --workload btree-engine --seeds 0..300 --faults off >/dev/null
-for B in e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e14; do
+for B in e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12 e13 e14; do
   step "btree-engine-$B: phải đỏ trong 1000 seed"
   if "$VSIM" run --workload "btree-engine-$B" --seeds 0..1000 >/dev/null 2>&1; then echo "FAIL: btree-engine-$B không bị bắt"; exit 1; fi
 done

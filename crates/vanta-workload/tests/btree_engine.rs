@@ -38,7 +38,7 @@ fn e14_is_exposed_only_by_process_crash() {
         };
         (find("btree-engine-e14").expect("registered").run)(seed, &opts).verdict
     };
-    for seed in [96, 152, 169, 291] {
+    for seed in [70, 129, 140, 169] {
         assert!(
             matches!(run(seed, vec![]), Verdict::SafetyViolation(_)),
             "seed {seed}: E14 phải đỏ"

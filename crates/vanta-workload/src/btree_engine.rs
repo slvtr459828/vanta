@@ -20,15 +20,23 @@
 //!   (`REBUILD_CAP` lần; quá thì dừng sớm, vẫn xanh).
 //! - `NoSpace` chỉ hợp lệ khi một khoảng đĩa đầy chồng lên `[bắt đầu thao tác, lúc nhận lỗi]`; commit hỏng không đổi trạng thái.
 //! - Getter chạy chồng với commit: kết quả phải bằng giá trị ở MỘT trạng thái trong `[acked_d lúc bắt đầu, issued_d lúc xong]`.
+//!   `range(r, limit)` cũng vậy, so với `BTreeMap::range` + `take(limit)` của trạng thái đó (một lượt scan thấy đúng MỘT trạng thái,
+//!   kể cả scan dài chạy chồng nhiều commit liên tiếp: bắt E9, E13). Mỗi lần quét sau commit còn so `range` toàn vũ trụ với `states[D]`.
+//! - Commit trộn ghi, xoá (`None`) và xoá cả khoảng (mở rộng thành xoá từng khoá của mô hình); ~1% value lớn đuôi dài tới
+//!   `MAX_VALUE` (chuỗi overflow). Page overflow nằm trong tập page cây của oracle `Corrupt` (`raw_chain`).
 //! - Cuối cùng, sau pha lỗi, vài commit sạch rồi crash process lần cuối: lần `open` đó kiểm mọi ack còn nguyên.
 //!
 //! Chế độ (rút theo seed): khoá dài (cây 3-4 tầng), vũ trụ khoá rất nhỏ (dùng lại page dày, `reuse`).
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::rc::Rc;
 
-use vanta_btree::format::{Child, Meta, Node, decode_meta, decode_page};
-use vanta_btree::{Engine, EngineError};
+use vanta_btree::format::{
+    Child, INLINE_MAX, MAX_VALUE, Meta, Node, OVF_CAP, Val, decode_meta, decode_overflow,
+    decode_page,
+};
+use vanta_btree::{Engine, EngineError, KeyRange};
 use vanta_rt::sim::{self, AzId, FaultEvent, Targets, create_machine, spawn_process_on};
 use vanta_rt::sync::oneshot;
 use vanta_rt::{
@@ -60,6 +68,9 @@ pub const E7: u32 = vanta_btree::E7;
 pub const E8: u32 = vanta_btree::E8;
 pub const E9: u32 = vanta_btree::E9;
 pub const E10: u32 = vanta_btree::E10;
+pub const E11: u32 = vanta_btree::E11;
+pub const E12: u32 = vanta_btree::E12;
+pub const E13: u32 = vanta_btree::E13;
 pub const E14: u32 = vanta_btree::E14;
 
 pub struct BtreeEngine<const B: u32>;
@@ -77,12 +88,16 @@ const fn name_of(b: u32) -> &'static str {
         E8 => "btree-engine-e8",
         E9 => "btree-engine-e9",
         E10 => "btree-engine-e10",
+        E11 => "btree-engine-e11",
+        E12 => "btree-engine-e12",
+        E13 => "btree-engine-e13",
         E14 => "btree-engine-e14",
         _ => panic!("bug lạ"),
     }
 }
 
-type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+/// Value chia sẻ (`Rc`): mỗi commit sao cả mô hình, value 128 KiB không được sao theo.
+type Map = BTreeMap<Vec<u8>, Rc<Vec<u8>>>;
 
 /// Cấu hình khoá/giá trị của seed.
 #[derive(Clone, Copy)]
@@ -121,14 +136,42 @@ impl Mode {
         k
     }
 
+    /// Value của khoá `i` ở commit `d`: ~1% lớn, đuôi dài log-đều từ ~0,5 KiB tới `MAX_VALUE` (chuỗi overflow 1..33 page).
+    /// Nội dung phụ thuộc vị trí byte: hai page của một chuỗi không hoán đổi được mà không lộ.
     fn value(&self, d: u64, i: u64) -> Vec<u8> {
-        let (lo, hi): (usize, usize) = if self.long_keys { (16, 48) } else { (16, 300) };
-        let len = lo + usize::try_from(below((hi - lo) as u64)).expect("small");
+        let len = if below(100) == 0 {
+            let b = 9 + below(9);
+            usize::try_from((1u64 << b) - below(1 << (b - 1)))
+                .expect("small")
+                .clamp(INLINE_MAX + 1, MAX_VALUE)
+        } else {
+            let (lo, hi): (usize, usize) = if self.long_keys { (16, 48) } else { (16, 300) };
+            lo + usize::try_from(below((hi - lo) as u64)).expect("small")
+        };
+        let salt = d ^ i.rotate_left(17);
         let mut v = Vec::with_capacity(len);
         v.extend_from_slice(&d.to_le_bytes());
         v.extend_from_slice(&i.to_le_bytes());
-        v.resize(len, (d as u8) ^ (i as u8));
+        v.resize(len.max(16), 0);
+        for (j, b) in v.iter_mut().enumerate().skip(16) {
+            *b = ((j as u64).wrapping_mul(0x9E37_79B9) >> 11) as u8 ^ salt as u8;
+        }
+        v.truncate(len.max(16));
         v
+    }
+
+    /// Một cận của khoảng đọc: chính khoá, tiền tố ngắn hơn của nó, hoặc khoá ngay sau nó.
+    fn bound(&self) -> Vec<u8> {
+        let i = below(self.span + 1);
+        match below(3) {
+            0 => self.key(i),
+            1 => format!("k{i:06}").into_bytes(),
+            _ => {
+                let mut k = self.key(i);
+                k.push(0);
+                k
+            }
+        }
     }
 }
 
@@ -146,7 +189,22 @@ async fn raw_read(f: &File, no: u64) -> Option<IoBuf> {
     (r == Ok(PAGE as usize)).then_some(buf)
 }
 
-/// Các page đi từ `root`; chặn vòng bằng tập đã thăm.
+/// Các page của chuỗi overflow từ `head` (dài `len` byte), kể cả page làm bước đi dừng; chặn bằng số page tối đa của `len`.
+async fn raw_chain(f: &File, head: Child, len: u32, seen: &mut BTreeSet<u64>) {
+    let mut cur = head;
+    for _ in 0..(len as usize).div_ceil(OVF_CAP).max(1) {
+        seen.insert(cur.no);
+        let Some(buf) = raw_read(f, cur.no).await else {
+            return;
+        };
+        match decode_overflow(&buf, true) {
+            Ok(o) if o.no == cur.no && o.wgen == cur.wgen && o.next.no != 0 => cur = o.next,
+            _ => return,
+        }
+    }
+}
+
+/// Các page đi từ `root` (cây và chuỗi overflow của mọi cell); chặn vòng bằng tập đã thăm.
 async fn raw_tree(f: &File, root: Child) -> BTreeSet<u64> {
     let mut seen = BTreeSet::new();
     let mut stack = vec![root];
@@ -157,12 +215,21 @@ async fn raw_tree(f: &File, root: Child) -> BTreeSet<u64> {
         let Some(buf) = raw_read(f, c.no).await else {
             continue;
         };
-        if let Ok(p) = decode_page(&buf, true)
-            && p.no == c.no
-            && p.wgen == c.wgen
-            && let Node::Branch { kids, .. } = p.node
-        {
-            stack.extend(kids);
+        let Ok(p) = decode_page(&buf, true) else {
+            continue;
+        };
+        if p.no != c.no || p.wgen != c.wgen {
+            continue;
+        }
+        match p.node {
+            Node::Branch { kids, .. } => stack.extend(kids),
+            Node::Leaf(es) => {
+                for (_, v) in es {
+                    if let Val::Overflow { len, head } = v {
+                        raw_chain(f, head, len, &mut seen).await;
+                    }
+                }
+            }
         }
     }
     seen
@@ -435,30 +502,85 @@ enum Scan {
     Failed,
 }
 
-/// Đọc mọi khoá của vũ trụ và so với `want`.
+/// `Corrupt{page}` của một lần đọc (cây đã qua `open`): chính đáng khi sổ báo hỏng; không thì `fail`. `true` = chính đáng.
+fn corrupt_ok(sh: &Shared, what: &str, page: u64) -> bool {
+    let ok = sh.damaged_page(page);
+    if !ok {
+        sh.fail(format!(
+            "{what}: Corrupt{{page {page}}} mà sổ fault không báo hỏng"
+        ));
+    }
+    ok
+}
+
+fn same(got: Option<&Vec<u8>>, want: Option<&Rc<Vec<u8>>>) -> bool {
+    got == want.map(|v| &**v)
+}
+
+/// `got` có đúng bằng `BTreeMap::range(b..e).take(limit)` của `m` không (`b >= e` là rỗng).
+fn range_eq(m: &Map, b: &[u8], e: &[u8], limit: usize, got: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    if b >= e {
+        return got.is_empty();
+    }
+    let mut want = m
+        .range::<[u8], _>((Bound::Included(b), Bound::Excluded(e)))
+        .take(limit);
+    got.iter()
+        .all(|(k, v)| want.next().is_some_and(|(wk, wv)| wk == k && **wv == *v))
+        && want.next().is_none()
+}
+
+/// Cả vũ trụ khoá (mọi khoá bắt đầu bằng `k`).
+fn full() -> KeyRange {
+    KeyRange::new(Vec::new(), vec![0xff; 2])
+}
+
+/// Đọc mọi khoá của vũ trụ (từng `get`, rồi một `range` toàn vũ trụ) và so với `want`.
 async fn scan<const B: u32>(sh: &Shared, e: &Engine<B>, want: &Map, d: u64) -> Scan {
     for i in 0..sh.mode.span {
         let k = sh.mode.key(i);
         match e.get(&k).await {
             Ok(v) => {
-                if v.as_ref() != want.get(&k) {
+                if !same(v.as_ref(), want.get(&k)) {
                     sh.fail(format!("scan: khoá {i} sai nội dung (D={d})"));
                     return Scan::Failed;
                 }
             }
             Err(EngineError::Corrupt { page }) => {
-                if !sh.damaged_page(page) {
-                    sh.fail(format!(
-                        "scan: Corrupt{{page {page}}} mà sổ fault không báo hỏng"
-                    ));
-                    return Scan::Failed;
-                }
-                return Scan::Corrupt;
+                return if corrupt_ok(sh, "scan", page) {
+                    Scan::Corrupt
+                } else {
+                    Scan::Failed
+                };
             }
             Err(x) => {
                 sh.fail(format!("scan: lỗi {x:?}"));
                 return Scan::Failed;
             }
+        }
+    }
+    let r = full();
+    match e.range(&r, usize::MAX).await {
+        Ok(got) => {
+            if !range_eq(want, &r.begin, &r.end, usize::MAX, &got) {
+                sh.fail(format!(
+                    "scan: range toàn vũ trụ lệch mô hình (D={d}, {} khoá, mô hình {})",
+                    got.len(),
+                    want.len()
+                ));
+                return Scan::Failed;
+            }
+        }
+        Err(EngineError::Corrupt { page }) => {
+            return if corrupt_ok(sh, "scan range", page) {
+                Scan::Corrupt
+            } else {
+                Scan::Failed
+            };
+        }
+        Err(x) => {
+            sh.fail(format!("scan range: lỗi {x:?}"));
+            return Scan::Failed;
         }
     }
     sh.count("scan");
@@ -469,11 +591,76 @@ fn range_has(sh: &Shared, lo: u64, hi: u64, k: &[u8], v: Option<&Vec<u8>>) -> bo
     sh.states
         .borrow()
         .range(lo..=hi)
-        .any(|(_, m)| m.get(k) == v)
+        .any(|(_, m)| same(v, m.get(k)))
+}
+
+/// Kết quả `range` bằng kết quả của MỘT trạng thái trong `[lo, hi]`.
+fn range_has_all(
+    sh: &Shared,
+    (lo, hi): (u64, u64),
+    r: &KeyRange,
+    limit: usize,
+    got: &[(Vec<u8>, Vec<u8>)],
+) -> bool {
+    sh.states
+        .borrow()
+        .range(lo..=hi)
+        .any(|(_, m)| range_eq(m, &r.begin, &r.end, limit, got))
+}
+
+/// Một lần đọc `range` của getter: scan dài (cả vũ trụ) 1/4, còn lại khoảng ngẫu nhiên với `limit` nhỏ hoặc không giới hạn.
+async fn range_op<const B: u32>(sh: &Shared, e: &Engine<B>, me: u64) -> bool {
+    let long = below(4) == 0;
+    let (r, limit) = if long {
+        (full(), usize::MAX)
+    } else {
+        (
+            KeyRange::new(sh.mode.bound(), sh.mode.bound()),
+            [1, 2, 5, 17, usize::MAX][usize::try_from(below(5)).expect("small")],
+        )
+    };
+    let lo = sh.acked_d.get();
+    let got = e.range(&r, limit).await;
+    if sh.inc.get() != me {
+        return true;
+    }
+    let hi = sh.issued_d.get();
+    match got {
+        Ok(got) => {
+            if !range_has_all(sh, (lo, hi), &r, limit, &got) {
+                sh.fail(format!(
+                    "range: {} khoá (limit {limit}, khoảng {}..{}) không khớp trạng thái nào trong D {lo}..={hi}",
+                    got.len(),
+                    r.begin.len(),
+                    r.end.len()
+                ));
+                return false;
+            }
+            sh.count(if long { "range_long" } else { "range" });
+        }
+        Err(EngineError::Corrupt { page }) => {
+            if !corrupt_ok(sh, "range", page) {
+                return false;
+            }
+            sh.count("corrupt_get");
+        }
+        Err(x) => {
+            sh.fail(format!("range: lỗi {x:?}"));
+            return false;
+        }
+    }
+    true
 }
 
 async fn getter<const B: u32>(sh: Rc<Shared>, e: Rc<Engine<B>>, me: u64) {
     while !sh.stop.get() && sh.inc.get() == me {
+        if below(3) == 0 {
+            if !range_op(&sh, &e, me).await {
+                return;
+            }
+            sleep(Duration::from_micros(100 + below(900))).await;
+            continue;
+        }
         let i = below(sh.mode.span);
         let k = sh.mode.key(i);
         let lo = sh.acked_d.get();
@@ -493,10 +680,7 @@ async fn getter<const B: u32>(sh: Rc<Shared>, e: Rc<Engine<B>>, me: u64) {
                 sh.count("get");
             }
             Err(EngineError::Corrupt { page }) => {
-                if !sh.damaged_page(page) {
-                    sh.fail(format!(
-                        "get: Corrupt{{page {page}}} mà sổ fault không báo hỏng"
-                    ));
+                if !corrupt_ok(&sh, "get", page) {
                     return;
                 }
                 sh.count("corrupt_get");
@@ -519,17 +703,33 @@ async fn writer<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>, me: u64) {
         let acked = sh.acked_d.get();
         let base = sh.states.borrow()[&acked].clone();
         let d = acked + 1;
-        let mut edits = BTreeMap::new();
+        let mut edits: BTreeMap<Vec<u8>, Option<Rc<Vec<u8>>>> = BTreeMap::new();
         for _ in 0..=below(mode.batch) {
             let i = below(mode.span);
-            edits.insert(mode.key(i), mode.value(d, i));
+            let v = (below(5) != 0).then(|| Rc::new(mode.value(d, i)));
+            if v.as_ref().is_some_and(|v| v.len() > INLINE_MAX) {
+                sh.count("big_value");
+            }
+            edits.insert(mode.key(i), v);
+        }
+        if below(12) == 0 {
+            // Xoá cả khoảng: mọi khoá của mô hình trong `[key(a), key(b))`, để gỡ page rỗng nhiều tầng.
+            let (a, b) = (below(mode.span), below(mode.span));
+            let (lo, hi) = (mode.key(a.min(b)), mode.key(a.max(b)));
+            for (k, _) in base.range(lo..hi) {
+                edits.insert(k.clone(), None);
+            }
+            sh.count("range_delete");
         }
         let mut next = (*base).clone();
         let batch: Vec<_> = edits
             .into_iter()
             .map(|(k, v)| {
-                next.insert(k.clone(), v.clone());
-                (k, Some(v))
+                match &v {
+                    Some(v) => next.insert(k.clone(), Rc::clone(v)),
+                    None => next.remove(&k),
+                };
+                (k, v.map(|v| (*v).clone()))
             })
             .collect();
         sh.states.borrow_mut().insert(d, Rc::new(next));
