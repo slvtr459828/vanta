@@ -19,7 +19,12 @@ Engine là một B+tree COW **một version** trên một file `Disk` (crate `va
 
 **E-5 Chọn meta lúc `open`.** Đọc cả hai slot. Slot hợp lệ khi crc, `kind`, `page_no` (0 hoặc 1) đều khớp. Chọn slot hợp lệ có `seq` lớn hơn rồi kiểm root của nó. Root `Corrupt` thì lùi sang slot còn lại nếu slot đó hợp lệ và root của nó đọc được. Cả hai slot hỏng, hoặc cả hai root hỏng, thì `open` trả `Corrupt{page: 0}`, không tạo file rỗng ngầm; người gọi quyết (storage xoá file và dựng lại). `D` lùi khi lùi meta là hợp lệ (xem "Xét lại khi M3b").
 
-**E-6 Thứ tự commit.** Mọi write COW hoàn tất, `sync`, ghi meta, `sync`, rồi mới nhả page cũ. `sync` lỗi thì `crash_self` (`disk-contract.md`), không retry. `NoSpace` giữa commit thì **chờ mọi write đã phát của commit đó trả về** rồi mới đưa page vừa cấp về tập trống (write chưa về có thể vẫn đáp xuống page đó).
+**E-5b Làm rõ khi hiện thực (phase 02).**
+- Hai slot meta đều toàn byte 0 nghĩa là file chưa từng commit (tạo dở, crash trước lần sync đầu): `open` khởi tạo cây rỗng (page 2 là leaf rỗng, meta seq 0). Slot hỏng không toàn 0 thì vẫn là `Corrupt`.
+- Meta khởi động: sau khi chọn meta và dựng `free`, `open` ghi lại một meta mới với `seq = max(seq đã thấy ở cả hai slot, seq đã chọn) + 1` (cộng thêm 2 khi phải lùi hoặc có slot hỏng), cùng root/`D`, rồi `sync`. Lý do: commit chết giữa chừng đã ghi page dở dang mang `write_gen = seq` của nó; nếu commit kế tiếp dùng lại đúng `seq` đó thì page dở dang lọt qua kiểm E-3 (lost write cùng `write_gen`). Đẩy `seq` qua mọi giá trị đã từng xuất hiện đóng lỗ này.
+- Slot đích của meta khởi động đảo chẵn lẻ nếu `seq%2` trùng slot đang giữ meta được chọn, để không bao giờ ghi đè bản hợp lệ duy nhất.
+
+**E-6 Thứ tự commit.** Mọi write COW hoàn tất, `sync`, ghi meta, `sync`, rồi mới nhả page cũ. Chờ N write: `spawn` mỗi write kèm `oneshot`, commit chờ tất cả; không thêm `join_all` vào runtime (hai người dùng chưa tồn tại). `sync` lỗi thì `crash_self` (`disk-contract.md`), không retry. `NoSpace` giữa commit thì **chờ mọi write đã phát của commit đó trả về** rồi mới đưa page vừa cấp về tập trống (write chưa về có thể vẫn đáp xuống page đó).
 
 **E-7 Dùng lại page.** Page cũ chỉ được dùng lại khi đủ hai điều kiện: meta mới đã bền, và không còn vé đọc nào giữ root cũ.
 

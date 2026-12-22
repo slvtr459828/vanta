@@ -20,7 +20,7 @@ use crate::time::Duration;
 // Trễ hoàn tất = base + đều trong [0, jitter) từ `Stream::Disk`. Phần jitter chính là thứ làm các write đang bay
 // hoàn tất theo thứ tự bất kỳ (hợp đồng). Đuôi dài (`FaultConfig::tail_ppm`) nhân thêm ở `issue`.
 const READ_LAT: (Duration, Duration) = (Duration::from_micros(50), Duration::from_micros(50));
-const WRITE_LAT: (Duration, Duration) = (Duration::from_micros(100), Duration::from_micros(100));
+const WRITE_LAT: (Duration, Duration) = crate::simtypes::DISK_WRITE_LAT;
 const SYNC_LAT: (Duration, Duration) = (Duration::from_micros(500), Duration::from_micros(500));
 
 /// File trên đĩa của một machine. Không `Clone`; chia sẻ bằng `Rc` nếu cần. Drop trả handle: file đã bị `remove` bền

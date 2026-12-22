@@ -13,3 +13,5 @@ vanta-rt.workspace = true
 [lints]
 workspace = true
 
+[dev-dependencies]
+vanta-sim.workspace = true

@@ -15,6 +15,9 @@
 5vanta-io feature "default" (command-line) (*)
 5libc feature "std"
 6libc std
+1vanta-sim feature "default" (command-line)
+2vanta_sim 
+3vanta-rt feature "default" (command-line) (*)
 
 0vanta_io 
 
@@ -26,20 +29,18 @@
 
 0vanta_rt_real  (*)
 
-0vanta_sim 
-1vanta-rt feature "default" (command-line) (*)
+0vanta_sim  (*)
 
 0 
 1vanta-rt feature "default" (command-line) (*)
 1vanta-rt-real feature "default" (command-line) (*)
-1vanta-sim feature "default" (command-line)
-2vanta_sim  (*)
+1vanta-sim feature "default" (command-line) (*)
 1vanta-workload feature "default" (command-line)
 2vanta_workload 
 3vanta-io feature "default" (command-line) (*)
 3vanta-rt feature "default" (command-line) (*)
+3vanta-sim feature "default" (command-line) (*)
 3vanta-kv feature "default" (command-line)
 4vanta_kv  (*)
-3vanta-sim feature "default" (command-line) (*)
 
 0vanta_workload  (*)

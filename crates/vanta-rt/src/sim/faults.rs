@@ -574,7 +574,10 @@ mod tests {
             TAIL_Q8[0] > 2 * 256,
             "nhỏ nhất > 2x: mọi lần nổ đều thật sự chậm hơn nền"
         );
-        assert_eq!(TAIL_Q8[31], 128 * 256);
+        assert_eq!(
+            u64::from(TAIL_Q8[31]),
+            crate::simtypes::TAIL_MAX_FACTOR * 256
+        );
     }
 
     #[test]

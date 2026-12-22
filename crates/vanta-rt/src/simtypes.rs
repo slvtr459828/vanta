@@ -8,6 +8,22 @@ use crate::time::{Duration, Instant};
 
 pub const PPM: u64 = 1_000_000;
 
+// ---------------------------------------------------------------- trần trễ đĩa (nguồn chung của sim và engine)
+
+/// Trễ hoàn tất của một write đĩa: `base` cộng đều trong `[0, jitter)` (`sim/disk.rs`).
+pub const DISK_WRITE_LAT: (Duration, Duration) =
+    (Duration::from_micros(100), Duration::from_micros(100));
+/// Hệ số lớn nhất của trễ đuôi dài (`TAIL_Q8` cuối bảng = 128x, `sim/faults.rs`).
+pub const TAIL_MAX_FACTOR: u64 = 128;
+/// Trần `zombie_delay_max` mà swarm rút (`vanta_sim::swarm`, nhóm 5).
+pub const SWARM_ZOMBIE_DELAY_MAX: Duration = Duration::from_micros(30_000);
+/// Một write mồ côi đáp xuống muộn nhất sau chừng này kể từ lúc process chết: trễ write chậm nhất (đuôi 128x) cộng độ hoãn
+/// zombie. Engine chờ khoảng này lúc `open` (ADR-0018 E-4).
+pub const ZOMBIE_LANDING_MAX: Duration = Duration::from_nanos(
+    SWARM_ZOMBIE_DELAY_MAX.as_nanos()
+        + (DISK_WRITE_LAT.0.as_nanos() + DISK_WRITE_LAT.1.as_nanos()) * TAIL_MAX_FACTOR,
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AzId(pub u32);
 

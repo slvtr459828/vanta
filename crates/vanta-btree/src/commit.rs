@@ -1,0 +1,148 @@
+//! `commit` (ADR-0018 E-6): cây mới trong RAM -> write song song -> sync -> meta -> sync -> nhả page cũ.
+use std::rc::Rc;
+
+use vanta_rt::sync::oneshot;
+use vanta_rt::{File, IoError, crash_self, spawn};
+
+use crate::meta::{self, Meta};
+use crate::page::{self, Child, MAX_INLINE_VALUE, MAX_KEY, PAGE};
+use crate::pager::{Inner, Plan, io};
+use crate::tree::{Edit, apply, grow_root};
+use crate::{E5, E7, E8, EngineError};
+
+/// `sync`; lỗi là lỗi chết (không retry, fsyncgate): crash process. E8 retry (ghi `Ok` giả sau khi sim bỏ page bẩn).
+pub(crate) async fn sync<const B: u32>(file: &File) -> Result<(), EngineError> {
+    match file.sync().await {
+        Ok(()) => Ok(()),
+        Err(IoError::Dead) => Err(EngineError::Io(IoError::Dead)),
+        Err(e) if B == E8 => {
+            let _ = e;
+            file.sync().await.map_err(io)
+        }
+        Err(e) => match crash_self(e).await {},
+    }
+}
+
+/// Reset cờ `committing` khi commit kết thúc hoặc future bị huỷ.
+struct Busy<'a>(&'a std::cell::Cell<bool>);
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+pub(crate) async fn commit<const B: u32>(
+    inner: &Rc<Inner<B>>,
+    batch: &[(Vec<u8>, Option<Vec<u8>>)],
+    d: u64,
+) -> Result<(), EngineError> {
+    assert!(!inner.committing.replace(true), "hai commit chồng nhau");
+    let _busy = Busy(&inner.committing);
+    let mut edits: Vec<Edit<'_>> = batch
+        .iter()
+        .map(|(k, v)| {
+            let v = v.as_deref().expect("xoá chưa hỗ trợ ở phase 02");
+            assert!(k.len() <= MAX_KEY && v.len() <= MAX_INLINE_VALUE);
+            (k.as_slice(), v)
+        })
+        .collect();
+    edits.sort_by(|a, b| a.0.cmp(b.0));
+    assert!(
+        edits.windows(2).all(|w| w[0].0 < w[1].0),
+        "khoá trùng trong batch"
+    );
+
+    let old = inner.meta.get();
+    let mut plan = Plan::new(old.seq + 1, old.page_count);
+    // (1) cây mới trong RAM. Lỗi đọc: trả page đã cấp (chưa write nào bay).
+    let root = if edits.is_empty() {
+        Child {
+            no: old.root,
+            wgen: old.root_gen,
+        }
+    } else {
+        let pieces = match apply(
+            inner,
+            Child {
+                no: old.root,
+                wgen: old.root_gen,
+            },
+            &edits,
+            &mut plan,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                rollback(inner, &plan);
+                return Err(e);
+            }
+        };
+        grow_root(inner, &mut plan, pieces)
+    };
+
+    // (2) phát mọi write rồi chờ TẤT CẢ (kể cả khi một cái lỗi): write chưa về có thể còn đáp xuống page vừa cấp.
+    let mut waits = Vec::with_capacity(plan.dirty.len());
+    for p in &plan.dirty {
+        let (buf, off) = (page::encode(p), p.no * PAGE as u64);
+        let (tx, rx) = oneshot::channel();
+        let file = Rc::clone(&inner.file);
+        spawn(async move {
+            let (r, _) = file.write_at(buf, off).await;
+            let _ = tx.send(r.map(|_| ()));
+        })
+        .map_err(|_| EngineError::Io(IoError::Dead))?;
+        waits.push(rx);
+    }
+    let mut err = None;
+    for rx in waits {
+        match rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(IoError::NoSpace)) if B == E7 => {}
+            Ok(Err(e)) => err = err.or(Some(io(e))),
+            Err(_) => err = err.or(Some(EngineError::Io(IoError::Dead))),
+        }
+    }
+    if let Some(e) = err {
+        rollback(inner, &plan);
+        return Err(e);
+    }
+
+    // (3) barrier: dữ liệu bền trước meta.
+    if B != E5 {
+        sync::<B>(&inner.file).await?;
+    }
+    // (4) meta vào slot `seq % 2`.
+    let new = Meta {
+        root: root.no,
+        root_gen: root.wgen,
+        d,
+        seq: plan.seq,
+        page_count: plan.next.max(old.page_count),
+    };
+    let slot = new.seq % 2;
+    if let Err(e) = inner
+        .file
+        .write_at(meta::encode(slot, &new), slot * PAGE as u64)
+        .await
+        .0
+    {
+        rollback(inner, &plan);
+        return Err(io(e));
+    }
+    // (5) barrier: meta bền thì commit có hiệu lực.
+    sync::<B>(&inner.file).await?;
+
+    // (6) điểm commit: không `await` từ đây tới hết hàm.
+    inner.meta.set(new);
+    for p in std::mem::take(&mut plan.dirty) {
+        inner.cache_put(p);
+    }
+    inner.defer_free(old.seq, std::mem::take(&mut plan.freed));
+    Ok(())
+}
+
+/// Bỏ cây mới: trả page lấy từ tập trống (page nối dài chỉ là `next` cục bộ, tự bỏ). Gọi khi mọi write đã trả về.
+fn rollback<const B: u32>(inner: &Inner<B>, plan: &Plan) {
+    inner.free.borrow_mut().extend(plan.reused.iter().copied());
+}

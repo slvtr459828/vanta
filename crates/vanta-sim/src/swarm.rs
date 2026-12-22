@@ -8,7 +8,7 @@
 //! **Đổi bất cứ thứ gì ở đây (hằng, khoảng, xác suất bật, thứ tự, id nhóm) = cùng seed ra cấu hình khác = PHẢI tăng
 //! `vanta_rt::SEED_EPOCH`** rồi `vsim golden --update`. Golden digest đỏ nếu quên.
 use vanta_rt::sim::{FaultConfig, FaultKind};
-use vanta_rt::{Duration, SchedMode};
+use vanta_rt::{Duration, SWARM_ZOMBIE_DELAY_MAX, SchedMode};
 
 const SWARM_SALT: u64 = 0x5741_524D_5EED_0001;
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -94,7 +94,8 @@ pub fn swarm(seed: u64, window: Duration) -> FaultConfig {
     let mut r = Rng::new(seed, 5);
     if r.pct(40) {
         f.zombie_ppm = ppm(&mut r, 200_000, 900_000);
-        f.zombie_delay_max = Duration::from_micros(r.range(1_000, 30_000));
+        f.zombie_delay_max =
+            Duration::from_micros(r.range(1_000, SWARM_ZOMBIE_DELAY_MAX.as_nanos() / 1_000));
     }
     // 6: trễ đuôi dài
     let mut r = Rng::new(seed, 6);

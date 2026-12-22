@@ -1,19 +1,120 @@
-//! `vanta-btree`: engine bền một version, B+tree COW trên MỘT file `Disk` (ADR-0018). Commit này chỉ có format byte
-//! (`page`, `meta`) và golden fixture; pager, cây, commit, open ở commit sau.
+//! `vanta-btree`: engine bền một version, B+tree COW trên MỘT file `Disk` (ADR-0018). Engine không biết version của KV:
+//! nó lưu `key -> value` và một số mờ `D`. Bề mặt: `Engine::{open, durable_point, get, commit}`.
+//!
+//! - Format: `page` (page cây), `meta` (page 0/1). Mọi trường little-endian, `PAGE_EPOCH` riêng.
+//! - Commit (E-6): xây cây mới trong RAM, ghi mọi page COW song song, `sync`, ghi meta `seq % 2`, `sync`, rồi nhả page cũ vào
+//!   hàng chờ tới khi không còn vé đọc của root cũ (E-7).
+//! - `open` (E-4, E-5, E-8): chờ `ZOMBIE_MAX`, chọn meta theo `seq` (có fallback), đi cây dựng tập trống, ghi meta khởi động.
+//!
+//! `Engine<const B: u32>`: `B != OK` gài một mutant (E1..E10, E14) cho workload `btree-engine`; bản đúng không có nhánh runtime.
 #![forbid(unsafe_code)]
-#![allow(dead_code, reason = "pager và cây (commit kế) dùng phần còn lại của page/meta")]
 
+mod commit;
 mod meta;
+mod open;
 mod page;
+mod pager;
+mod tree;
 
 /// Chỉ cho workload `btree-engine` (oracle đọc meta thô) và golden fixture: không phải API của engine.
 #[doc(hidden)]
 pub mod format {
     pub use crate::meta::{Meta, decode as decode_meta, encode as encode_meta};
     pub use crate::page::{
-        Child, HDR, KIND_BRANCH, KIND_LEAF, KIND_META, MAGIC, MAX_INLINE_VALUE, MAX_KEY, Node, PAGE,
-        PAGE_EPOCH, Page, PageError, decode as decode_page, encode as encode_page,
+        Child, HDR, KIND_BRANCH, KIND_LEAF, KIND_META, MAGIC, MAX_INLINE_VALUE, MAX_KEY, Node,
+        PAGE, PAGE_EPOCH, Page, PageError, decode as decode_page, encode as encode_page,
     };
 }
 
+use std::rc::Rc;
+
+use vanta_rt::{Duration, IoError, sleep};
+
 pub use page::{Key, Value};
+
+use pager::{Inner, Ticket};
+
+/// Trần thời gian write mồ côi của incarnation đã chết còn đáp xuống được. Cùng nguồn với cấu hình fault của sim
+/// (`vanta_rt::ZOMBIE_LANDING_MAX` = trần `zombie_delay_max` swarm cộng write chậm nhất ở đuôi 128x). Trên backend thật là
+/// một GIẢ ĐỊNH (ADR-0018 E-4); phase 05 của M3a kiểm.
+pub const ZOMBIE_MAX: Duration = vanta_rt::ZOMBIE_LANDING_MAX;
+
+pub const OK: u32 = 0;
+/// Bỏ kiểm crc khi đọc page.
+pub const E1: u32 = 1;
+/// Bỏ `page_no` khỏi phép kiểm tự nhận dạng.
+pub const E2: u32 = 2;
+/// Cha không kiểm `write_gen` của con.
+pub const E3: u32 = 3;
+/// Nhả page cũ vào tập trống trước khi meta mới bền.
+pub const E4: u32 = 4;
+/// Ghi meta mà không `sync` dữ liệu trước.
+pub const E5: u32 = 5;
+/// Nuốt lỗi I/O khi đọc (EIO coi là page rỗng).
+pub const E6: u32 = 6;
+/// `NoSpace` giữa commit coi là xong.
+pub const E7: u32 = 7;
+/// Retry `sync` lỗi thay vì `crash_self`.
+pub const E8: u32 = 8;
+/// Dùng lại page khi vé đọc còn giữ root cũ.
+pub const E9: u32 = 9;
+/// `open` chọn meta theo slot (slot 0 trước) thay vì theo `seq`.
+pub const E10: u32 = 10;
+/// `open` bỏ quiesce.
+pub const E14: u32 = 14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineError {
+    /// Page `page` không đọc được hoặc không tự nhất quán (crc, `page_no`, `write_gen`, EIO). `page = 0` từ `open`: không
+    /// chọn được meta (cả hai slot hoặc cả hai root hỏng). Không retry, không đoán.
+    Corrupt {
+        page: u64,
+    },
+    NoSpace,
+    Io(IoError),
+}
+
+pub struct Engine<const B: u32 = OK> {
+    inner: Rc<Inner<B>>,
+}
+
+impl<const B: u32> Engine<B> {
+    /// Mở (tạo mới nếu file chưa có hoặc chưa từng commit), chờ `ZOMBIE_MAX`, chọn meta, đi cây dựng tập trống.
+    pub async fn open(path: &str) -> Result<Engine<B>, EngineError> {
+        open::open::<B>(path).await
+    }
+
+    /// `D` của meta đang dùng.
+    pub fn durable_point(&self) -> u64 {
+        self.inner.meta.get().d
+    }
+
+    /// Đọc `key` ở root đã bền lúc bắt đầu. Chạy chồng được với `commit`.
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Value>, EngineError> {
+        let (_ticket, mut cur): (Ticket<B>, _) = self.inner.ticket();
+        loop {
+            let page = self.inner.read_node(cur.no, cur.wgen).await?;
+            match &page.node {
+                page::Node::Leaf(es) => {
+                    return Ok(es
+                        .binary_search_by(|(k, _)| k.as_slice().cmp(key))
+                        .ok()
+                        .map(|i| es[i].1.clone()));
+                }
+                page::Node::Branch { keys, kids } => {
+                    cur = kids[keys.partition_point(|k| k.as_slice() <= key)];
+                    // Kéo dài đọc qua nhiều bước của commit: bắt E9 (vé đọc phải giữ page của root cũ).
+                    if vanta_rt::buggify!() {
+                        sleep(Duration::from_micros(300)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Commit một batch (mỗi khoá nhiều nhất một lần) và đặt `D = d`. Hai commit chồng nhau là lỗi lập trình.
+    /// `None` (xoá) chưa hỗ trợ ở phase này: lỗi lập trình.
+    pub async fn commit(&self, batch: &[(Key, Option<Value>)], d: u64) -> Result<(), EngineError> {
+        commit::commit(&self.inner, batch, d).await
+    }
+}
