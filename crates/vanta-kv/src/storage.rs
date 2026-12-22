@@ -90,6 +90,43 @@ impl Backing for Engine<OK> {
     }
 }
 
+/// Bộ đếm độ phủ của storage (M3a phase 04a mục 8): số lần đường khó chạm xảy ra. Chung một `Rc` cho mọi incarnation trong cả sim
+/// (như `expires` của resolver), harness đọc cuối seed. Chỉ là số đo: không đổi hành vi, không vào digest.
+#[derive(Default)]
+pub struct StorageStats {
+    /// Dòng đọc do engine phục vụ (key không có version nào `<= rv` trong RAM, cũng không bị range-tombstone che).
+    engine_reads: Cell<u64>,
+    /// Lần mở engine với `D > 0`.
+    restart_d: Cell<u64>,
+    /// Incarnation chết khi `engine.commit` còn đang chạy (cờ `committing` còn dựng lúc `open_store` của incarnation sau).
+    crash_in_commit: Cell<u64>,
+    committing: Cell<bool>,
+    /// Lần xoá file engine vì `Corrupt` rồi dựng lại từ log.
+    corrupt_rebuild: Cell<u64>,
+    /// Lần `commit` trả `NoSpace` (nhịp sau thử lại).
+    nospace_retry: Cell<u64>,
+    /// Range-tombstone đã triển khai thành tombstone theo key trong một commit thành công.
+    rtomb_deployed: Cell<u64>,
+}
+
+impl StorageStats {
+    fn bump(c: &Cell<u64>, n: u64) {
+        c.set(c.get() + n);
+    }
+
+    /// `(tên, giá trị)` của từng bộ đếm, cho `Workload::stats`.
+    pub fn snapshot(&self) -> [(&'static str, u64); 6] {
+        [
+            ("st_engine_reads", self.engine_reads.get()),
+            ("st_restart_d", self.restart_d.get()),
+            ("st_crash_in_commit", self.crash_in_commit.get()),
+            ("st_corrupt_rebuild", self.corrupt_rebuild.get()),
+            ("st_nospace_retry", self.nospace_retry.get()),
+            ("st_rtomb_deployed", self.rtomb_deployed.get()),
+        ]
+    }
+}
+
 /// Đọc không trả được giá trị.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ReadError {
@@ -120,11 +157,12 @@ pub(crate) struct Store<B: Backing> {
     warm: Cell<bool>,
     /// `last_version` của log trong reply `pull` gần nhất (C1).
     tip: Cell<Version>,
+    stats: Rc<StorageStats>,
 }
 
 impl<B: Backing> Store<B> {
     /// Storage mới mở trên `engine`: `applied = D`, RAM rỗng; vòng kéo lấy phần `> D` từ log.
-    pub(crate) fn new(engine: B) -> Self {
+    pub(crate) fn new(engine: B, stats: Rc<StorageStats>) -> Self {
         let d = engine.durable_point();
         Store {
             engine,
@@ -136,6 +174,7 @@ impl<B: Backing> Store<B> {
             advanced: Notify::default(),
             warm: Cell::new(false),
             tip: Cell::new(0),
+            stats,
         }
     }
 
@@ -199,7 +238,6 @@ impl<B: Backing> Store<B> {
         if rv < self.engine.durable_point() {
             return Err(ReadError::TooOld);
         }
-        // Mutant S6: chụp RAM, `await`, rồi mới lấy vé engine.
         let ram = self
             .data
             .borrow()
@@ -208,7 +246,10 @@ impl<B: Backing> Store<B> {
         match ram {
             Some((_, v)) => Ok(v),
             None if self.masked(key, rv) => Ok(None),
-            None => Ok(self.engine.get(key).await?),
+            None => {
+                StorageStats::bump(&self.stats.engine_reads, 1);
+                Ok(self.engine.get(key).await?)
+            }
         }
     }
 
@@ -280,7 +321,10 @@ impl<B: Backing> Store<B> {
             let hit = from_ram.and_then(|(_, vs)| at(vs, rv));
             let value = match (hit, from_eng) {
                 (Some((_, v)), _) => v.clone(),
-                (None, Some((_, v))) if !self.masked(&key, rv) => Some(v),
+                (None, Some((_, v))) if !self.masked(&key, rv) => {
+                    StorageStats::bump(&self.stats.engine_reads, 1);
+                    Some(v)
+                }
                 (None, _) => None,
             };
             if let Some(v) = value {
@@ -329,7 +373,7 @@ impl<B: Backing> Store<B> {
             Ok(r) => r,
             Err(ReadError::TooOld) => StResp::TooOld,
             // Hỏng engine: không có replica khác để sửa (M3a), dựng lại từ log. Không trả lời; client thấy `Reset`.
-            Err(ReadError::Engine(e)) => match flush::fatal(e).await {},
+            Err(ReadError::Engine(e)) => match flush::fatal(e, &self.stats).await {},
         };
         // Đã đọc xong, chưa trả lời: crash ở đây làm client thấy `Reset`.
         crash_point().await;
@@ -471,7 +515,12 @@ async fn pull_loop(store: Rc<Store<Engine>>, target: Target, strict: bool) -> Pu
 /// Kéo log theo `source` và phục vụ đọc trên `listener` cho tới khi process chết. `Err` khi vòng kéo gặp phản hồi ngoài giao thức
 /// (xem `PullError`). Mở engine tại `PATH` trước khi kéo (`open` chờ `ZOMBIE_MAX`; trong lúc đó đọc nhận `not_open`), bắt đầu từ
 /// `applied = D`; flush chạy ở một task riêng của process này.
-pub async fn run(listener: Listener, source: Source, bugs: BugFlags) -> Result<(), PullError> {
+pub async fn run(
+    listener: Listener,
+    source: Source,
+    bugs: BugFlags,
+    stats: Rc<StorageStats>,
+) -> Result<(), PullError> {
     let cell: Rc<OnceCell<Rc<Store<Engine>>>> = Rc::default();
     let serving = serve(listener, {
         let cell = Rc::clone(&cell);
@@ -496,7 +545,7 @@ pub async fn run(listener: Listener, source: Source, bugs: BugFlags) -> Result<(
         }
     };
     let pulling = async move {
-        let store = flush::open_store().await;
+        let store = flush::open_store(stats).await;
         let _ = cell.set(Rc::clone(&store));
         let _ = spawn(flush::flush_loop(Rc::clone(&store)));
         pull_loop(store, target, strict).await

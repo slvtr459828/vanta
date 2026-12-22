@@ -780,6 +780,19 @@ impl HistoryHash for History {
     }
 }
 
+/// Tên `<bộ đếm>_seeds` của bộ đếm storage (chuỗi `'static`, không cấp phát lúc chạy).
+fn seeds_name(k: &str) -> &'static str {
+    match k {
+        "st_engine_reads" => "st_engine_reads_seeds",
+        "st_restart_d" => "st_restart_d_seeds",
+        "st_crash_in_commit" => "st_crash_in_commit_seeds",
+        "st_corrupt_rebuild" => "st_corrupt_rebuild_seeds",
+        "st_nospace_retry" => "st_nospace_retry_seeds",
+        "st_rtomb_deployed" => "st_rtomb_deployed_seeds",
+        _ => unreachable!("bộ đếm storage lạ"),
+    }
+}
+
 /// Số đo recovery cho `stats`: nhãn crash bước, zombie master, crash chủ ý.
 fn recovery_stats(f: &Fleet) -> Vec<(&'static str, u64)> {
     const STEP: [&str; 8] = [
@@ -808,6 +821,10 @@ fn recovery_stats(f: &Fleet) -> Vec<(&'static str, u64)> {
         ("coord_crashes", c.coord_crashes),
         ("coord_corrupt", c.coord_corrupt),
     ]);
+    // Độ phủ của storage trên engine (M3a 04a): mỗi bộ đếm kèm `_seeds` (1 nếu seed chạm) để `vsim` cộng ra số seed chạm.
+    for (k, n) in f.env.storage.snapshot() {
+        v.extend([(k, n), (seeds_name(k), u64::from(n > 0))]);
+    }
     v
 }
 

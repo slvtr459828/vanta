@@ -17,14 +17,18 @@ use std::convert::Infallible;
 use std::rc::Rc;
 
 use vanta_btree::{Engine, EngineError, OK};
-use vanta_rt::{Duration, crash_self, disk, sleep};
+use vanta_rt::{Duration, Stream, crash_self, disk, sleep, with_rng};
 
-use super::{Backing, PATH, PULL_RETRY, Store};
+use super::{Backing, PATH, PULL_RETRY, StorageStats, Store};
 use crate::resolver::WINDOW;
 use crate::types::{Key, KeyRange, Value, Version, key_after};
 
 /// Nhịp flush (giả lập).
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
+/// Nhịp rút ngắn khi `buggify!()` nổ: `[FLUSH_FAST_MIN, FLUSH_FAST_MIN + FLUSH_FAST_SPAN]`. Chỉ đổi nhịp, không đụng `WINDOW`
+/// (`D'` vẫn `<= applied - WINDOW`), để flush, `NoSpace` và crash giữa commit không thưa.
+const FLUSH_FAST_MIN: Duration = Duration::from_millis(100);
+const FLUSH_FAST_SPAN: u64 = 100_000_000;
 /// Số key triển khai tối thiểu để một commit dừng nhận thêm range-tombstone (xem đầu file).
 pub(super) const DEPLOY_CAP: usize = 4096;
 /// Số dòng mỗi lần `engine.range` khi triển khai một range-tombstone.
@@ -107,6 +111,7 @@ impl<B: Backing> Store<B> {
             }
         }
         let deployed = tombs.len();
+        let deployed_rts = rts.iter().take_while(|(t, _)| *t <= stop).count() as u64;
         let batch: Vec<(Key, Option<Value>)> = {
             let data = self.data.borrow();
             for (k, vs) in data.iter() {
@@ -117,12 +122,20 @@ impl<B: Backing> Store<B> {
             }
             tombs.into_iter().collect()
         };
-        match self.engine.commit(&batch, stop).await {
+        // Cờ còn dựng khi process chết trong `commit`: `open_store` của incarnation sau đếm đó là một crash giữa commit.
+        self.stats.committing.set(true);
+        let res = self.engine.commit(&batch, stop).await;
+        self.stats.committing.set(false);
+        match res {
             Ok(()) => {
+                StorageStats::bump(&self.stats.rtomb_deployed, deployed_rts);
                 self.settle(stop);
                 Ok(Flushed::Committed { d: stop, deployed })
             }
-            Err(EngineError::NoSpace) => Ok(Flushed::NoSpace),
+            Err(EngineError::NoSpace) => {
+                StorageStats::bump(&self.stats.nospace_retry, 1);
+                Ok(Flushed::NoSpace)
+            }
             Err(e) => Err(e),
         }
     }
@@ -147,12 +160,19 @@ impl<B: Backing> Store<B> {
 }
 
 /// Mở engine tại `PATH` (file mới nếu chưa có). `NoSpace` thì thử lại; `Corrupt`/`Io` thì `fatal`.
-pub(super) async fn open_store() -> Rc<Store<Engine<OK>>> {
+pub(super) async fn open_store(stats: Rc<StorageStats>) -> Rc<Store<Engine<OK>>> {
     loop {
         match Engine::<OK>::open(PATH).await {
-            Ok(e) => return Rc::new(Store::new(e)),
+            Ok(e) => {
+                StorageStats::bump(
+                    &stats.crash_in_commit,
+                    u64::from(stats.committing.replace(false)),
+                );
+                StorageStats::bump(&stats.restart_d, u64::from(e.durable_point() > 0));
+                return Rc::new(Store::new(e, stats));
+            }
             Err(EngineError::NoSpace) => sleep(PULL_RETRY).await,
-            Err(e) => match fatal(e).await {},
+            Err(e) => match fatal(e, &stats).await {},
         }
     }
 }
@@ -160,12 +180,18 @@ pub(super) async fn open_store() -> Rc<Store<Engine<OK>>> {
 /// Task flush: mỗi `FLUSH_EVERY`, commit tới khi hết gì để đẩy (nhiều commit nếu bị chia theo `DEPLOY_CAP`).
 pub(super) async fn flush_loop(store: Rc<Store<Engine<OK>>>) {
     loop {
-        sleep(FLUSH_EVERY).await;
+        let every = if vanta_rt::buggify!() {
+            FLUSH_FAST_MIN
+                + Duration::from_nanos(with_rng(Stream::App, |r| r.below(FLUSH_FAST_SPAN + 1)))
+        } else {
+            FLUSH_EVERY
+        };
+        sleep(every).await;
         loop {
             match store.flush_once().await {
                 Ok(Flushed::Committed { .. }) => {}
                 Ok(Flushed::Idle | Flushed::NoSpace) => break,
-                Err(e) => match fatal(e).await {},
+                Err(e) => match fatal(e, &store.stats).await {},
             }
         }
     }
@@ -173,8 +199,9 @@ pub(super) async fn flush_loop(store: Rc<Store<Engine<OK>>>) {
 
 /// Lỗi engine không phục hồi tại chỗ. `Corrupt`: M3a không có replica khác nên xoá file, `sync_dir`, rồi crash; lần khởi động sau mở file
 /// rỗng và kéo log từ 0 (log còn đủ lịch sử). Mọi lỗi khác chỉ crash (engine tự `crash_self` khi `sync` lỗi; `Io` còn lại là process đã chết).
-pub(super) async fn fatal(e: EngineError) -> Infallible {
+pub(super) async fn fatal(e: EngineError, stats: &StorageStats) -> Infallible {
     if matches!(e, EngineError::Corrupt { .. }) {
+        StorageStats::bump(&stats.corrupt_rebuild, 1);
         let _ = disk::remove(PATH);
         let _ = disk::sync_dir();
     }

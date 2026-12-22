@@ -90,6 +90,7 @@ impl Fleet {
         let env = Rc::new(Env {
             bugs,
             expires: Rc::default(),
+            storage: Rc::default(),
             roster: Rc::default(),
             probe: Rc::default(),
             coords,

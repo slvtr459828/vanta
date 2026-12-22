@@ -64,6 +64,8 @@ pub type Roster = Rc<RefCell<Vec<Row>>>;
 pub struct Env {
     pub bugs: BugFlags,
     pub expires: Rc<Cell<u32>>,
+    /// Bộ đếm độ phủ của storage, chung cho mọi incarnation.
+    pub storage: Rc<storage::StorageStats>,
     pub roster: Roster,
     pub probe: Rc<Probe>,
     pub coords: [Addr; 3],
@@ -241,7 +243,14 @@ async fn role_main(
                 c1: bugs.c1 && restarted,
                 ..bugs
             };
-            if let Err(e) = storage::run(listener, Source::Coord(env.coords), bugs).await {
+            if let Err(e) = storage::run(
+                listener,
+                Source::Coord(env.coords),
+                bugs,
+                Rc::clone(&env.storage),
+            )
+            .await
+            {
                 panic!("storage thoát: {e:?}");
             }
         }

@@ -107,6 +107,7 @@ where
                 logs: addrs,
             },
             BugFlags::default(),
+            Default::default(),
         )
         .await
         .expect("storage thoát vì phản hồi ngoài giao thức");
@@ -827,6 +828,7 @@ fn storage_exits_with_a_typed_error_when_a_log_answers_locked() {
                     logs,
                 },
                 BugFlags::default(),
+                Default::default(),
             )
             .await;
             let _ = tx.send(r);

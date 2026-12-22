@@ -114,7 +114,7 @@ fn val(s: &str) -> Value {
 }
 
 fn store(fake: &Rc<Fake>) -> Rc<Store<Rc<Fake>>> {
-    Rc::new(Store::new(Rc::clone(fake)))
+    Rc::new(Store::new(Rc::clone(fake), Rc::default()))
 }
 
 /// Một giây giả lập (version = µs). `WINDOW` = 5 s.
@@ -524,4 +524,28 @@ fn range_restarts_when_a_flush_lands_between_engine_passes() {
             assert_eq!(fake.ranges.get(), 3, "rv {rv}");
         }
     }
+}
+
+/// Bộ đếm độ phủ đếm đúng: đọc do engine phục vụ, `NoSpace` thử lại, range-tombstone đã triển khai.
+#[test]
+fn coverage_counters_count_the_hard_to_reach_paths() {
+    let fake = engine_with(20);
+    let s = store(&fake);
+    s.apply(SEC, &[vec![Mutation::ClearRange(kr(0, 10))]]);
+    s.apply(8 * SEC, &[vec![Mutation::Set(key(50), val("b"))]]);
+    let n = |s: &Store<Rc<Fake>>| s.stats.snapshot().map(|(_, v)| v);
+    assert_eq!(n(&s), [0; 6]);
+    assert_eq!(block_on(s.get(&key(15), 8 * SEC)), Ok(Some(val("e"))));
+    // Key 5 bị range-tombstone che, key 50 ở RAM: không phải đọc do engine phục vụ.
+    assert_eq!(block_on(s.get(&key(5), 8 * SEC)), Ok(None));
+    assert_eq!(block_on(s.get(&key(50), 8 * SEC)), Ok(Some(val("b"))));
+    fake.fail.borrow_mut().push_back(EngineError::NoSpace);
+    assert_eq!(block_on(s.flush_once()), Ok(Flushed::NoSpace));
+    assert!(matches!(
+        block_on(s.flush_once()),
+        Ok(Flushed::Committed { deployed: 10, .. })
+    ));
+    // `snapshot`: engine_reads, restart_d, crash_in_commit, corrupt_rebuild, nospace_retry, rtomb_deployed.
+    assert_eq!(n(&s), [1, 0, 0, 0, 1, 1]);
+    assert!(!s.stats.committing.get());
 }
