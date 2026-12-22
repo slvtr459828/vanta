@@ -300,6 +300,11 @@ impl Disk {
             return Err(IoError::NotFound);
         }
         self.dir_pending.push(DirOp::Remove(path.to_owned()));
+        if !self.scope.is_empty() {
+            // Như `unlink` thật: dung lượng trả ngay, không đợi `sync_dir` hay crash. File hết tên nhìn thấy thì rời phạm
+            // vi (không tính vào `scoped_used`); crash làm `Remove` mất thì `crash` tính lại phạm vi và nó trở về.
+            self.refresh_scope();
+        }
         Ok(())
     }
 
@@ -1175,5 +1180,18 @@ mod tests {
         assert!(d.fits(f, 10), "thu nhỏ");
         d.set_quota(None);
         assert!(d.fits(f, 1 << 30));
+    }
+
+    #[test]
+    fn remove_returns_quota_at_once_and_crash_can_bring_it_back() {
+        let (mut d, f) = eng_disk();
+        d.set_quota(Some(4096));
+        assert!(!d.fits(f, 4097));
+        d.remove("eng-a").unwrap(); // chưa `sync_dir`
+        assert_eq!(d.scoped_used(), 0, "unlink thật trả dung lượng ngay");
+        let g = d.open("eng-b", true).unwrap();
+        assert!(d.fits(g, 4096), "file mới dùng lại chỗ của file vừa xoá");
+        d.crash(|_, _| false, |_| false); // `Remove` mất, `Create` của eng-b mất
+        assert_eq!(d.scoped_used(), 4096, "tên cũ sống lại thì tính lại");
     }
 }
