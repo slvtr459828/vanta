@@ -2,6 +2,7 @@
 //! thật (DurableLog, PrimaryBackupRegister: phase 07 thêm vào `WORKLOADS`).
 #![forbid(unsafe_code)]
 
+pub mod btree_engine;
 pub mod codec_fuzz;
 pub mod coord_register;
 pub mod durablelog;
@@ -25,7 +26,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 66] = [
+pub static WORKLOADS: [Entry; 78] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -115,6 +116,19 @@ pub static WORKLOADS: [Entry; 66] = [
     Entry::of::<coord_register::CoordRegister<{ coord_register::D1 }>>(false),
     Entry::of::<coord_register::CoordRegister<{ coord_register::D2 }>>(false),
     Entry::of::<coord_register::CoordRegister<{ coord_register::D3 }>>(false),
+    // Engine B+tree COW (M3a phase 02, ADR-0018): bản đúng (golden) và mutant E1..E10, E14 (fixture CỐ Ý fail, không golden).
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::OK }>>(true),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E1 }>>(false),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E2 }>>(false),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E3 }>>(false),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E4 }>>(false),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E5 }>>(false),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E6 }>>(false),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E7 }>>(false),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E8 }>>(false),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E9 }>>(false),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E10 }>>(false),
+    Entry::of::<btree_engine::BtreeEngine<{ btree_engine::E14 }>>(false),
 ];
 
 pub fn find(name: &str) -> Option<&'static Entry> {

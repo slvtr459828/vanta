@@ -6,7 +6,7 @@ on:
     inputs:
       workloads:
         description: "JSON mảng workload"
-        default: '["kv-random", "kv-bank", "kv-write-skew", "kv-register", "coord-register", "log-server"]'
+        default: '["kv-random", "kv-bank", "kv-write-skew", "kv-register", "coord-register", "log-server", "btree-engine"]'
       release_seeds:
         description: "số seed của so sánh process mới (release)"
         default: "10000"
@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        workload: ${{ fromJSON(inputs.workloads || '["kv-random", "kv-bank", "kv-write-skew", "kv-register", "coord-register", "log-server"]') }}
+        workload: ${{ fromJSON(inputs.workloads || '["kv-random", "kv-bank", "kv-write-skew", "kv-register", "coord-register", "log-server", "btree-engine"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install || rustup show

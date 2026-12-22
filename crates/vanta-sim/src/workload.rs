@@ -63,6 +63,9 @@ pub trait Workload: 'static {
     const FAULT_WINDOW: Duration;
     /// Thời gian heal điển hình khi KHÔNG có lỗi (xem đầu tệp).
     const HEAL_BASE: Duration;
+    /// Tiền tố tên file mà fault đĩa M3a (LSE, write chuyển hướng, đĩa đầy) áp lên; rỗng = không áp (mặc định: digest
+    /// của workload cũ không đổi). Khác rỗng thì `run_seed` gọi `swarm::with_disk_faults` trên cấu hình đã rút.
+    const DISK_FAULT_PREFIX: &'static str = "";
 
     fn run(ctx: Ctx) -> impl Future<Output = Self::History> + 'static;
     fn check(history: &Self::History) -> Verdict;

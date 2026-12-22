@@ -73,6 +73,9 @@ pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
     let plan = swarm::plan(seed, W::FAULT_WINDOW);
     let faults = if opts.faults && opts.one_fault.is_none() {
         let mut f = plan.faults;
+        if !W::DISK_FAULT_PREFIX.is_empty() {
+            swarm::with_disk_faults(&mut f, seed, W::FAULT_WINDOW, W::DISK_FAULT_PREFIX);
+        }
         swarm::disable(&mut f, &opts.disable);
         f
     } else {

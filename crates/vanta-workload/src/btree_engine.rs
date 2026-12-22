@@ -1,0 +1,638 @@
+//! Workload `btree-engine` (M3a phase 02, ADR-0018): engine B+tree COW (`vanta_btree`) chạy MỘT MÌNH trên một machine riêng,
+//! file `eng-btree` (tiền tố `eng-` bật fault đĩa M3a: LSE, write chuyển hướng, đĩa đầy; xem `DISK_FAULT_PREFIX`).
+//!
+//! # Topology
+//! ROOT giữ `Shared` (mô hình và oracle, sống qua crash). Machine `M` có process `P` chạy `engine_task`: `open`, kiểm toàn
+//! bộ, rồi vòng `commit` (một writer) cùng vài getter chạy chồng. Crasher (ROOT) nhắm vào giữa commit: crash process
+//! (rồi `open` ngay khi zombie write còn bay) hoặc crash máy (mất dữ liệu chưa sync theo chính sách đĩa của sim). Monitor
+//! (ROOT) dựng lại `P` sau mọi crash, kể cả `crash_self` của engine (`sync` lỗi).
+//!
+//! # Mô hình và oracle
+//! Mỗi commit có `D` riêng (`D = số thứ tự`) và trạng thái đầy đủ `BTreeMap` của nó (`states`). `acked_d` là commit ack cuối,
+//! `issued_d` là commit đang bay (nếu có).
+//! - Sau mỗi `open`: `D` phải là một commit đã phát; `D < acked_d` (lùi) chỉ hợp lệ khi sổ fault của file không rỗng; mọi
+//!   khoá của vũ trụ khoá phải đọc ra ĐÚNG nội dung của `states[D]`.
+//! - `Corrupt{page}` chỉ hợp lệ khi sổ fault báo sector của page đó hỏng (`page < 2`, tức `open` không chọn được meta:
+//!   sổ có bất kỳ sector hỏng nào). Hợp lệ thì dựng lại file (`REBUILD_CAP` lần; quá thì dừng sớm, vẫn xanh).
+//! - `NoSpace` chỉ hợp lệ khi một khoảng đĩa đầy chồng lên `[bắt đầu thao tác, lúc nhận lỗi]`; commit hỏng không đổi trạng thái.
+//! - Getter chạy chồng với commit: kết quả phải bằng giá trị ở MỘT trạng thái trong `[acked_d lúc bắt đầu, issued_d lúc xong]`.
+//! - Cuối cùng, sau pha lỗi, vài commit sạch rồi crash process lần cuối: lần `open` đó kiểm mọi ack còn nguyên.
+//!
+//! Chế độ (rút theo seed): khoá dài (cây 3-4 tầng), vũ trụ khoá rất nhỏ (dùng lại page dày, `reuse`).
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use vanta_btree::{Engine, EngineError};
+use vanta_rt::sim::{self, AzId, FaultEvent, Targets, create_machine, spawn_process_on};
+use vanta_rt::sync::oneshot;
+use vanta_rt::{
+    Duration, Instant, MachineId, ProcessId, disk, now, process_alive, restart, sleep, spawn,
+    spawn_in,
+};
+use vanta_sim::{Ctx, HistHasher, HistoryHash, Verdict, Workload};
+
+use crate::kv_harness::below;
+
+const PATH: &str = "eng-btree";
+const PAGE: u64 = 4096;
+/// Số lần dựng lại file tối đa trong một seed: quá thì dừng sớm (fault đĩa dày quá thì không còn gì để kiểm thêm).
+const REBUILD_CAP: u32 = 8;
+/// Số commit lùi tối đa mà oracle còn chấp nhận sau một lần `open` (cần có sector hỏng trong sổ).
+const RETREAT_WINDOW: u64 = 8;
+const GETTERS: usize = 3;
+/// Số commit sạch sau pha lỗi trước lần crash kiểm cuối.
+const CLEAN_COMMITS: u64 = 8;
+
+pub const OK: u32 = vanta_btree::OK;
+pub const E1: u32 = vanta_btree::E1;
+pub const E2: u32 = vanta_btree::E2;
+pub const E3: u32 = vanta_btree::E3;
+pub const E4: u32 = vanta_btree::E4;
+pub const E5: u32 = vanta_btree::E5;
+pub const E6: u32 = vanta_btree::E6;
+pub const E7: u32 = vanta_btree::E7;
+pub const E8: u32 = vanta_btree::E8;
+pub const E9: u32 = vanta_btree::E9;
+pub const E10: u32 = vanta_btree::E10;
+pub const E14: u32 = vanta_btree::E14;
+
+pub struct BtreeEngine<const B: u32>;
+
+const fn name_of(b: u32) -> &'static str {
+    match b {
+        OK => "btree-engine",
+        E1 => "btree-engine-e1",
+        E2 => "btree-engine-e2",
+        E3 => "btree-engine-e3",
+        E4 => "btree-engine-e4",
+        E5 => "btree-engine-e5",
+        E6 => "btree-engine-e6",
+        E7 => "btree-engine-e7",
+        E8 => "btree-engine-e8",
+        E9 => "btree-engine-e9",
+        E10 => "btree-engine-e10",
+        E14 => "btree-engine-e14",
+        _ => panic!("bug lạ"),
+    }
+}
+
+type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// Cấu hình khoá/giá trị của seed.
+#[derive(Clone, Copy)]
+struct Mode {
+    span: u64,
+    long_keys: bool,
+    /// Số khoá tối đa mỗi batch.
+    batch: u64,
+}
+
+impl Mode {
+    fn draw() -> Mode {
+        let long_keys = below(4) == 0;
+        // Khoảng khoá rất nhỏ: mọi commit sửa lại gần như cả cây, page được nhả rồi dùng lại liên tục.
+        let tiny = below(4) == 0;
+        let span = match (tiny, long_keys) {
+            (true, _) => 6 + below(7),
+            (false, true) => 90 + below(60),
+            (false, false) => 200 + below(300),
+        };
+        Mode {
+            span,
+            long_keys,
+            batch: if tiny { 4 } else { 24 },
+        }
+    }
+
+    fn key(&self, i: u64) -> Vec<u8> {
+        let mut k = format!("k{i:06}").into_bytes();
+        let len = if self.long_keys {
+            300 + usize::try_from(i * 37 % 725).expect("small")
+        } else {
+            8 + usize::try_from(i % 40).expect("small")
+        };
+        k.resize(len, b'.');
+        k
+    }
+
+    fn value(&self, d: u64, i: u64) -> Vec<u8> {
+        let (lo, hi): (usize, usize) = if self.long_keys { (16, 48) } else { (16, 300) };
+        let len = lo + usize::try_from(below((hi - lo) as u64)).expect("small");
+        let mut v = Vec::with_capacity(len);
+        v.extend_from_slice(&d.to_le_bytes());
+        v.extend_from_slice(&i.to_le_bytes());
+        v.resize(len, (d as u8) ^ (i as u8));
+        v
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Topo {
+    m: MachineId,
+    p: ProcessId,
+}
+
+struct Shared {
+    mode: Mode,
+    t: Topo,
+    /// Trạng thái của mọi commit còn có thể là kết quả hợp lệ của `open`: `D -> nội dung`.
+    states: RefCell<BTreeMap<u64, Rc<Map>>>,
+    acked_d: Cell<u64>,
+    issued_d: Cell<u64>,
+    in_commit: Cell<bool>,
+    commits: Cell<u64>,
+    opens: Cell<u64>,
+    /// Tăng mỗi lần `open` hoặc dựng lại: getter của lần trước bỏ qua kết quả đang dở.
+    inc: Cell<u64>,
+    rebuilds: Cell<u32>,
+    give_up: Cell<bool>,
+    stop: Cell<bool>,
+    crash_stop: Cell<bool>,
+    fin: Cell<bool>,
+    /// Sổ fault có sector hỏng nào không, chụp NGAY TRƯỚC `open` (chính `open` ghi meta khởi động nên gỡ dấu sector meta
+    /// khỏi sổ).
+    pre_any: Cell<bool>,
+    bad: RefCell<Option<String>>,
+    counters: RefCell<BTreeMap<&'static str, u64>>,
+}
+
+impl Shared {
+    fn new(t: Topo) -> Shared {
+        let mut st = BTreeMap::new();
+        st.insert(0, Rc::new(Map::new()));
+        Shared {
+            mode: Mode::draw(),
+            t,
+            states: RefCell::new(st),
+            acked_d: Cell::new(0),
+            issued_d: Cell::new(0),
+            in_commit: Cell::new(false),
+            commits: Cell::new(0),
+            opens: Cell::new(0),
+            inc: Cell::new(0),
+            rebuilds: Cell::new(0),
+            give_up: Cell::new(false),
+            stop: Cell::new(false),
+            crash_stop: Cell::new(false),
+            fin: Cell::new(false),
+            pre_any: Cell::new(false),
+            bad: RefCell::new(None),
+            counters: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    fn count(&self, k: &'static str) {
+        *self.counters.borrow_mut().entry(k).or_insert(0) += 1;
+    }
+
+    /// Ghi vi phạm đầu tiên rồi dừng mọi thứ.
+    fn fail(&self, m: String) {
+        self.bad.borrow_mut().get_or_insert(m);
+        self.stop.set(true);
+    }
+
+    fn snapshot(&self) {
+        self.pre_any
+            .set(!sim::disk_bad_sectors(self.t.m, PATH).is_empty());
+    }
+
+    /// `Corrupt{page}` của `open` có chính đáng không: có sector hỏng nào đó. `open` rơi về meta cũ khi root của meta mới
+    /// hơn hỏng (một page hỏng bất kỳ của cây mới), mà cây cũ đã bị COW dùng lại (E-7) nên page nào của nó cũng có thể
+    /// `Corrupt`, không nhất thiết là page sổ báo.
+    fn open_damage(&self) -> bool {
+        self.pre_any.get() || !sim::disk_bad_sectors(self.t.m, PATH).is_empty()
+    }
+
+    /// `Corrupt{page}` của `get`/`commit` (cây đã qua `open`) có chính đáng không: sector của page đó hỏng theo sổ.
+    fn damaged_page(&self, p: u64) -> bool {
+        sim::disk_damaged(self.t.m, PATH, p * PAGE, (p + 1) * PAGE)
+    }
+
+    /// Có khoảng đĩa đầy nào chồng lên `[t0, bây giờ]` không?
+    fn full_since(&self, t0: Instant) -> bool {
+        let n = now();
+        sim::disk_full_log(self.t.m)
+            .iter()
+            .any(|s| s.start <= n && s.end.is_none_or(|e| e >= t0))
+    }
+
+    /// Xoá file, mô hình về rỗng. `false` = quá `REBUILD_CAP`: dừng sớm.
+    fn rebuild(&self) -> bool {
+        self.count("rebuild");
+        self.rebuilds.set(self.rebuilds.get() + 1);
+        self.inc.set(self.inc.get() + 1);
+        if self.rebuilds.get() > REBUILD_CAP {
+            self.give_up.set(true);
+            self.stop.set(true);
+            return false;
+        }
+        let _ = disk::remove(PATH);
+        let _ = disk::sync_dir();
+        self.states.borrow_mut().clear();
+        self.states.borrow_mut().insert(0, Rc::new(Map::new()));
+        self.acked_d.set(0);
+        self.issued_d.set(0);
+        true
+    }
+}
+
+async fn engine_task<const B: u32>(sh: Rc<Shared>) {
+    // Chờ `Rc<Engine>` của lần mở này; vòng ngoài mở lại khi dựng lại file.
+    while !sh.stop.get() {
+        let t0 = now();
+        sh.snapshot();
+        let e = match Engine::<B>::open(PATH).await {
+            Ok(e) => Rc::new(e),
+            Err(EngineError::NoSpace) => {
+                if !sh.full_since(t0) {
+                    sh.fail("open: NoSpace khi không có khoảng đĩa đầy".into());
+                    return;
+                }
+                sh.count("nospace_open");
+                sleep(Duration::from_millis(2)).await;
+                continue;
+            }
+            Err(EngineError::Corrupt { page }) => {
+                if !sh.open_damage() {
+                    sh.fail(format!(
+                        "open: Corrupt{{page {page}}} mà sổ fault không báo hỏng"
+                    ));
+                    return;
+                }
+                sh.count("corrupt_open");
+                if !sh.rebuild() {
+                    return;
+                }
+                continue;
+            }
+            Err(EngineError::Io(x)) => {
+                sh.fail(format!("open: Io({x:?})"));
+                return;
+            }
+        };
+        sh.inc.set(sh.inc.get() + 1);
+        match verify_open(&sh, &e).await {
+            Verify::Go => {}
+            Verify::Reopen => continue,
+            Verify::Stop => return,
+        }
+        let me = sh.inc.get();
+        for _ in 0..GETTERS {
+            let _ = spawn(getter(Rc::clone(&sh), Rc::clone(&e), me));
+        }
+        writer(&sh, &e, me).await;
+    }
+}
+
+enum Verify {
+    Go,
+    /// Hỏng thật ở page sống, đã dựng lại file: mở lại.
+    Reopen,
+    /// Đã `fail` hoặc quá `REBUILD_CAP`.
+    Stop,
+}
+
+/// Kiểm sau `open`: `D` hợp lệ và mọi khoá đọc ra đúng nội dung của `states[D]`.
+async fn verify_open<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>) -> Verify {
+    let d = e.durable_point();
+    let known = sh.states.borrow().get(&d).cloned();
+    let Some(want) = known else {
+        sh.fail(format!(
+            "open: D={d} chưa từng được commit (ack {}, đã phát {})",
+            sh.acked_d.get(),
+            sh.issued_d.get()
+        ));
+        return Verify::Stop;
+    };
+    if d < sh.acked_d.get() {
+        if sh.open_damage() {
+            sh.count("retreat");
+        } else {
+            sh.fail(format!(
+                "open: D lùi {d} < {} đã ack mà sổ fault sạch",
+                sh.acked_d.get()
+            ));
+            return Verify::Stop;
+        }
+    } else if d > sh.acked_d.get() {
+        sh.count("inflight_durable");
+    }
+    match scan(sh, e, &want).await {
+        Scan::Ok => {}
+        Scan::Failed => return Verify::Stop,
+        Scan::Corrupt => {
+            sh.count("corrupt_scan");
+            return if sh.rebuild() {
+                Verify::Reopen
+            } else {
+                Verify::Stop
+            };
+        }
+    }
+    // Giữ thêm một cửa sổ: meta khởi động của chính `open` này có thể bị misdirect, khi đó lần `open` sau thấy meta cũ hơn.
+    sh.states
+        .borrow_mut()
+        .retain(|k, _| *k + RETREAT_WINDOW >= d);
+    sh.acked_d.set(d);
+    sh.issued_d.set(d);
+    sh.opens.set(sh.opens.get() + 1);
+    sh.count("open");
+    Verify::Go
+}
+
+enum Scan {
+    Ok,
+    Corrupt,
+    Failed,
+}
+
+/// Đọc mọi khoá của vũ trụ và so với `want`.
+async fn scan<const B: u32>(sh: &Shared, e: &Engine<B>, want: &Map) -> Scan {
+    for i in 0..sh.mode.span {
+        let k = sh.mode.key(i);
+        match e.get(&k).await {
+            Ok(v) => {
+                if v.as_ref() != want.get(&k) {
+                    sh.fail(format!(
+                        "scan: khoá {i} sai nội dung (D={})",
+                        sh.acked_d.get()
+                    ));
+                    return Scan::Failed;
+                }
+            }
+            Err(EngineError::Corrupt { page }) => {
+                if !sh.damaged_page(page) {
+                    sh.fail(format!(
+                        "scan: Corrupt{{page {page}}} mà sổ fault không báo hỏng"
+                    ));
+                    return Scan::Failed;
+                }
+                return Scan::Corrupt;
+            }
+            Err(x) => {
+                sh.fail(format!("scan: lỗi {x:?}"));
+                return Scan::Failed;
+            }
+        }
+    }
+    sh.count("scan");
+    Scan::Ok
+}
+
+fn range_has(sh: &Shared, lo: u64, hi: u64, k: &[u8], v: Option<&Vec<u8>>) -> bool {
+    sh.states
+        .borrow()
+        .range(lo..=hi)
+        .any(|(_, m)| m.get(k) == v)
+}
+
+async fn getter<const B: u32>(sh: Rc<Shared>, e: Rc<Engine<B>>, me: u64) {
+    while !sh.stop.get() && sh.inc.get() == me {
+        let i = below(sh.mode.span);
+        let k = sh.mode.key(i);
+        let lo = sh.acked_d.get();
+        let r = e.get(&k).await;
+        if sh.inc.get() != me {
+            return;
+        }
+        let hi = sh.issued_d.get();
+        match r {
+            Ok(v) => {
+                if !range_has(&sh, lo, hi, &k, v.as_ref()) {
+                    sh.fail(format!(
+                        "get: khoá {i} không khớp trạng thái nào trong D {lo}..={hi}"
+                    ));
+                    return;
+                }
+                sh.count("get");
+            }
+            Err(EngineError::Corrupt { page }) => {
+                if !sh.damaged_page(page) {
+                    sh.fail(format!(
+                        "get: Corrupt{{page {page}}} mà sổ fault không báo hỏng"
+                    ));
+                    return;
+                }
+                sh.count("corrupt_get");
+            }
+            Err(x) => {
+                sh.fail(format!("get: lỗi {x:?}"));
+                return;
+            }
+        }
+        sleep(Duration::from_micros(100 + below(900))).await;
+    }
+}
+
+/// Vòng commit của một lần mở. Trở về khi dừng, hoặc khi commit báo `Corrupt` hợp lệ (dựng lại file).
+async fn writer<const B: u32>(sh: &Rc<Shared>, e: &Engine<B>, me: u64) {
+    let mode = sh.mode;
+    let mut n = 0u64;
+    while !sh.stop.get() && sh.inc.get() == me {
+        n += 1;
+        let acked = sh.acked_d.get();
+        let base = sh.states.borrow()[&acked].clone();
+        let d = acked + 1;
+        let mut edits = BTreeMap::new();
+        for _ in 0..=below(mode.batch) {
+            let i = below(mode.span);
+            edits.insert(mode.key(i), mode.value(d, i));
+        }
+        let mut next = (*base).clone();
+        let batch: Vec<_> = edits
+            .into_iter()
+            .map(|(k, v)| {
+                next.insert(k.clone(), v.clone());
+                (k, Some(v))
+            })
+            .collect();
+        sh.states.borrow_mut().insert(d, Rc::new(next));
+        sh.issued_d.set(d);
+        sh.in_commit.set(true);
+        let t0 = now();
+        let r = e.commit(&batch, d).await;
+        sh.in_commit.set(false);
+        match r {
+            Ok(()) => {
+                sh.acked_d.set(d);
+                sh.commits.set(sh.commits.get() + 1);
+                sh.count("commit");
+            }
+            Err(x) => {
+                // Commit hỏng không đổi trạng thái: bỏ trạng thái đã phát.
+                sh.states.borrow_mut().remove(&d);
+                sh.issued_d.set(acked);
+                match x {
+                    EngineError::NoSpace if sh.full_since(t0) => sh.count("nospace_commit"),
+                    EngineError::Corrupt { page } if sh.damaged_page(page) => {
+                        sh.count("corrupt_commit");
+                        let _ = sh.rebuild();
+                        return;
+                    }
+                    other => {
+                        sh.fail(format!(
+                            "commit: lỗi {other:?} không có lý do trong sổ fault"
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+        // Đọc lại vài khoá ngay sau commit (và định kỳ quét toàn bộ): bắt page ghi hụt mà engine tưởng đã xong.
+        let want = sh.states.borrow()[&sh.acked_d.get()].clone();
+        if n.is_multiple_of(8) || below(6) == 0 {
+            match scan(sh, e, &want).await {
+                Scan::Ok => {}
+                Scan::Failed => return,
+                Scan::Corrupt => {
+                    sh.count("corrupt_scan");
+                    let _ = sh.rebuild();
+                    return;
+                }
+            }
+        }
+        sleep(Duration::from_micros(below(400))).await;
+    }
+}
+
+/// Dựng lại process `P` nếu chết (crash do driver, crasher, hoặc `crash_self` của engine).
+fn revive<const B: u32>(sh: &Rc<Shared>) {
+    if !process_alive(sh.t.p) {
+        let _ = restart(sh.t.p);
+        let _ = spawn_in(sh.t.p, engine_task::<B>(Rc::clone(sh)));
+    }
+}
+
+/// Crash nhắm vào giữa commit (70%): process (rồi `open` ngay khi zombie còn bay) hoặc cả máy.
+async fn crasher<const B: u32>(sh: Rc<Shared>) {
+    while !sh.crash_stop.get() && !sh.stop.get() {
+        sleep(Duration::from_millis(40 + below(220))).await;
+        if sh.crash_stop.get() {
+            break;
+        }
+        if below(10) < 7 {
+            let mut waited = 0;
+            while !sh.in_commit.get() && waited < 400 {
+                sleep(Duration::from_micros(100)).await;
+                waited += 1;
+            }
+            sleep(Duration::from_micros(below(2_500))).await;
+        }
+        if below(10) < 6 {
+            sh.count("crash_process");
+            let _ = sim::crash_process(sh.t.p);
+        } else {
+            sh.count("crash_machine");
+            let _ = sim::crash_machine(sh.t.m);
+            let _ = sim::restart_machine(sh.t.m);
+        }
+        revive::<B>(&sh);
+    }
+}
+
+#[derive(Default)]
+pub struct History {
+    counters: Vec<(&'static str, u64)>,
+    bad: Option<String>,
+    heal_ok: bool,
+}
+
+impl HistoryHash for History {
+    fn feed(&self, h: &mut HistHasher) {
+        h.write_u64(self.counters.len() as u64);
+        for (k, v) in &self.counters {
+            h.write_bytes(k.as_bytes());
+            h.write_u64(*v);
+        }
+        self.bad.feed(h);
+        h.write_u64(u64::from(self.heal_ok));
+    }
+}
+
+impl<const B: u32> Workload for BtreeEngine<B> {
+    type History = History;
+    const NAME: &'static str = name_of(B);
+    // Mỗi `open` tốn ~56ms ảo (quiesce `ZOMBIE_MAX`): cửa sổ phải đủ cho vài chục lần crash và `open`.
+    const FAULT_WINDOW: Duration = Duration::from_millis(2_000);
+    // Hiệu chỉnh từ `vsim run --workload btree-engine --faults off --seeds 0..1000` (xem docs/bug-catalog.md).
+    const HEAL_BASE: Duration = Duration::from_millis(200);
+    const DISK_FAULT_PREFIX: &'static str = "eng-";
+
+    async fn run(ctx: Ctx) -> History {
+        let m = create_machine(AzId(0)).expect("root alive");
+        let p = spawn_process_on(m).expect("up");
+        let sh = Rc::new(Shared::new(Topo { m, p }));
+        let _ = spawn_in(p, engine_task::<B>(Rc::clone(&sh)));
+        // Giám sát: bắt process tự crash (`crash_self`) và dựng lại sau mọi crash.
+        {
+            let sh = Rc::clone(&sh);
+            let _ = spawn(async move {
+                while !sh.fin.get() {
+                    sleep(Duration::from_micros(300)).await;
+                    revive::<B>(&sh);
+                }
+            });
+        }
+        let _ = spawn(crasher::<B>(Rc::clone(&sh)));
+        let sh2 = Rc::clone(&sh);
+        ctx.fault_phase(
+            Targets {
+                machines: vec![m],
+                processes: vec![p],
+            },
+            move |ev| {
+                if let FaultEvent::MachineCrash(mm) = ev {
+                    let _ = sim::restart_machine(mm);
+                }
+                revive::<B>(&sh2);
+            },
+        )
+        .await;
+        sh.crash_stop.set(true);
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let shw = Rc::clone(&sh);
+        let _ = spawn(async move {
+            let mark = shw.commits.get();
+            while shw.commits.get() < mark + CLEAN_COMMITS && !shw.stop.get() {
+                sleep(Duration::from_micros(500)).await;
+            }
+            if !shw.stop.get() {
+                // Lần kiểm cuối: crash process rồi chờ `open` mới kiểm mọi ack.
+                let o = shw.opens.get();
+                let _ = sim::crash_process(shw.t.p);
+                revive::<B>(&shw);
+                while shw.opens.get() == o && !shw.stop.get() {
+                    sleep(Duration::from_micros(500)).await;
+                }
+            }
+            let _ = done_tx.send(());
+        });
+        let heal = ctx.heal_phase(Box::pin(done_rx)).await;
+        sh.stop.set(true);
+        sh.fin.set(true);
+        let mut c: Vec<(&'static str, u64)> =
+            sh.counters.borrow().iter().map(|(k, v)| (*k, *v)).collect();
+        c.push(("rebuild_cap_hit", u64::from(sh.give_up.get())));
+        let bad = sh.bad.borrow().clone();
+        History {
+            counters: c,
+            bad,
+            heal_ok: heal.is_some(),
+        }
+    }
+
+    fn check(h: &History) -> Verdict {
+        if let Some(m) = &h.bad {
+            return Verdict::SafetyViolation(m.clone());
+        }
+        if !h.heal_ok {
+            return Verdict::LivenessViolation("không xong trong ngân sách heal".into());
+        }
+        Verdict::Pass
+    }
+
+    fn stats(h: &History) -> Vec<(&'static str, u64)> {
+        h.counters.clone()
+    }
+}

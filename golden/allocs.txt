@@ -1,5 +1,25 @@
 # Số alloc/byte của run(seed). Dòng: <workload> <seed> <allocs> <bytes>. KHÔNG sửa tay: vsim allocs --update.
 # Chỉ có nghĩa ở build release x86_64. Mọi khác biệt (tăng hay giảm) đều đỏ.
+btree-engine 0 234981 102855252
+btree-engine 1 314051 51902925
+btree-engine 2 260660 41694221
+btree-engine 3 180300 86924350
+btree-engine 4 232564 50286333
+btree-engine 5 228624 37578124
+btree-engine 6 54183 25733591
+btree-engine 7 51452 9887947
+btree-engine 8 45505 8436987
+btree-engine 9 900005 162682080
+btree-engine 10 379731 179492520
+btree-engine 11 580450 95397289
+btree-engine 12 197890 40687820
+btree-engine 13 298079 52516400
+btree-engine 14 412529 186635256
+btree-engine 15 80579 18072750
+btree-engine 16 642453 107421361
+btree-engine 17 181430 29759404
+btree-engine 18 94892 16285094
+btree-engine 19 1001750 174901408
 codec-fuzz 0 652 38637
 codec-fuzz 1 507 33892
 codec-fuzz 2 595 37823
