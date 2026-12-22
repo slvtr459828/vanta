@@ -11,9 +11,11 @@ Nguồn: `plans/reports/brainstorm-261205-vanta-distributed-db.md`, `docs/adr/`.
 | M0 | Runtime tất định + simulator | 12–15 tuần | — |
 | M1 | Đường transaction, không replicate, không recovery | 18–22 tuần | M0 |
 | M2a | Log replicate + coordinator + recovery theo thế hệ | 19–24 tuần | M1 |
-| M3 | Storage engine + phân phối dữ liệu | 20–30 tuần | M2a |
+| M3a | Engine bền thay storage RAM (một replica) | 12–13 tuần | M2a |
+| M3b | Team 3 replica, cắt log theo `D`, fetch từ peer, scrub cục bộ | chưa ước | M3a |
+| M3c | Nhiều shard, bản đồ shard, split/move | chưa ước | M3b |
 | M2b | Nhiều proxy, nhiều resolver theo key range | 4–6 tuần | M3, và một nút thắt đo được |
-| M4 | Tầng relational + SQL hẹp + pgwire | 16–24 tuần | M3 (lấy M2a làm nền tối thiểu) |
+| M4 | Tầng relational + SQL hẹp + pgwire | 16–24 tuần | M3b, thứ tự với M3c chưa chốt (lấy M2a làm nền tối thiểu) |
 | M5 | Hardening vận hành | liên tục | M4 |
 
 ---
@@ -83,13 +85,32 @@ Ngữ cảnh đã chốt: `plans/reports/brainstorm-261208-m2-phan-tan-recovery.
 - **Cổng ra:** như M2a, cộng workload có tranh chấp xuyên vùng resolver.
 - **KHÔNG làm:** như M2a.
 
-## M3 — Storage engine + phân phối dữ liệu
-- **Engine:** versioned B+tree, page copy-on-write, checksum từng page, prefix compression, MVCC lưu bền. Engine không có WAL: log tier đóng vai WAL. Chạy trên trait `Disk`, kể cả trong sim.
-- **Phân phối dữ liệu:** shard theo range, mỗi shard có một team replica trải qua các AZ. Shard tự split và move theo kích thước và tải. Replica bị corrupt thì sửa từ replica khác. Có scrub chạy nền.
-- **Snapshot chỉ đọc kéo dài** dựa trên MVCC lưu bền.
-- **Fault mới (mỗi fault đi kèm một bug chứng minh):** misdirected write, latent sector error, đĩa đầy, băng thông giới hạn (dời từ M2).
-- **Kiểm độ bền trên đĩa thật:** dm-log-writes hoặc dm-flakey (replay mọi điểm crash), hoặc cắt điện VM. Bổ sung cho sim, không thay thế sim.
-- **Cổng ra:** 10⁷ seed sạch với torn write, bit flip, misdirected write, và lỗi fsync. Không có page hỏng nào lọt tới client. Kiểm trên đĩa thật đạt.
+## M3 — Storage engine + phân phối dữ liệu (tách M3a / M3b / M3c)
+Ngữ cảnh đã chốt: `plans/reports/brainstorm-261222-m3-storage-phan-phoi.md`. Tách ba phần vì cắt log chỉ an toàn khi mọi version bị cắt đã bền trên ≥ 2 replica ở hai AZ khác nhau (report mục 1); mỗi phần một cổng ra riêng, để bug engine và bug phân phối không lộ cùng lúc trong một seed cluster.
+
+**Cổng phân tầng (chung cho M3):** workload engine-only (`btree-engine`) 10⁷ seed; workload cluster (4 `kv-*`) 10⁶ seed. Lý do: tầng engine rẻ (ms/seed thấp) và bug đĩa có p nhỏ; tầng cluster đắt. Rủi ro: bug tương tác p ~10⁻⁷ ở tầng cluster có thể lọt (xét lại khi một bug cluster lọt ra với p trong 10⁻⁶–10⁻⁷). Mỗi bug catalog khai p ước lượng và chế độ workload làm nó dày lên.
+
+### M3a — Engine bền thay storage RAM
+Plan: `plans/261222-m3a-engine-ben/plan.md`; ADR-0018 (format page, COW, durable point, quiesce lúc `open`).
+- **Nội dung:** crate `vanta-btree` (B+tree COW một version, page tự nhận dạng, meta luân phiên, durable point `D`); storage giữ cửa sổ MVCC `(D, applied]` trong RAM phủ lên engine; restart từ `D`; `Corrupt` thì xoá file và dựng lại từ log (log vẫn giữ toàn bộ lịch sử, chưa có đường mất dữ liệu mới).
+- **Fault mới (mỗi fault một bug chứng minh):** latent sector error, misdirected write, đĩa đầy, **chỉ trên file `eng-`**; pause process (D12 đo dưới pause, không mutant riêng).
+- **Cổng ra:** `btree-engine` 10⁷ seed sạch và 4 workload `kv-*` 10⁶ seed sạch, với torn write, bit flip, misdirected write, LSE, đĩa đầy, lỗi fsync; catalog E/S bắt đủ trong ngân sách; determinism và golden. Kiểm đĩa thật (phase 05) chạy trong M3a nhưng **không chặn cổng M3a**, chặn M3b.
+- **Nợ chuyển sang M3b:** fault đĩa cho log/coordinator (nợ 1, 3), `D` lùi khi meta lost write (nợ 2).
+- **KHÔNG làm:** cắt log, team replica, scrub, free-list bền, MVCC trên đĩa, snapshot dài.
+
+### M3b — Team replica, cắt log, sửa replica
+- Team 3 replica (một shard, cả keyspace); storage báo `D`; cắt log theo `min D`; recovery chép phần đuôi; thay/sửa replica bằng fetch từ peer; scrub cục bộ. ADR-0019 (cắt log, đăng ký bên đọc).
+- Trả nợ 1, 2, 3 của M3a; băng thông giới hạn (dời từ M3a; tăng `SEED_EPOCH` thêm một lần). Điều kiện bắt đầu: kiểm đĩa thật M3a phase 05 đạt.
+- **Cổng ra:** mất dữ liệu không xảy ra khi log đã cắt qua mọi lỗi đĩa của mô hình; không có page hỏng nào lọt tới client.
+
+### M3c — Nhiều shard
+- Bản đồ shard, team theo AZ, split/move dùng lại primitive fetch của M3b. ADR-0020.
+- **Cổng ra:** workload move dưới fault sạch. Cặp M4: có thể làm M4 trước M3c nếu cần key tenant để split đúng ranh giới (chưa chốt).
+
+### Lùi lại (không làm trong M3)
+- **Snapshot chỉ đọc kéo dài** và MVCC lưu bền (ADR-0008 sửa bởi ADR-0018): chưa có người dùng. Backfill F1 (M4) chạy theo khúc; backup (M5) dùng range snapshot cộng log (report §16.2). Khi có người dùng thật thì viết ADR mới.
+- Prefix compression (khi M4 cho số đo page fill); so chéo replica (M5).
+- **Kiểm độ bền trên đĩa thật:** dm-log-writes hoặc dm-flakey (replay mọi điểm crash), hoặc cắt điện VM; bổ sung cho sim, không thay thế.
 - **KHÔNG làm:** nén dữ liệu, tiering.
 
 ## M4 — Tầng relational + SQL hẹp

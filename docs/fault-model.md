@@ -22,12 +22,17 @@ viết ở phase 07, chưa có ở thời điểm phase 05 xong).
 | Peer chết im lặng | `crash_machine` bỏ socket không báo | `crash_machine_every` (driver) | `SilentPeerDeath`, `MachineCrash` | B8 |
 | Mất cả AZ (M2a) | `sim::lose_az` (crash mọi máy của AZ1-3; AZ0 chứa ROOT bị assert) | `az_loss_every` (harness, không phải driver) | `AzLoss` (+ `MachineCrash` mỗi máy) | D8 (ablation) |
 | Partition giữa hai AZ (M2a) | `sim::partition(Domain::Az, Domain::Az)` | `az_partition_every`, `az_partition_len` (harness) | `AzPartition` | D8, D12 |
+| Latent sector error (M3a, chỉ `eng-`) | tập sector hỏng còn sống theo file; `read_at` chạm sector hỏng trả EIO tới khi được ghi lại | phase 01 của plan M3a | (kế hoạch) | E6 |
+| Misdirected write (M3a, chỉ `eng-`) | write đáp xuống offset lệch, căn theo sector, trong cùng file | phase 01 | (kế hoạch) | E2, E3 |
+| Đĩa đầy (M3a, chỉ `eng-`) | dung lượng theo machine; `write_at`/`set_len` vượt trần trả `NoSpace` đồng bộ | phase 01 | (kế hoạch) | E4, E7 |
 | Chia/gộp khúc `recv` | `net::apply` -> `net::rechunk` (lúc gói tới nơi) | `rechunk_ppm` | `Rechunk` | workload M0 cũ (coi một `recv` là một tin): smoke 470/1000, durablelog 484/1000 seed fail |
 
 Nguồn của cột Bug: ablation trong `bug-catalog.md` (nguyên nhân THẬT, đo bằng `--disable-fault`), không phải dự đoán lúc thiết kế: B4 cần process crash (để recovery đọc đuôi pending) cộng machine crash hoặc `sync` lỗi của incarnation cũ, không cần `SubsetLoss`/`TornWrite`; B7 do partition (crash không cần); B8 do mọi cái chết im lặng; C1 cần `TornWrite` + `SubsetLoss` + crash.
 
-**Hoãn (không hiện thực, không có chỗ trong `FaultConfig`)**: misdirected write, latent sector error, đĩa đầy (-> M3);
-băng thông giới hạn (-> M3); pause process (**dời M3**, không làm ở M2a; spec bên dưới).
+**M3a (kế hoạch, `plans/261222-m3a-engine-ben/`, phase 01):** latent sector error, misdirected write, đĩa đầy, **chỉ áp cho file có tiền tố `eng-`** (ADR-0012, ADR-0018). Ba dòng tương ứng ở bảng trên; tên `FaultKind`/tham số `FaultConfig` chốt ở phase 01, chưa có trong code. Phạm vi hẹp vì log và coordinator chưa chịu được chúng (nợ 1 và 3 của plan M3a). Mỗi fault có bug chứng minh ở catalog M3a (`bug-catalog.md`).
+
+**Hoãn (không hiện thực, không có chỗ trong `FaultConfig`)**: băng thông giới hạn (-> M3b); fault đĩa trên file log/coordinator (-> M3b, nợ 1 và 3).
+Pause process: **M3a phase 01b** (đổi từ "dời M3"); không có mutant riêng, bằng chứng là D12 đo dưới pause. Spec bên dưới.
 
 ## Hai loại fault, một công tắc
 
@@ -220,8 +225,8 @@ Máy/AZ tắt 200..2000 ms rồi bật lại: `restart_machine`, dựng lại wo
 
 **Xét lại ở M2 (đã làm, cổng ra M2a đạt 2026-12-13):** log replicate, coordinator và recovery theo epoch đã cho phép crash sequencer/proxy/resolver/log, crash máy và mất AZ (các mục M2a ở trên). Pause process **không làm ở M2a, dời M3** (spec bên dưới giữ nguyên). Mỗi fault mới vẫn cần một bug chứng minh.
 
-## Pause process: SPEC CHỐT, HOÃN HIỆN THỰC (M3)
-Chưa có trong code (F10; chưa bug nào cần). M2a đóng không có pause (dời M3: D12 chưa đo dưới pause, xem trade-off ở `plans/261208-m2a-log-replicate-recovery/plan.md`). Khi hiện thực ở M3, ngữ nghĩa là:
+## Pause process: SPEC CHỐT, hiện thực ở M3a phase 01b
+Chưa có trong code (F10). M2a đóng không có pause (D12 chưa đo dưới pause, xem trade-off ở `plans/261208-m2a-log-replicate-recovery/plan.md`); M3a phase 01b hiện thực, bằng chứng là D12 đo dưới pause. Ngữ nghĩa:
 - **Đồng hồ vẫn chạy**: đồng hồ toàn cục và đồng hồ cục bộ của process (offset/trôi phase 03) tiếp tục; pause không dừng thời gian.
 - **Task không được poll**: mọi task của process bị loại khỏi hàng đợi sẵn sàng; wake trong lúc pause chỉ đặt cờ `queued`.
 - **Timer dồn lại, kích hoạt hàng loạt khi resume**: timer đến hạn trong lúc pause không bị bỏ, không bị dời; ngay khi resume

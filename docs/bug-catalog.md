@@ -530,3 +530,45 @@ topology M2a (3 log, recovery, fault mới) làm đổi lịch; không bug nào 
 
 Bản đúng `coord-register` và `log-server`, 10^5 seed (10 shard × 10^4, fault bật, `--min-crash-sites 10`, run 49131366434): sạch 100000/100000 cả hai. `log-server`: kẹt hợp lệ (`stuck`, đếm theo lần chuyển gen) 703/10^5 seed
 (≤ 0,70%), `susp_seed` 9007 (~9%, như phase 02).
+
+## M3a (dự kiến; chưa gài, chưa đo)
+
+Danh sách bug gài ở M3a (engine bền `vanta-btree` và storage trên engine), chưa gài, chưa đo; cột số đo điền khi gài. Nguồn:
+`plans/261222-m3a-engine-ben/phase-00-adr-hop-dong.md`; hợp đồng: ADR-0018, `docs/disk-contract.md` (fault đĩa của file `eng-`).
+Quy ước tên: bug engine `E1..` (workload `btree-engine`, tầng E, cổng 10⁷ seed); bug storage trên engine `S1..` (cờ `BugFlags`,
+4 workload `kv-*`, tầng cluster, cổng 10⁶). Ngân sách như M1/M2a: bug đơn <= 10^4 seed, bug kết hợp <= 10^5. Pause không có mutant
+riêng: bằng chứng là D12 đo dưới pause (phase 01b).
+
+**Cột p ước:** cận dưới **thô** của xác suất một seed lộ bug, bằng (số fault cần thiết mỗi seed) x (xác suất các fault đó trùng
+đúng chỗ). Số fault mỗi seed là giả định của phase 00 (chưa có số đo; ppm của fault mới chốt ở phase 01, giả định swarm bật
+LSE/misdirect/đầy ở mức 10^3–10^4 ppm mỗi op engine, 10^2–10^3 write mỗi seed `btree-engine`). Phase 02/04 thay bằng số đo thật và sửa
+cột này nếu lệch > 10x. Bug có p ước < 10^-4 ghi kèm **chế độ workload** làm nó dày lên; chế độ đó là yêu cầu cho phase gài.
+
+| Bug | Lệch khỏi bản đúng | Điều kiện lộ | Lớp phòng thủ che | p ước (thô) | Chế độ làm dày (nếu p < 10^-4) | Phase | Số đo |
+|---|---|---|---|---|---|---|---|
+| E1 | bỏ kiểm crc khi đọc page | bit flip / xé page rồi đọc | crc | ~10^-2 | không cần | 02 | chưa đo |
+| E2 | bỏ `page_no` khỏi phép kiểm tự nhận dạng | misdirect đáp xuống offset của một page sống **căn theo page**, rồi page nạn nhân được đọc | `page_no` (crc không bắt được: page lạc vẫn có crc đúng) | ~10^-4 (misdirect ~10^-3/seed x trúng page sống ~10^-1) | misdirect căn page, đích chọn trong tập page sống; cây đủ lớn để phần lớn page là sống | 02 | chưa đo |
+| E3 | cha không kiểm `write_gen` của con | lost write ở page **được dùng lại**: page mới không đáp xuống, page cũ (tự nhất quán, `page_no` đúng) bị đọc như mới | `write_gen` ở con trỏ cha | ~10^-5 (lost write ~10^-3/seed x trúng page vừa dùng lại ~10^-2) | chế độ reuse cao: cây nhỏ, tần suất commit cao, ít vé giữ root cũ, nhả page sớm nhất có thể; misdirect nhắm page vừa được cấp lại | 02 | chưa đo |
+| E4 | nhả page cũ trước khi meta bền (vd để lấy chỗ khi đĩa đầy) | `NoSpace` hoặc crash giữa commit, rồi `open` lùi meta cũ trỏ vào page đã bị ghi đè | thứ tự commit (E-6, E-7) | ~10^-3 (crash giữa commit ~10^-2 x page cũ bị dùng lại ngay ~10^-1) | đĩa sát đầy để ép tái dùng sớm | 02 | chưa đo |
+| E5 | ghi meta trước `sync` dữ liệu | crash máy giữa hai write, sống meta mới mất page dữ liệu (`SubsetLoss`) | `sync` giữa dữ liệu và meta | ~10^-3 | không cần | 02 | chưa đo |
+| E6 | nuốt lỗi I/O khi đọc (EIO coi là page rỗng) | LSE trên page sống rồi đọc | `Corrupt` khi `read` lỗi | ~10^-3 | không cần | 02 | chưa đo |
+| E7 | `NoSpace` giữa commit coi là xong | đĩa đầy giữa chuỗi write COW | chờ mọi write, trả lỗi, không nâng meta | ~10^-3 | đĩa sát đầy | 02 | chưa đo |
+| E8 | retry `sync` lỗi thay vì `crash_self` | `sync` lỗi **và** sim mô hình mất page bẩn sau `sync` lỗi (hiện có: `Disk::discard`, fsyncgate B5). **Điều kiện gài:** nếu sim không mô hình mất page bẩn sau `sync` lỗi thì bỏ E8 khỏi catalog và ghi lý do ở đây | `sync` lỗi = lỗi chết | ~10^-3 (`sync_error_ppm` 5 000–150 000 mỗi `sync`, nhiều `sync` mỗi commit) | không cần | 02 | chưa đo |
+| E9 | dùng lại page khi vé đọc còn giữ root cũ | đọc chạy dở xuyên một commit, commit nhả page rồi cấp lại cho commit kế | vé đọc có `Drop`, E-7 | ~10^-3 | nhiều đọc dài chồng commit | 02 | chưa đo |
+| E10 | `open` chọn meta theo slot (vd luôn slot 0) thay vì theo `seq` | crash sau vài commit rồi `open`; slot lẻ mới hơn | chọn theo `seq` (E-5) | ~10^-1 | không cần | 02 | chưa đo |
+| E14 | `open` bỏ quiesce | process crash có zombie write đang bay (`zombie_ppm`, `zombie_delay_max`) rồi `open` lại ngay, write cũ đáp xuống đè page hoặc meta của incarnation mới | quiesce `ZOMBIE_MAX` (E-4) | ~10^-4 (crash process ~10^-1/seed x zombie hoãn ~0.5 x write đang bay ~10^-1 x đáp sau `open` đọc ~10^-1) | crash process dày quanh commit; `zombie_delay_max` cao; restart ngay sau crash | 02 | chưa đo |
+| E11 | split làm mất cell biên | split tại cell cuối/đầu của page | thuật toán split | ~10^-1 | không cần | 03 | chưa đo |
+| E12 | nhả chuỗi overflow khi value cũ còn sống ở root đã bền | ghi đè value overflow rồi crash trước meta bền, hoặc đọc qua vé giữ root cũ | E-7 áp cho overflow | ~10^-3 | value overflow xuất hiện đều trong workload | 03 | chưa đo |
+| E13 | range scan bỏ key đầu của leaf kế | scan qua ranh giới leaf | thuật toán scan | ~10^-1 | không cần | 03 | chưa đo |
+| S1 | đặt `D` trước khi `commit` trả `Ok` | `commit` lỗi `NoSpace` rồi đọc ở khoảng giữa `(D cũ, D mới)` | `D` chỉ nâng sau commit bền | ~10^-5 (`NoSpace` giữa commit ~10^-3 x đọc rơi vào khoảng ~10^-2) | đĩa sát đầy; đọc dày ở rv ngay dưới `D'`; cửa sổ RAM ngắn | 04a | chưa đo |
+| S2 | dọn RAM `≤ D'` trước khi commit bền | crash/`NoSpace` giữa commit, rồi đọc/restart cần phần RAM đã dọn | dọn sau commit bền | ~10^-3 | không cần | 04a | chưa đo |
+| S3 | restart kéo log từ `D + 1` (bỏ batch tại đúng `D`) | restart sau flush, vì `D'` luôn là version của một batch nên batch tại `D` không được áp lại | kéo từ `D` | ~10^-2 | không cần (cần `FLUSH_EVERY` buggify để flush xảy ra ≥ 1 lần/seed; bộ đếm độ phủ phase 04a) | 04a | chưa đo |
+| S4 | đọc `rv < D` lấy từ engine thay vì `TooOld` | đọc ở rv cũ hơn `D` sau flush | `TooOld` | ~10^-3 | rv cũ (client giữ transaction dài hơn `WINDOW`) | 04a | chưa đo |
+| S5 | `ClearRange` chỉ che key trong RAM | `ClearRange` phủ key đã flush xuống engine | range-tombstone, triển khai lúc flush | ~10^-2 | không cần | 04a | chưa đo |
+| S6 | chụp RAM và lấy vé engine qua một `await` (flush chen giữa) | flush hoàn tất đúng giữa hai bước chụp | chụp RAM + vé engine trong một bước đồng bộ | ~10^-4 (đọc ~10^2/seed x flush rơi vào khe ~10^-5..10^-6 mỗi đọc) | thêm điểm `await` buggify giữa hai bước; `FLUSH_EVERY` ngắn; đọc dày | 04a | chưa đo |
+
+Ghi chú:
+- Cột p ước là cận dưới thô để biết cần chế độ workload nào **trước khi gài**; không phải số đo và không dùng làm tiêu chí đóng cổng.
+- **Pause:** không gài mutant P1. Bằng chứng của fault là D12 (GRV không qua batch append) đo dưới pause (phase 01b).
+- **Bug cần fault mới có bug chứng minh:** LSE = E6; misdirected = E2, E3; đĩa đầy = E4, E7, S1. Phase 01 chỉ làm sim; bug chứng minh đóng ở cổng của phase 02.
+- Bug engine tương tác với fault log/coordinator (nợ 1 và 3) không nằm trong catalog này; xem `plans/261222-m3a-engine-ben/plan.md`.

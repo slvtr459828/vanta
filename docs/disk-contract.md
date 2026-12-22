@@ -17,6 +17,7 @@ disk::{open(path, create), rename, remove, list, sync_dir}        // đồng b�
   huỷ op: write vẫn đáp xuống đĩa, rồi buffer được thu hồi. (Real: `IORING_OP_ASYNC_CANCEL`, chờ CQE, rồi mới thả buffer.)
 - Op được nộp ở lần poll đầu tiên của future, không phải lúc gọi hàm.
 - Lỗi: `IoError`. Mọi op từ process không `Alive` trả `Err(Dead)` ngay, trả lại buffer, không có hiệu ứng.
+- Tên file engine dùng tiền tố `eng-` (ví dụ `eng-storage`), không dùng `/`: đĩa là thư mục phẳng, và tiền tố này là phạm vi bật các fault của mục "Fault đĩa của file engine".
 
 ## Ba trạng thái của một write
 ```text
@@ -72,13 +73,20 @@ incarnation cũ đáp xuống **sau khi restart** là fault zombie write (B11, `
 backend cho tới khi hoàn tất, độc lập với process; fault hoãn thêm các op mồ côi để chúng đáp xuống sau recovery của
 incarnation mới (`docs/fault-model.md`).
 
+## Fault đĩa của file engine (M3a, chỉ tiền tố `eng-`)
+Cơ chế sim: `docs/fault-model.md`. Hợp đồng cho code ứng dụng:
+- **Latent sector error:** `read_at` có thể trả `Err(Io(EIO))` khi chạm sector hỏng. Sector đó hỏng tới khi được ghi lại. Caller không được coi EIO là dữ liệu rỗng.
+- **Đĩa đầy:** `write_at`/`set_len` có thể trả `Err(NoSpace)` **đồng bộ** khi vượt dung lượng. Write báo `NoSpace` thì không có byte nào của nó được coi là đã ghi. (ENOSPC trễ của ext4 đi qua `sync` lỗi, tức lỗi chết ở trên.)
+- **Misdirected write:** một write đã `sync` có thể đã đáp xuống offset khác trong cùng file. Ổ cứng không báo gì; chỉ page tự nhận dạng (`page_no`, `write_gen`, ADR-0018) phát hiện được.
+- **Zombie write có trần:** write của incarnation đã chết đáp xuống trong vòng `ZOMBIE_MAX` kể từ khi process chết (sim: `zombie_delay_max` cộng trễ đuôi, `crates/vanta-rt/src/simtypes.rs:56-59`). Đây là **giả định về backend thật**, cùng giả định mà `ZOMBIE_QUIESCE` của coordinator (`crates/vanta-kv/src/coord.rs:30-33`) đang dùng; code chờ `ZOMBIE_MAX` trước khi đọc file lúc khởi động lại (ADR-0018 E-4). Backend real có thể vi phạm giả định này; phase 05 của M3a kiểm.
+
 ## Sim KHÔNG mô hình
 - Firmware nói dối về FLUSH/FUA; lỗi riêng của từng filesystem (ext4/xfs); tràn số lần ghi của ổ.
-- Latent sector error, misdirected write, đĩa đầy (M3, xem plan). Bit flip chỉ lật lúc crash máy, không lật lúc đọc.
+- Latent sector error, misdirected write, đĩa đầy trên file ngoài tiền tố `eng-` (log, coordinator: nợ 1 và 3 của plan M3a). Bit flip chỉ lật lúc crash máy, không lật lúc đọc.
 - Đọc/ghi không căn lề (O_DIRECT), `fallocate`, vectored I/O, file thưa (file giữ ảnh liền mạch: `write_at` ở offset
   cực lớn tốn bộ nhớ tương ứng), thư mục con, quyền, mtime, `fsync` thư mục cha ngầm.
 - Thứ tự hoàn tất của reads so với writes ngoài jitter đều và đuôi dài (`tail_ppm`).
-- Lỗi `read` (EIO): chưa có.
+- Lỗi `read` (EIO) ngoài file `eng-`: chưa có.
 
 ## Backend real (phase 04): khác sim ở đâu
 - `sync` lỗi ⇒ real gọi `abort()` ngay trong `sync` (sim không lỗi nên không có nhánh này); `vanta_rt::crash_self(e).await` là cách
