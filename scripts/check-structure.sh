@@ -26,8 +26,8 @@ for d in "$@"; do
   # chạm ngưỡng thì quyết định tách (có lý do) hoặc nâng ngưỡng bằng một commit có lý do.
   max_file=1500; max_crate=8000; total=0
   # vanta-workload: mỗi workload là một kịch bản + oracle riêng (~800 dòng), số workload tăng theo số bug của catalog, và
-  # ADR-0013 K1 cấm tách crate theo số dòng. Nâng trần riêng cho crate này (M2a phase 04: coord-register đưa nó qua 8000).
-  [ "$name" = vanta-workload ] && max_crate=12000
+  # ADR-0013 K1 cấm tách crate theo số dòng. Nâng trần riêng cho crate này (M2a phase 04: coord-register đưa nó qua 8000; M3a phase 02: btree-engine cùng oracle theo sector đưa nó qua 12000).
+  [ "$name" = vanta-workload ] && max_crate=16000
   # vanta-kv: M2a là hệ KV nhiều vai trò (log, master recovery, coordinator, worker, failure detector, message); phase 06a thêm `fd.rs`
   # và `CtlReq`/`CtlResp` đưa nó qua 8000 (8517). ADR-0013 K1 cấm tách crate theo số dòng; trần cứ tệp 1500 dòng vẫn áp.
   [ "$name" = vanta-kv ] && max_crate=10000
