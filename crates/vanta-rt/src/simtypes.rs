@@ -13,16 +13,24 @@ pub const PPM: u64 = 1_000_000;
 /// Trễ hoàn tất của một write đĩa: `base` cộng đều trong `[0, jitter)` (`sim/disk.rs`).
 pub const DISK_WRITE_LAT: (Duration, Duration) =
     (Duration::from_micros(100), Duration::from_micros(100));
+/// Trễ hoàn tất của một `sync` (cùng dạng `DISK_WRITE_LAT`).
+pub const DISK_SYNC_LAT: (Duration, Duration) =
+    (Duration::from_micros(500), Duration::from_micros(500));
 /// Hệ số lớn nhất của trễ đuôi dài (`TAIL_Q8` cuối bảng = 128x, `sim/faults.rs`).
 pub const TAIL_MAX_FACTOR: u64 = 128;
 /// Trần `zombie_delay_max` mà swarm rút (`vanta_sim::swarm`, nhóm 5).
 pub const SWARM_ZOMBIE_DELAY_MAX: Duration = Duration::from_micros(30_000);
-/// Một write mồ côi đáp xuống muộn nhất sau chừng này kể từ lúc process chết: trễ write chậm nhất (đuôi 128x) cộng độ hoãn
-/// zombie. Engine chờ khoảng này lúc `open` (ADR-0018 E-4).
-pub const ZOMBIE_LANDING_MAX: Duration = Duration::from_nanos(
-    SWARM_ZOMBIE_DELAY_MAX.as_nanos()
-        + (DISK_WRITE_LAT.0.as_nanos() + DISK_WRITE_LAT.1.as_nanos()) * TAIL_MAX_FACTOR,
-);
+/// Một I/O mồ côi (của incarnation đã chết) hoàn tất muộn nhất sau chừng này kể từ lúc process chết. Engine chờ khoảng này
+/// lúc `open` (ADR-0018 E-4). Lấy trần của hai loại op mà sự hoàn tất muộn làm đổi trạng thái đĩa:
+/// - write: trễ write chậm nhất (đuôi 128x) cộng độ hoãn zombie (`zombie_delay_max`, chỉ áp cho write);
+/// - `sync` lỗi: hoàn tất muộn thì `discard` write mà incarnation mới đã đọc thấy, nên `open` phải chờ nó xong. `sync` chậm
+///   hơn write (`DISK_SYNC_LAT`) nên đuôi 128x của nó là trần lớn hơn.
+pub const ZOMBIE_LANDING_MAX: Duration = {
+    let write = SWARM_ZOMBIE_DELAY_MAX.as_nanos()
+        + (DISK_WRITE_LAT.0.as_nanos() + DISK_WRITE_LAT.1.as_nanos()) * TAIL_MAX_FACTOR;
+    let sync = (DISK_SYNC_LAT.0.as_nanos() + DISK_SYNC_LAT.1.as_nanos()) * TAIL_MAX_FACTOR;
+    Duration::from_nanos(if write > sync { write } else { sync })
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AzId(pub u32);

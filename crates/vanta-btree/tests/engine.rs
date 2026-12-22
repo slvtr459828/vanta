@@ -236,13 +236,13 @@ fn open_falls_back_to_older_meta_when_newest_slot_is_damaged() {
     });
 }
 
-/// `ZOMBIE_MAX` phủ mọi cấu hình swarm: `zombie_delay_max` lớn nhất cộng write chậm nhất ở đuôi 128x.
+/// `ZOMBIE_MAX` phủ mọi cấu hình swarm: write chậm nhất ở đuôi 128x cộng `zombie_delay_max` lớn nhất, và `sync` chậm nhất ở
+/// đuôi 128x (sync lỗi muộn `discard` write mà incarnation mới đã đọc thấy).
 #[test]
 fn zombie_max_covers_the_sim_fault_config() {
-    use vanta_rt::{DISK_WRITE_LAT, TAIL_MAX_FACTOR};
-    let worst_write = Duration::from_nanos(
-        (DISK_WRITE_LAT.0.as_nanos() + DISK_WRITE_LAT.1.as_nanos()) * TAIL_MAX_FACTOR,
-    );
+    use vanta_rt::{DISK_SYNC_LAT, DISK_WRITE_LAT, TAIL_MAX_FACTOR};
+    let worst_write = (DISK_WRITE_LAT.0.as_nanos() + DISK_WRITE_LAT.1.as_nanos()) * TAIL_MAX_FACTOR;
+    let worst_sync = (DISK_SYNC_LAT.0.as_nanos() + DISK_SYNC_LAT.1.as_nanos()) * TAIL_MAX_FACTOR;
     let mut max_delay = 0;
     for seed in 0..100_000 {
         let f = vanta_sim::swarm::swarm(seed, Duration::from_millis(250));
@@ -250,11 +250,14 @@ fn zombie_max_covers_the_sim_fault_config() {
     }
     assert!(max_delay > 0, "swarm không bao giờ bật zombie?");
     assert!(
-        ZOMBIE_MAX.as_nanos() >= max_delay + worst_write.as_nanos(),
-        "ZOMBIE_MAX {} < zombie_delay_max {} + trễ đuôi {}",
+        ZOMBIE_MAX.as_nanos() >= max_delay + worst_write,
+        "ZOMBIE_MAX {} < zombie_delay_max {max_delay} + trễ đuôi write {worst_write}",
         ZOMBIE_MAX.as_nanos(),
-        max_delay,
-        worst_write.as_nanos()
+    );
+    assert!(
+        ZOMBIE_MAX.as_nanos() >= worst_sync,
+        "ZOMBIE_MAX {} < trễ đuôi sync {worst_sync}",
+        ZOMBIE_MAX.as_nanos(),
     );
 }
 

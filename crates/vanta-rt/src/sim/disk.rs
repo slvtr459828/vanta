@@ -21,7 +21,7 @@ use crate::time::Duration;
 // hoàn tất theo thứ tự bất kỳ (hợp đồng). Đuôi dài (`FaultConfig::tail_ppm`) nhân thêm ở `issue`.
 const READ_LAT: (Duration, Duration) = (Duration::from_micros(50), Duration::from_micros(50));
 const WRITE_LAT: (Duration, Duration) = crate::simtypes::DISK_WRITE_LAT;
-const SYNC_LAT: (Duration, Duration) = (Duration::from_micros(500), Duration::from_micros(500));
+const SYNC_LAT: (Duration, Duration) = crate::simtypes::DISK_SYNC_LAT;
 
 /// File trên đĩa của một machine. Không `Clone`; chia sẻ bằng `Rc` nếu cần. Drop trả handle: file đã bị `remove` bền
 /// vững mà không còn handle nào thì đĩa giải phóng dữ liệu (`store::Disk::release`).

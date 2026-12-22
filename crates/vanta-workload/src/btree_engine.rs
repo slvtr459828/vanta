@@ -640,10 +640,10 @@ impl HistoryHash for History {
 impl<const B: u32> Workload for BtreeEngine<B> {
     type History = History;
     const NAME: &'static str = name_of(B);
-    // Mỗi `open` tốn ~56ms ảo (quiesce `ZOMBIE_MAX`): cửa sổ phải đủ cho vài chục lần crash và `open`.
-    const FAULT_WINDOW: Duration = Duration::from_millis(2_000);
+    // Mỗi `open` tốn ~128ms ảo (quiesce `ZOMBIE_MAX`): cửa sổ phải đủ cho vài chục lần crash và `open`.
+    const FAULT_WINDOW: Duration = Duration::from_millis(3_000);
     // Hiệu chỉnh từ `vsim run --workload btree-engine --faults off --seeds 0..1000` (xem docs/bug-catalog.md).
-    const HEAL_BASE: Duration = Duration::from_millis(200);
+    const HEAL_BASE: Duration = Duration::from_millis(350);
     const DISK_FAULT_PREFIX: &'static str = "eng-";
 
     async fn run(ctx: Ctx) -> History {

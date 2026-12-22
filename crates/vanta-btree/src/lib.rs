@@ -34,8 +34,9 @@ pub use page::{Key, Value};
 
 use pager::{Inner, Ticket};
 
-/// Trần thời gian write mồ côi của incarnation đã chết còn đáp xuống được. Cùng nguồn với cấu hình fault của sim
-/// (`vanta_rt::ZOMBIE_LANDING_MAX` = trần `zombie_delay_max` swarm cộng write chậm nhất ở đuôi 128x). Trên backend thật là
+/// Trần thời gian I/O mồ côi của incarnation đã chết còn hoàn tất được (write đáp xuống, hoặc `sync` lỗi `discard` write).
+/// Cùng nguồn với cấu hình fault của sim (`vanta_rt::ZOMBIE_LANDING_MAX` = trần của write chậm nhất ở đuôi 128x cộng
+/// `zombie_delay_max` swarm, và `sync` chậm nhất ở đuôi 128x). Trên backend thật là
 /// một GIẢ ĐỊNH (ADR-0018 E-4); phase 05 của M3a kiểm.
 pub const ZOMBIE_MAX: Duration = vanta_rt::ZOMBIE_LANDING_MAX;
 

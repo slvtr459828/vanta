@@ -37,7 +37,8 @@ pub use exec::{
     with_buggify_site, with_rng, yield_now,
 };
 pub use simtypes::{
-    DISK_WRITE_LAT, FaultCounts, SWARM_ZOMBIE_DELAY_MAX, TAIL_MAX_FACTOR, ZOMBIE_LANDING_MAX,
+    DISK_SYNC_LAT, DISK_WRITE_LAT, FaultCounts, SWARM_ZOMBIE_DELAY_MAX, TAIL_MAX_FACTOR,
+    ZOMBIE_LANDING_MAX,
 };
 pub use time::{Clock, Duration, Instant};
 pub use vanta_io::{Addr, IoBuf, IoError, IoResult, MachineId, Port};
