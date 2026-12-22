@@ -37,7 +37,13 @@ Bản đầu của ADR này ghi một meta khởi động với `seq` đẩy lê
 
 **E-8 Trang trống.** Không có free-list bền. Lúc `open` đi cây từ root để đánh dấu page sống, gồm cả chuỗi overflow; mọi page `< page_count` không sống là trống. Lần đi cây này cũng là một lần kiểm toàn bộ page sống.
 
-**E-9 Overflow và trần.** Value > `INLINE_MAX` (chốt ở phase 03, khoảng 1/4 page) nằm ở chuỗi page overflow. `MAX_KEY` 1 KiB, `MAX_VALUE` 128 KiB.
+**E-9 Overflow và trần.** Value > `INLINE_MAX` = **320 B** nằm ở chuỗi page overflow. `MAX_KEY` 1 KiB, `MAX_VALUE` 128 KiB (33 page: mỗi page chứa `OVF_CAP` = 4051 B).
+- Cell leaf inline giữ nguyên byte (`klen u16, vlen u32, key, value`). Cell overflow dùng bit 31 của `vlen` làm cờ (`vlen` inline không bao giờ có bit này nên fixture cũ không đổi): `vlen = len | 1<<31`, rồi key, rồi `page_no u64, write_gen u64` của page đầu chuỗi (16 B thay cho value). Không đổi `PAGE_EPOCH`.
+- Page `kind = overflow`: header chuẩn (E-1), body `next_no u64, next_write_gen u64, len u16, data[len]`; `next_no = 0` là page cuối (page 0 là meta, không bao giờ là đích). Mỗi page được kiểm như page cây (E-3: crc, `kind`, `page_no`, `write_gen`), tổng `len` phải đúng bằng `vlen` của cell và chuỗi phải kết thúc đúng lúc đủ byte; sai thì `Corrupt{page}` của page đó. Page overflow không vào cache page.
+- `write_gen` của cả chuỗi là `seq` của commit tạo nó. COW chép cả chuỗi khi value đổi; value không đổi (cell được mang sang leaf mới do key lân cận sửa, hoặc do split) thì leaf mới trỏ lại chuỗi cũ. Chuỗi chỉ được nhả khi value bị đè hoặc xoá, và nhả theo E-7 (meta mới bền và hết vé của root cũ), không sớm hơn. Để nhả phải đọc chuỗi cũ (leaf chỉ giữ page đầu) nên đè/xoá một value 128 KiB tốn 33 lần đọc page. `open` đi chuỗi của mọi cell overflow để đánh dấu sống (E-8).
+- `INLINE_MAX` chọn sao cho ba cell tệ nhất (key `MAX_KEY` và value `INLINE_MAX`: 3 x 1352 = 4056 B) vẫn vừa một leaf (4067 B), nên split luôn chia được. Bốn cell key tối đa không bao giờ vừa một page 4 KiB (4 x 1032 > 4067, dù value rỗng), nên "ít nhất 4" của kế hoạch phase 03 không đạt được với `MAX_KEY` 1 KiB; ba là mức cao nhất bảo đảm được. Branch tương tự: 3 khoá tối đa mỗi page.
+
+**E-12 Xoá và range.** `commit` nhận `None` để xoá. Leaf rỗng gỡ khỏi cha (cùng một khoá phân cách), branch còn một con thu về con đó (kể cả root; xoá hết thì root là một leaf rỗng). Không merge hay chia lại page thiếu, nên cây có thể lệch tầng; mọi đường đi (get, range, commit, `open`) theo `kind` của page, không giả định độ sâu đều, trần `MAX_DEPTH` chỉ chặn vòng. `range(r, limit)` đọc ở một root đã bền, giữ vé suốt lượt scan (vé có `Drop`, nên E-7 giữ page của root đó suốt lượt scan kể cả khi `commit` chạy chồng), không có con trỏ anh em: xong một leaf thì quay lại cha chọn con kế (cha còn trong RAM của lượt scan). Kết quả dồn vào một `Vec` (không streaming).
 
 **E-10 Bề mặt Rust.** Mọi phương thức nhận `&self`; trạng thái nằm trong `Rc<Inner>` với `Cell`/`RefCell`, không giữ `borrow_mut` qua `await`. Một commit chạy tại một thời điểm (người gọi bảo đảm, engine assert). Vé đọc là guard có `Drop`, nên future bị huỷ giữa chừng vẫn trả vé.
 
@@ -51,6 +57,9 @@ Bản đầu của ADR này ghi một meta khởi động với `seq` đẩy lê
   - Không có đọc ở `rv < D`; mỗi storage giữ cửa sổ mutation (`WINDOW`) trong RAM.
   - Không có prefix compression: chỗ chứa lớn hơn.
   - Value tối đa 128 KiB, key tối đa 1 KiB; vượt là lỗi lập trình ở client, chưa có lỗi có kiểu.
+  - Không merge page khi xoá: page thiếu nằm lại, cây có thể lệch tầng.
+  - Đè hoặc xoá value overflow đọc cả chuỗi cũ để biết page nào nhả (tới 33 lần đọc); đọc value overflow không qua cache.
+  - `INLINE_MAX` 320 B thấp so với 1/4 page: value 321 B..1 KiB cũng tốn một page overflow riêng (4 KiB) và một lần đọc thêm.
 - Xét lại khi:
   - Backend thật cho thấy write mồ côi đáp xuống muộn hơn `ZOMBIE_MAX` (kiểm ở phase 05 của M3a).
   - Thời gian `open` (đo ở phase 03) vượt ngân sách phục hồi.
