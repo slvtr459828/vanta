@@ -159,6 +159,36 @@ pub fn swarm(seed: u64, window: Duration) -> FaultConfig {
     f
 }
 
+/// Núm swarm của fault đĩa M3a (nhóm 15-17), TẮT mặc định: `swarm`/`plan` không gọi nó, nên cấu hình và digest của mọi workload
+/// hiện có không đổi. Workload nào có file engine (tên bắt đầu `prefix`) gọi nó trên cấu hình `swarm` đã rút. Nhóm có luồng con
+/// riêng `(seed, id)` như mọi nhóm, và nhóm cũ không bị đụng tới. Bật hàm này cho một workload là đổi lịch của nó: phải tăng
+/// `vanta_rt::SEED_EPOCH` (M3a: một lần, ở phase 04a).
+pub fn with_disk_faults(f: &mut FaultConfig, seed: u64, window: Duration, prefix: &'static str) {
+    assert!(
+        !prefix.is_empty(),
+        "fault đĩa cần một tiền tố, rỗng = không áp"
+    );
+    let w = window.as_nanos().max(1_000_000);
+    f.disk_fault_prefix = prefix;
+    // 15: lỗi sector tiềm ẩn lúc crash máy
+    let mut r = Rng::new(seed, 15);
+    if r.pct(40) {
+        f.lse_ppm = ppm(&mut r, 50_000, 500_000);
+    }
+    // 16: write chuyển hướng (theo write, nên xác suất nhỏ)
+    let mut r = Rng::new(seed, 16);
+    if r.pct(40) {
+        f.misdirect_ppm = ppm(&mut r, 1_000, 30_000);
+    }
+    // 17: đĩa đầy do Driver xếp lịch
+    let mut r = Rng::new(seed, 17);
+    if r.pct(40) {
+        f.disk_full_every = Duration::from_nanos(r.range(w / 5, w * 2));
+        f.disk_full_len = Duration::from_nanos(r.range(w / 100, w / 10));
+    }
+    f.enabled = any_on(f);
+}
+
 /// Có ít nhất một nhóm fault bật (không có nhóm nào bật thì chính là `FaultConfig::none()`).
 fn any_on(f: &FaultConfig) -> bool {
     f.survive_ppm > 0
@@ -176,6 +206,9 @@ fn any_on(f: &FaultConfig) -> bool {
         || f.partition_every.as_nanos() > 0
         || f.az_loss_every.as_nanos() > 0
         || f.az_partition_every.as_nanos() > 0
+        || f.lse_ppm > 0
+        || f.misdirect_ppm > 0
+        || f.disk_full_every.as_nanos() > 0
 }
 
 /// Ablation (`vsim run --disable-fault`): ép các loại fault trong `kinds` về 0 trên cấu hình đã rút (hàm thuần, không rút
@@ -227,6 +260,15 @@ pub fn disable(f: &mut FaultConfig, kinds: &[FaultKind]) {
     if has(FaultKind::Rechunk) {
         f.rechunk_ppm = 0;
     }
+    if has(FaultKind::Lse) {
+        f.lse_ppm = 0;
+    }
+    if has(FaultKind::MisdirectedWrite) {
+        f.misdirect_ppm = 0;
+    }
+    if has(FaultKind::DiskFull) {
+        f.disk_full_every = Duration::ZERO;
+    }
     let (sym, asym) = (has(FaultKind::PartitionSym), has(FaultKind::PartitionAsym));
     if (sym && asym) || has(FaultKind::Heal) || has(FaultKind::PartitionBlocked) {
         f.partition_every = Duration::ZERO;
@@ -271,6 +313,77 @@ mod tests {
         assert_eq!(f.partition_asym_ppm, 1_000_000);
         disable(&mut f, &[FaultKind::PartitionSym, FaultKind::PartitionAsym]);
         assert_eq!(f.partition_every, Duration::ZERO);
+    }
+
+    /// `swarm` không đụng tới núm đĩa M3a: giữ digest của mọi workload hiện có (golden). Chỉ `with_disk_faults` bật chúng.
+    #[test]
+    fn swarm_leaves_the_m3a_disk_knobs_off() {
+        let none = FaultConfig::none();
+        for s in 0..2000 {
+            let f = swarm(s, W);
+            assert_eq!(f.disk_fault_prefix, "");
+            assert_eq!((f.lse_ppm, f.misdirect_ppm), (0, 0));
+            assert_eq!(
+                (f.disk_full_every, f.disk_full_len),
+                (none.disk_full_every, none.disk_full_len)
+            );
+        }
+    }
+
+    #[test]
+    fn disk_fault_groups_are_independent_in_range_and_leave_old_groups_alone() {
+        let n = 2000u32;
+        let mut on = [0u32; 3];
+        for s in 0..u64::from(n) {
+            let old = swarm(s, W);
+            let mut f = old;
+            with_disk_faults(&mut f, s, W, "eng-");
+            let mut g = f;
+            with_disk_faults(&mut g, s, W, "eng-");
+            assert_eq!(f, g, "hàm thuần của seed");
+            // chỉ các trường mới (và `enabled`) đổi
+            let back = FaultConfig {
+                disk_fault_prefix: "",
+                lse_ppm: 0,
+                misdirect_ppm: 0,
+                disk_full_every: Duration::ZERO,
+                disk_full_len: Duration::ZERO,
+                enabled: old.enabled,
+                ..f
+            };
+            assert_eq!(back, old, "seed {s}");
+            assert_eq!(f.disk_fault_prefix, "eng-");
+            assert_eq!(f.enabled, any_on(&f));
+            assert!(f.lse_ppm <= 500_000 && f.misdirect_ppm <= 30_000);
+            assert_eq!(
+                f.disk_full_every.as_nanos() > 0,
+                f.disk_full_len.as_nanos() > 0
+            );
+            on[0] += u32::from(f.lse_ppm > 0);
+            on[1] += u32::from(f.misdirect_ppm > 0);
+            on[2] += u32::from(f.disk_full_every.as_nanos() > 0);
+        }
+        for (i, c) in on.iter().enumerate() {
+            let pct = c * 100 / n;
+            assert!((20..=60).contains(&pct), "nhóm đĩa {i}: bật ở {pct}% seed");
+        }
+    }
+
+    #[test]
+    fn disable_zeroes_the_m3a_disk_knobs() {
+        let mut f = FaultConfig::none();
+        f.enabled = true;
+        f.lse_ppm = 1;
+        f.misdirect_ppm = 1;
+        f.disk_full_every = Duration::from_millis(1);
+        f.disk_full_len = Duration::from_millis(1);
+        disable(&mut f, &[FaultKind::Lse]);
+        assert_eq!((f.lse_ppm, f.misdirect_ppm), (0, 1));
+        disable(&mut f, &[FaultKind::MisdirectedWrite]);
+        assert!(f.enabled, "đĩa đầy vẫn bật");
+        disable(&mut f, &[FaultKind::DiskFull]);
+        assert_eq!(f.disk_full_every, Duration::ZERO);
+        assert!(!f.enabled);
     }
 
     #[test]
