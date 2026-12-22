@@ -42,7 +42,8 @@ vẫn là "chắc chắn chưa commit". Phase 01 viết `Commit{rv, txn}` và `C
 | 21 / 23 | `GetRange{rv, range, limit}` | `Range{gen, Vec<(Key, Value)>}` | như trên |
 
 `FutureVersion`: storage chưa áp tới `rv` sau `FUTURE_WAIT` (chốt ở phase 03). `TooOld`: `rv` thấp hơn mức storage còn giữ
-(ADR-0015 V2, WINDOW).
+(ADR-0015 V2, WINDOW). M3a phase 04a hiện thực `TooOld` (kind 26) không mang `gen`, thêm ở cuối `StResp` nên không đổi byte message cũ
+(`FORMAT_EPOCH` giữ 2); storage trả nó khi `rv` < `D` (điểm bền của engine), luôn kèm `D <= applied - WINDOW`.
 
 ### Proxy → log
 Đường nóng. Danh tính batch `(gen, prev, v)`.
@@ -177,8 +178,8 @@ Domain = Node { label: bytes, children: Vec<Domain> } | Leaf { worker: Addr }
 
 - `FORMAT_EPOCH` (`crates/vanta-io/src/codec.rs`) = **2, ĐÃ KHOÁ ở phase 07 (cổng ra M2a)**: tăng 1 → 2 một lần duy nhất cho cả M2a
   (sinh lại toàn bộ golden pin). Mọi message của bảng này, kể cả sửa byte của message M1 (thêm `gen`, `Diverged` → `Conflict`),
-  thuộc epoch 2. 51 pin trong `golden_fixture_pins_every_byte` (`crates/vanta-kv/src/msg/tests.rs`) phủ cả 48 `kind` của
-  `*_KINDS` (1, 2, 10–15, 20–24, 30–35, 38, 39, 40–42, 50–60, 70–76, 80, 81, 90–93), gồm `Hb` (90), `LogStuck` (92), `Recruit` (80).
+  thuộc epoch 2. 52 pin trong `golden_fixture_pins_every_byte` (`crates/vanta-kv/src/msg/tests.rs`) phủ cả 49 `kind` của
+  `*_KINDS` (1, 2, 10–15, 20–24, 26, 30–35, 38, 39, 40–42, 50–60, 70–76, 80, 81, 90–93), gồm `Hb` (90), `LogStuck` (92), `Recruit` (80).
   Từ đây đổi byte của một message = tăng `FORMAT_EPOCH` lên 3 (đổi format có chủ ý, không sinh lại pin trong epoch 2).
 - `SEED_EPOCH` (`crates/vanta-rt/src/exec/mod.rs`, hiện = 19): 11 → 12 ở commit `288f879` (phase 00 quyết định, hoà cả log server và
   coordinator); 12 → 13 ở phase 03 (topology tĩnh mới: 3 log trên 3 AZ, GRV qua append, đẩy KCV làm đổi lịch sử mọi workload `kv-*`);

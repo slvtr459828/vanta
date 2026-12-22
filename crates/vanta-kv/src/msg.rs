@@ -7,7 +7,7 @@
 //! | sequencer `get_version` | 1 | 2 |
 //! | log `append` / `pull` | 10 / 11 | 12 ack, 13 gap, 14 conflict, 15 batches |
 //! | log `lock` / `fetch` / `init_segment` / `retire` / `copy` | 50 / 51 / 52 / 53 / 54 | 55 locked, 56 wrong_gen, 57 locked_ok, 58 not_yet, 59 ok, 60 ok_end |
-//! | storage `get` / `get_range` | 20 / 21 | 22 value, 23 range, 24 future_version |
+//! | storage `get` / `get_range` | 20 / 21 | 22 value, 23 range, 24 future_version, 26 too_old |
 //! | proxy `grv` / `commit` / `open` | 30 / 31 / 38 | 32 grv, 33 committed, 34 conflict, 35 too_old, 39 opened |
 //! | resolver `resolve` | 40 | 41 resolved, 42 rejected |
 //! | coordinator `read` / `write` / `peek` | 70 / 71 / 72 | 73 value (read, peek), 74 ok, 75 rejected, 76 corrupt |
@@ -444,6 +444,9 @@ pub enum StResp {
     Range(Vec<(Key, Value)>),
     /// Storage chưa áp tới `rv` sau một timeout (ADR-0015 V5): lỗi đọc, client abort transaction.
     FutureVersion,
+    /// `rv` thấp hơn điểm bền `D` của storage (đã nhường chỗ cho engine): lỗi đọc, client abort transaction như `TooOld` của
+    /// resolver. `D <= applied - WINDOW` nên `rv` này đã quá cửa sổ. Thêm ở CUỐI enum: không đổi byte của message cũ.
+    TooOld,
 }
 
 impl Message for StReq {
@@ -486,6 +489,7 @@ impl Message for StResp {
             StResp::Value(_) => 22,
             StResp::Range(_) => 23,
             StResp::FutureVersion => 24,
+            StResp::TooOld => 26,
         }
     }
     fn encode(&self, w: &mut Writer) {
@@ -502,7 +506,7 @@ impl Message for StResp {
                     w.bytes(k).bytes(v);
                 }
             }
-            StResp::FutureVersion => {}
+            StResp::FutureVersion | StResp::TooOld => {}
         }
     }
     fn decode(kind: u16, r: &mut R<'_>) -> D<Self> {
@@ -516,6 +520,7 @@ impl Message for StResp {
                 Ok((r.bytes()?.to_vec(), r.bytes()?.to_vec()))
             })?)),
             24 => Ok(StResp::FutureVersion),
+            26 => Ok(StResp::TooOld),
             k => Err(DecodeError::BadKind(k)),
         }
     }
@@ -1005,7 +1010,7 @@ pub const SEQ_RESP_KINDS: &[u16] = &[2];
 pub const LOG_REQ_KINDS: &[u16] = &[10, 11, 50, 51, 52, 53, 54];
 pub const LOG_RESP_KINDS: &[u16] = &[12, 13, 14, 15, 55, 56, 57, 58, 59, 60];
 pub const ST_REQ_KINDS: &[u16] = &[20, 21];
-pub const ST_RESP_KINDS: &[u16] = &[22, 23, 24];
+pub const ST_RESP_KINDS: &[u16] = &[22, 23, 24, 26];
 pub const PX_REQ_KINDS: &[u16] = &[30, 31, 38];
 pub const PX_RESP_KINDS: &[u16] = &[32, 33, 34, 35, 39];
 pub const RS_REQ_KINDS: &[u16] = &[40];

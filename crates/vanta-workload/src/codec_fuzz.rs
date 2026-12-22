@@ -594,7 +594,7 @@ impl Gen for StReq {
 impl Gen for StResp {
     const KINDS: &'static [u16] = ST_RESP_KINDS;
     fn sample() -> Self {
-        match below(4) {
+        match below(5) {
             0 => StResp::Value(None),
             1 => StResp::Value(Some(bytes(below_usize(8)))),
             2 => StResp::Range(
@@ -602,7 +602,8 @@ impl Gen for StResp {
                     .map(|_| (rkey(), bytes(below_usize(8))))
                     .collect(),
             ),
-            _ => StResp::FutureVersion,
+            3 => StResp::FutureVersion,
+            _ => StResp::TooOld,
         }
     }
 }

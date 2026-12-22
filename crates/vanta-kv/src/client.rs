@@ -21,6 +21,9 @@ use crate::{BugFlags, RPC_TIMEOUT, coord, crash_point};
 
 /// Trần kích thước một transaction (write set + conflict range, byte xấp xỉ): giữ batch nhỏ hơn trần frame 4 MiB.
 pub const MAX_TXN_BYTES: usize = 16 * 1024;
+/// Key dài nhất engine nhận (`vanta_btree::format::MAX_KEY`): storage đẩy mọi key đã commit xuống engine nên vượt là lỗi lập
+/// trình ở client, không phải lỗi runtime ở storage. Value đã bị `MAX_TXN_BYTES` chặn thấp hơn nhiều so với `MAX_VALUE` của engine.
+pub const MAX_KEY: usize = vanta_btree::format::MAX_KEY;
 /// Số hàng tối đa mỗi lần hỏi storage trong `get_range`.
 const SCAN_CHUNK: usize = 256;
 
@@ -28,7 +31,7 @@ const SCAN_CHUNK: usize = 256;
 pub enum Error {
     /// Verdict của resolver (phase 04). Aborted.
     Conflict,
-    /// Verdict của resolver (phase 04). Aborted.
+    /// `rv` ngoài cửa sổ: verdict của resolver (phase 04) hoặc `StResp::TooOld` của storage (`rv` thấp hơn điểm bền `D`). Aborted.
     TooOld,
     /// Storage chưa áp tới `rv` sau một timeout. Aborted (lỗi đọc).
     FutureVersion,
@@ -263,6 +266,7 @@ impl Transaction<'_> {
         crash_point().await;
         match res {
             Ok(StResp::FutureVersion) => Err(Error::FutureVersion),
+            Ok(StResp::TooOld) => Err(Error::TooOld),
             Ok(r) => Ok(r),
             Err(RpcError::NotSent | RpcError::Unknown) => {
                 self.client.stale.set(true);
@@ -326,6 +330,11 @@ impl Transaction<'_> {
     }
 
     pub fn set(&mut self, key: &[u8], value: &[u8]) {
+        assert!(
+            key.len() <= MAX_KEY,
+            "key {} byte > MAX_KEY {MAX_KEY}",
+            key.len()
+        );
         let m = Mutation::Set(key.to_vec(), value.to_vec());
         self.bytes += m.wire_len();
         self.writes.push(m);

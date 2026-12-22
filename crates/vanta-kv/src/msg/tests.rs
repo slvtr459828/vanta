@@ -245,6 +245,12 @@ fn golden_fixture_pins_every_byte() {
     );
     pin(
         b,
+        "st-too-old",
+        StResp::TooOld,
+        "1000000002117dbb02001a000807060504030201",
+    );
+    pin(
+        b,
         "px-grv",
         PxReq::Grv,
         "100000008564109802001e000807060504030201",
