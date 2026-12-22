@@ -31,7 +31,7 @@ của người dùng ở đầu report). Đọc thêm: ADR-0008, 0012, 0013 (K1)
 | 2 | `vanta-btree`: pager, page, meta, commit, insert/split/get; workload `btree-engine`; chứng minh fault đĩa | 3a-1 | Done | 3w | [phase-02](./phase-02-pager-cay.md) |
 | 3 | Xoá, range scan, overflow, cache nhỏ; đo ms/seed tầng E và thời gian `open` | 3a-2 | Done (10⁶ sạch, E1..E14 đỏ, -j1 21,9 ms/seed) | 1.5w | [phase-03](./phase-03-cay-day-du.md) |
 | 4a | Storage trên engine: cửa sổ RAM, range-tombstone, flush `D`, `TooOld`, restart từ `D`, `Corrupt`, bộ đếm độ phủ | 3a-3 | Done (4 `kv-*` 10⁵ sạch, S1..S6 và catalog M1/M2a đỏ ở 10⁴, độ phủ ≥ 1% trừ `rtomb_deployed` ở 3 workload không có `ClearRange`; ms/seed M3a/M2a ≈ 1,0) | 2.5w | [phase-04a](./phase-04a-storage-tren-engine.md) |
-| 4b | Value tự mô tả, `corrupt_reached_client` | 3a-3 | Pending | 1w | [phase-04b](./phase-04b-value-tu-mo-ta.md) |
+| 4b | Value tự mô tả, `corrupt_reached_client` | 3a-3 | Done (4 `kv-*` 10⁵ sạch, `corrupt_reached_client` = 0; `kv-e1` 396/10⁵ đỏ) | 1w | [phase-04b](./phase-04b-value-tu-mo-ta.md) |
 | 5 | Kiểm đĩa thật trên GitHub (spike, replay prefix bất kỳ, binary engine) | 3a-3 | Done (bản đúng 100 chu kỳ sạch, E5 bắt ở điểm đổi thứ tự) | 1.5w | [phase-05](./phase-05-dia-that.md) |
 | 6 | Cổng ra M3a: E 10⁷, 4 `kv-*` 10⁶, determinism, golden | cổng M3a | Pending | 1w | [phase-06](./phase-06-cong-ra.md) |
 

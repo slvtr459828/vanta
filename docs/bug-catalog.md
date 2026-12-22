@@ -673,3 +673,17 @@ Sửa (`crates/vanta-kv/src/client.rs`): `commit` coi `Ok(Grv(0))` là `Unknown`
 `commit_reply_discarded_by_proxy_during_client_pause_is_unknown` (`crates/vanta-kv/tests/chain.rs`, 40 seed, bản đúng không `BugFlags`): trước sửa 14/40 seed `Unexpected`,
 sau sửa 0/40. Sau sửa: `kv-d12` 300 seed `--with-pause` hết panic (53 safety); `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register` 300 seed sạch (không thấy panic
 này ở bản đúng trong 300 seed vì cần proxy kẹt >= `COMMIT_WAIT` trùng pause của client; test mức proxy tạo đúng điều kiện đó).
+
+### Phase 04b: value tự mô tả, `corrupt_reached_client` (cổng 3a-3, phần 04b)
+- Value của 4 `kv-*` mang `value || writer txn id (u64 BE) || crc32c(key || writer || value)`, bọc và mở ở một lớp (`KvTxn` trong
+  `kv_harness.rs`); history, witness và logic workload chỉ thấy value gốc. Value không mở ra là `corrupt_reached_client`:
+  transaction bị `Reset` (byte rác không vào history), seed đỏ là safety, đếm riêng trong stats.
+- Vai trò: phát hiện sớm, có tên riêng, không cần mô hình (barrier, preload, seed không có `fin`). KHÔNG phải phép kiểm mà
+  witness mù: thí nghiệm review cho thấy nếu byte rác vào history thì witness cũng bắt các seed `kv-e1` (đọc `get_range` sai).
+- Mutant `kv-e1` = `kv-random` với storage trên `Engine<E1>` (bỏ kiểm crc page). Bit flip của sim chỉ xảy ra lúc crash máy và trang
+  lá của `eng-storage` dùng 100-800 B / 4 KiB, nên với swarm thường E1 đỏ 4/10^5 (run 51166235724). Fixture `kv-e1` ép
+  `bitflip_ppm = 10^6` và pad value ghi lạnh lên 300 B (312 B bọc, vẫn inline): GitHub run 51174766033, `3996c55`..`854f412`,
+  epoch 20, `--liveness-k 3`: **396/10^5 đỏ** (shard 0: 30/10^4), mọi seed in ra đều `corrupt_reached_client`. Seed ghim 489.
+- Cùng run: `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register` mỗi cái 10^5 sạch, `corrupt_reached_client` = 0.
+- Value dài hơn 12 B làm đổi lịch nên seed ghim đổi (không tăng `SEED_EPOCH`, luồng RNG không đổi): `kv-k2` 11 -> 9, `kv-k10`
+  0 -> 1, `kv-s2` 17 -> 11, `kv-d16` 0 -> 16.

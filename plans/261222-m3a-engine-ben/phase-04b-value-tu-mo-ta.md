@@ -9,7 +9,7 @@ byte), `crates/vanta-kv/src/client.rs:23,357` (`MAX_TXN_BYTES` 16 KiB), `crates/
 (`FRAME_MAX_LEN` 4 MiB).
 
 ## Overview
-- Ưu tiên P1 · Pending · 1w · sau phase 04a (cần storage trên engine để có đường page hỏng tới client).
+- Ưu tiên P1 · Done (xem `docs/bug-catalog.md` mục Phase 04b) · 1w · sau phase 04a (cần storage trên engine để có đường page hỏng tới client).
 - Với engine, page hỏng có thể lọt tới client mà witness không thấy: giá trị sai nhưng "trông hợp lệ". Phase này thêm
   một phép kiểm độc lập với witness.
 
