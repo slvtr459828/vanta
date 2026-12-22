@@ -273,15 +273,26 @@ impl Shared {
         (page < 2 || raw.trees.iter().any(|t| t.contains(&page))) && self.any_damage(&raw)
     }
 
-    /// `open` trả `D = d` mà `acked_d > d`: slot của commit đã ack (slot không giữ `d`) phải có meta hoặc một page thuộc cây của
-    /// nó bị hỏng theo sổ.
+    /// `open` trả `D = d` mà `acked_d > d`: slot của một commit đã ack phải có meta hoặc một page thuộc cây của nó bị hỏng theo
+    /// sổ. Lùi 1 commit: slot không giữ `d`. Lùi >= 2: cả hai slot (commit `d+2` đã ghi vào đúng slot giữ `d`).
     async fn retreat_ok(&self, d: u64) -> bool {
         let raw = self.raw().await;
         let Some(kept) = (0..2).find(|&s| raw.metas[s].is_some_and(|m| m.d == d)) else {
             return self.any_damage(&raw);
         };
-        let lost = 1 - kept;
-        self.damaged_page(lost as u64) || raw.trees[lost].iter().any(|&p| self.damaged_page(p))
+        // Lùi >= 2 commit: commit `d+2` ghi meta vào đúng slot đang giữ `d` (cùng chẵn lẻ), write meta của nó bị chuyển hướng/mất
+        // thì slot đó vẫn giữ `d` còn hợp lệ, `d+1` thì bị engine tái dùng page (tin `d+2` đã bền) mà làm hỏng cây. Nên cả hai
+        // slot đều là chỗ của một commit đã ack.
+        let lost: &[usize] = if self.acked_d.get() - d >= 2 {
+            &[0, 1]
+        } else if kept == 0 {
+            &[1]
+        } else {
+            &[0]
+        };
+        lost.iter().any(|&s| {
+            self.damaged_page(s as u64) || raw.trees[s].iter().any(|&p| self.damaged_page(p))
+        })
     }
 
     /// Có khoảng đĩa đầy nào chồng lên `[t0, bây giờ]` không?
