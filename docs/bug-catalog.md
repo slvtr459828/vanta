@@ -567,7 +567,7 @@ topology M2a (3 log, recovery, fault mới) làm đổi lịch; không bug nào 
 Bản đúng `coord-register` và `log-server`, 10^5 seed (10 shard × 10^4, fault bật, `--min-crash-sites 10`, run 49131366434): sạch 100000/100000 cả hai. `log-server`: kẹt hợp lệ (`stuck`, đếm theo lần chuyển gen) 703/10^5 seed
 (≤ 0,70%), `susp_seed` 9007 (~9%, như phase 02).
 
-## M3a (E1..E10, E14 đã gài và đo ở phase 02 và cổng 3a-1; còn lại dự kiến)
+## M3a (E1..E14 đã gài và đo ở phase 02, 03; S1..S6 dự kiến)
 
 Danh sách bug gài ở M3a (engine bền `vanta-btree` và storage trên engine), chưa gài, chưa đo; cột số đo điền khi gài. Nguồn:
 `plans/261222-m3a-engine-ben/phase-00-adr-hop-dong.md`; hợp đồng: ADR-0018, `docs/disk-contract.md` (fault đĩa của file `eng-`).
@@ -593,9 +593,9 @@ cột này nếu lệch > 10x. Bug có p ước < 10^-4 ghi kèm **chế độ w
 | E9 | dùng lại page khi vé đọc còn giữ root cũ | đọc chạy dở xuyên một commit, commit nhả page rồi cấp lại cho commit kế | vé đọc có `Drop`, E-7 | ~10^-3 | nhiều đọc dài chồng commit | 02 | 17/1000 (1.7%), `btree-engine-e9`, safety; cổng 3a-1: 167/10^4 (1.67%) |
 | E10 | `open` chọn meta theo slot (vd luôn slot 0) thay vì theo `seq` | crash sau vài commit rồi `open`; slot lẻ mới hơn | chọn theo `seq` (E-5) | ~10^-1 | không cần | 02 | 771/1000 (77.1%), `btree-engine-e10`, safety; cổng 3a-1: 7499/10^4 (74.99%) |
 | E14 | `open` bỏ quiesce | process crash khi I/O của commit còn bay rồi `open` lại ngay: (a) write của incarnation chết đáp xuống sau khi `open` đã đọc (trễ tự nhiên, hoặc hoãn thêm `zombie_ppm`) và đè page, meta, hoặc làm sàn `seq` quét `write_gen` lệch; (b) `sync` bước (5) của nó còn bay, lỗi muộn (`sync_error_ppm`) rồi `discard` meta mà `open` đã đọc thấy và báo `D` | quiesce `ZOMBIE_MAX` (E-4) | ~10^-4 (crash process ~10^-1/seed x zombie hoãn ~0.5 x write đang bay ~10^-1 x đáp sau `open` đọc ~10^-1) | crash process dày quanh commit; `zombie_delay_max` cao; restart ngay sau crash | 02 | 24/1000 (2.4%), `btree-engine-e14`, safety; cổng 3a-1: 324/10^4 (3.24%) |
-| E11 | split làm mất cell biên | split tại cell cuối/đầu của page | thuật toán split | ~10^-1 | không cần | 03 | chưa đo |
-| E12 | nhả chuỗi overflow khi value cũ còn sống ở root đã bền | ghi đè value overflow rồi crash trước meta bền, hoặc đọc qua vé giữ root cũ | E-7 áp cho overflow | ~10^-3 | value overflow xuất hiện đều trong workload | 03 | chưa đo |
-| E13 | range scan bỏ key đầu của leaf kế | scan qua ranh giới leaf | thuật toán scan | ~10^-1 | không cần | 03 | chưa đo |
+| E11 | split làm mất cell biên | split tại cell cuối/đầu của page | thuật toán split | ~10^-1 | không cần | 03 | 795/1000 (79.5%), `btree-engine-e11`, safety |
+| E12 | nhả chuỗi overflow khi value cũ còn sống ở root đã bền | ghi đè value overflow rồi crash trước meta bền, hoặc đọc qua vé giữ root cũ | E-7 áp cho overflow | ~10^-3 | value overflow xuất hiện đều trong workload | 03 | 867/1000 (86.7%), `btree-engine-e12`, safety |
+| E13 | range scan bỏ key đầu của leaf kế | scan qua ranh giới leaf | thuật toán scan | ~10^-1 | không cần | 03 | 795/1000 (79.5%), `btree-engine-e13`, safety |
 | S1 | đặt `D` trước khi `commit` trả `Ok` | `commit` lỗi `NoSpace` rồi đọc ở khoảng giữa `(D cũ, D mới)` | `D` chỉ nâng sau commit bền | ~10^-5 (`NoSpace` giữa commit ~10^-3 x đọc rơi vào khoảng ~10^-2) | đĩa sát đầy; đọc dày ở rv ngay dưới `D'`; cửa sổ RAM ngắn | 04a | chưa đo |
 | S2 | dọn RAM `≤ D'` trước khi commit bền | crash/`NoSpace` giữa commit, rồi đọc/restart cần phần RAM đã dọn | dọn sau commit bền | ~10^-3 | không cần | 04a | chưa đo |
 | S3 | restart kéo log từ `D + 1` (bỏ batch tại đúng `D`) | restart sau flush, vì `D'` luôn là version của một batch nên batch tại `D` không được áp lại | kéo từ `D` | ~10^-2 | không cần (cần `FLUSH_EVERY` buggify để flush xảy ra ≥ 1 lần/seed; bộ đếm độ phủ phase 04a) | 04a | chưa đo |
@@ -608,6 +608,24 @@ Ghi chú:
 - **Pause:** không gài mutant P1. Bằng chứng của fault là D12 (GRV không qua batch append) đo dưới pause (phase 01b). Đo 10^4 seed trên GitHub soak (`kv-d12`, sau sửa client `e3e1c87`): bật pause 1707/10^4 (17,07%, safety, 0 panic); `--disable-fault pause` 1647/10^4 (16,47%); nền không pause 1647/10^4. Chênh bật/tắt pause là phần pause thêm vào; bằng chứng pause = bug client đã sửa (mục "Sửa lỗi bản đúng M2a do pause" ngay dưới).
 - **Bug cần fault mới có bug chứng minh:** LSE = E6; misdirected = E2, E3; đĩa đầy = E4, E7, S1. Phase 01 chỉ làm sim; bug chứng minh đóng ở cổng của phase 02.
 - Bug engine tương tác với fault log/coordinator (nợ 1 và 3) không nằm trong catalog này; xem `plans/261222-m3a-engine-ben/plan.md`.
+
+### Phase 03: xoá, range, overflow (E11..E13), đo local
+
+Workload `btree-engine` thêm xoá (20% mỗi khoá của batch, cộng xoá cả khoảng ở 1/12 commit), `range` với `limit` (so `BTreeMap::range` + `take(limit)` của MỘT trạng thái trong `[acked_d, issued_d]`; 1/4 là scan dài cả vũ trụ giữ vé qua nhiều commit), value lớn ~1% đuôi dài tới `MAX_VALUE` (chuỗi 1..33 page) và oracle `Corrupt` theo page gồm page overflow. Số đo local, 1000 seed `0..1000`, `--liveness-k 3`, số seed đỏ: E1 62, E2 35, E3 180, E4 997, E5 59, E6 151, E7 45, E8 291, E9 427, E10 794, E11 795, E12 867, E13 795, E14 20. Bản đúng: 3000 seed sạch (`--liveness-k 3`), 300 seed `--faults off` sạch (1000 seed: `heal_max` 346 ms <= `HEAL_BASE` 350 ms).
+- E9 tăng 17 -> 427/1000: scan dài giữ vé qua nhiều commit (buggify chèn 300 us giữa hai leaf) là đường lộ chính mới.
+- E11, E13 bị bắt bởi mọi `range`/`scan` chạm ranh giới split/leaf (p đo ~0,8, ước ~10^-1). E12 p đo 0,87 so với ước ~10^-3 (lệch > 10x, không sửa vì ước là cận dưới thô). Triệu chứng đầu tiên thường là `Corrupt{page}` của getter/scan giữ vé root cũ (seed 0: `range: Corrupt{page 3}` không có sector hỏng trong sổ) nên không cần crash; cơ chế (chuỗi nhả ngay vào tập trống rồi bị cấp lại cho page cây của chính commit đó) là suy luận, chưa tách đo.
+- Chi phí tầng E (local, `-j 1`, 300 seed, máy dùng chung nên nhiễu; chạy xen kẽ bản cũ và bản mới 4 lần): ms/seed median trước 34-40, sau 45-54 (trung vị của các median: 38 -> 46, +20%). polls/seed 19037 -> 19406 (+2%), sim/seed 3,23 s không đổi. Nguồn tốn là CPU của chuỗi overflow, không phải số poll: ~958 page cây ghi/seed, thêm ~64 page overflow ghi/seed (~12 value lớn/seed) và ~1283 page overflow ĐỌC/seed (scan dài, `get` và `range` đọc lại chuỗi mỗi lần vì page overflow không vào cache; `retire_chain` khi đè/xoá). Mỗi page đọc tốn crc32c vô hướng từng byte của `vanta-io` trên 4 KiB cộng một bản sao `to_vec` trong `check_header`. Bản tắt value lớn (đo tạm, không giữ) bằng bản cũ trong nhiễu, nên phần tăng nằm ở value lớn.
+- Thời gian `open` theo số page sống (sim-time, không tính quiesce `ZOMBIE_MAX` 128 ms; test `open_time_grows_linearly_with_live_pages`, `crates/vanta-btree/tests/engine.rs`, chạy với `--nocapture`). Số page đọc ~ `live + file_pages` (mỗi page sống đọc một lần khi đi cây, header của mọi page trong file đọc một lần khi đặt sàn `seq`):
+
+  | cấu hình | page sống | page trong file | sim-time `open` |
+  |---|---|---|---|
+  | 30 khoá | 5 | 8 | 1,7 ms |
+  | 600 khoá | 83 | 88 | 13,7 ms |
+  | 6000 khoá | 824 | 830 | 124 ms |
+  | 200 khoá + 20 value 128 KiB | 691 | 694 | 104 ms |
+
+  Tuyến tính ~0,15 ms (sim) mỗi page sống, chủ yếu là độ trễ đọc tuần tự (không có đọc song song trong `open`); chuỗi overflow tính như page cây. Ngoại suy: 1 GiB engine (~262k page) ~ 40 s sim-time cho `open`. Đây là dữ liệu cho trade-off "đi cây lúc `open`" (ADR-0018, plan.md): xét lại khi ngân sách phục hồi của storage ngắn hơn mức đó.
+- Cổng 3a-2 chạy trên GitHub: lệnh ở `plans/261222-m3a-engine-ben/phase-03-cay-day-du.md`, mục "Lệnh cổng".
 
 ### Sửa lỗi bản đúng M2a do pause làm lộ (phase 01b)
 
