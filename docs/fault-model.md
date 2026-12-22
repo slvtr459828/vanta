@@ -32,7 +32,7 @@ Nguồn của cột Bug: ablation trong `bug-catalog.md` (nguyên nhân THẬT, 
 **M3a (kế hoạch, `plans/261222-m3a-engine-ben/`, phase 01):** latent sector error, misdirected write, đĩa đầy, **chỉ áp cho file có tiền tố `eng-`** (ADR-0012, ADR-0018). Ba dòng tương ứng ở bảng trên; tên `FaultKind`/tham số `FaultConfig` chốt ở phase 01, chưa có trong code. Phạm vi hẹp vì log và coordinator chưa chịu được chúng (nợ 1 và 3 của plan M3a). Mỗi fault có bug chứng minh ở catalog M3a (`bug-catalog.md`).
 
 **Hoãn (không hiện thực, không có chỗ trong `FaultConfig`)**: băng thông giới hạn (-> M3b); fault đĩa trên file log/coordinator (-> M3b, nợ 1 và 3).
-Pause process: **M3a phase 01b** (đổi từ "dời M3"); không có mutant riêng, bằng chứng là D12 đo dưới pause. Spec bên dưới.
+Pause process: **M3a phase 01b, đã hiện thực** (đổi từ "dời M3"); không có mutant riêng, bằng chứng là D12 đo dưới pause. Spec bên dưới.
 
 ## Hai loại fault, một công tắc
 
@@ -225,8 +225,12 @@ Máy/AZ tắt 200..2000 ms rồi bật lại: `restart_machine`, dựng lại wo
 
 **Xét lại ở M2 (đã làm, cổng ra M2a đạt 2026-12-13):** log replicate, coordinator và recovery theo epoch đã cho phép crash sequencer/proxy/resolver/log, crash máy và mất AZ (các mục M2a ở trên). Pause process **không làm ở M2a, dời M3** (spec bên dưới giữ nguyên). Mỗi fault mới vẫn cần một bug chứng minh.
 
-## Pause process: SPEC CHỐT, hiện thực ở M3a phase 01b
-Chưa có trong code (F10). M2a đóng không có pause (D12 chưa đo dưới pause, xem trade-off ở `plans/261208-m2a-log-replicate-recovery/plan.md`); M3a phase 01b hiện thực, bằng chứng là D12 đo dưới pause. Ngữ nghĩa:
+## Pause process: đã hiện thực (M3a phase 01b)
+`FaultKind::Pause`, `FaultConfig::{pause_every, pause_len_max}` (cuối struct, `Duration::ZERO` = tắt), `sim::pause_process`/`resume_process`
+(tường minh, luôn dùng được), `Driver` xếp lịch trên `Targets.processes` (bỏ qua process của máy 0, tự resume, `stop_scheduling` resume hết).
+Tắt = không rút RNG, không thêm task: digest giữ nguyên. Núm swarm là nhóm 18 `swarm::with_pause`, KHÔNG nằm trong `swarm()`: chỉ bật
+bằng `vsim run|repro --with-pause` (hoặc workload gọi nó) cho tới khi `SEED_EPOCH` tăng ở phase 04a. `kv-*` không có đích process cho
+`Driver` nên tự xếp lịch bằng `pauser` (`kv_harness.rs`): mỗi lần một process (cùng tập đích với crash), resume trước khi sang heal. Ngữ nghĩa:
 - **Đồng hồ vẫn chạy**: đồng hồ toàn cục và đồng hồ cục bộ của process (offset/trôi phase 03) tiếp tục; pause không dừng thời gian.
 - **Task không được poll**: mọi task của process bị loại khỏi hàng đợi sẵn sàng; wake trong lúc pause chỉ đặt cờ `queued`.
 - **Timer dồn lại, kích hoạt hàng loạt khi resume**: timer đến hạn trong lúc pause không bị bỏ, không bị dời; ngay khi resume

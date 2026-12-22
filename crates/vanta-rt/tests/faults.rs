@@ -1285,6 +1285,7 @@ fn every_fault_kind_fires_in_an_integrated_run() {
                 | FaultKind::Lse
                 | FaultKind::MisdirectedWrite
                 | FaultKind::DiskFull
+                | FaultKind::Pause
         ) {
             continue;
         }

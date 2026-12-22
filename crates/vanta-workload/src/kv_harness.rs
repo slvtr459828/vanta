@@ -309,6 +309,49 @@ impl<S: Scenario> Cluster<S> {
     }
 }
 
+impl<S: Scenario> Cluster<S> {
+    /// Một process sống do lịch pause chọn: cùng tập đích với `crash_one` (client, storage, coordinator, vai trò lõi của `CoreState`
+    /// hiện tại), chọn đều. Không có đích thì `None`.
+    fn pause_target(&self) -> Option<ProcessId> {
+        let f = &self.fleet;
+        let mut v: Vec<ProcessId> = (0..3).map(|i| f.coord_pid(i)).collect();
+        v.extend(&self.clients);
+        v.extend(f.storage_row().map(|r| r.pid));
+        if let Some(c) = f.probe().confirmed() {
+            for a in [
+                c.master, c.proxy, c.resolver, c.logs[0], c.logs[1], c.logs[2],
+            ] {
+                v.extend(f.pid_of(a));
+            }
+        }
+        v.retain(|p| process_alive(*p));
+        (!v.is_empty()).then(|| v[usize::try_from(below(v.len() as u64)).expect("small")])
+    }
+}
+
+/// Lịch pause (M3a phase 01b, `pause_every`/`pause_len_max`, tắt mặc định): như `crasher`, `Driver` không có đích process. Mỗi lần
+/// chỉ một process bị pause và luôn được resume trước khi trả về (nên không còn pause khi sang heal); process bị crash trong lúc
+/// pause thì resume là no-op.
+async fn pauser<S: Scenario>(c: Rc<Cluster<S>>, f: FaultConfig, end: Instant) {
+    let (every, max) = (f.pause_every.as_nanos(), f.pause_len_max.as_nanos());
+    if every == 0 || max == 0 {
+        return;
+    }
+    loop {
+        let gap = Duration::from_nanos(1 + below(2 * every));
+        if now() + gap >= end {
+            return;
+        }
+        sleep(gap).await;
+        if let Some(pid) = c.pause_target()
+            && sim::pause_process(pid).is_ok()
+        {
+            sleep(Duration::from_nanos(1 + below(max))).await;
+            let _ = sim::resume_process(pid);
+        }
+    }
+}
+
 /// Ba cặp đầu là proxy-log (cặp combo của `chaos`), rồi proxy-resolver, rồi storage-từng log, theo `CoreState` hiện tại.
 fn core_pairs(f: &Fleet) -> Vec<(MachineId, MachineId)> {
     let Some(c) = f.probe().confirmed() else {
@@ -820,6 +863,16 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         crasher(cc, faults, end).await;
         let _ = done2_tx.send(());
     });
+    // Chỉ spawn khi pause bật: tắt thì không thêm task nào (digest các workload hiện có không đổi).
+    let done3_rx = (ctx.faults.pause_every.as_nanos() > 0).then(|| {
+        let (tx, rx) = oneshot::channel();
+        let (cc, faults) = (Rc::clone(&c), ctx.faults);
+        let _ = spawn(async move {
+            pauser(cc, faults, end).await;
+            let _ = tx.send(());
+        });
+        rx
+    });
     let domains: Vec<_> = [Blast::Machine, Blast::Az, Blast::Cut]
         .into_iter()
         .map(|b| {
@@ -842,6 +895,9 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
     .await;
     let _ = done_rx.await;
     let _ = done2_rx.await;
+    if let Some(rx) = done3_rx {
+        let _ = rx.await;
+    }
     for rx in domains {
         let _ = rx.await;
     }

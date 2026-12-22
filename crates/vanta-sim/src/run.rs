@@ -15,6 +15,8 @@ pub struct Opts {
     pub faults: bool,
     /// Ablation: ép các loại fault này về 0 sau khi swarm rút cấu hình (`swarm::disable`). Rỗng = không đổi gì.
     pub disable: Vec<FaultKind>,
+    /// Bật nhóm swarm pause (`swarm::with_pause`, tắt mặc định) trước `disable`. Đổi lịch của seed nên `repro` phải cùng cờ.
+    pub pause: bool,
     /// Ghi trace sự kiện vào `SeedReport::trace`. Không đổi digest.
     pub trace: bool,
     /// `T = liveness_k * W::HEAL_BASE`.
@@ -32,6 +34,7 @@ impl Default for Opts {
         Opts {
             faults: true,
             disable: Vec::new(),
+            pause: false,
             trace: false,
             liveness_k: 10,
             preload_bytes: 0,
@@ -75,6 +78,9 @@ pub fn run_seed<W: Workload>(seed: u64, opts: &Opts) -> SeedReport {
         let mut f = plan.faults;
         if !W::DISK_FAULT_PREFIX.is_empty() {
             swarm::with_disk_faults(&mut f, seed, W::FAULT_WINDOW, W::DISK_FAULT_PREFIX);
+        }
+        if opts.pause {
+            swarm::with_pause(&mut f, seed, W::FAULT_WINDOW);
         }
         swarm::disable(&mut f, &opts.disable);
         f

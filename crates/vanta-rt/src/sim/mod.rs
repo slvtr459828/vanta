@@ -393,6 +393,21 @@ pub fn crash_process(pid: ProcessId) -> Result<(), Dead> {
     Ok(())
 }
 
+/// Pause process (đồng hồ vẫn chạy, task không được poll, timer dồn lại tới `resume_process`; I/O đang bay vẫn hoàn tất,
+/// socket giữ nguyên). Không làm gì nếu process không `Alive` hoặc đã pause. Đếm `FaultKind::Pause` mỗi lần pause thật.
+pub fn pause_process(pid: ProcessId) -> Result<(), Dead> {
+    if cur(|e| e.pause(pid))? {
+        cur(|e| faults::count(e, FaultKind::Pause));
+    }
+    Ok(())
+}
+
+/// Resume: timer đến hạn trong lúc pause nổ hết theo khoá `(hạn, nguồn, seq)`, rồi task chạy lại. Không làm gì nếu process
+/// không đang pause (kể cả đã bị kill).
+pub fn resume_process(pid: ProcessId) -> Result<(), Dead> {
+    cur(|e| e.resume(pid)).map(|_| ())
+}
+
 /// Mất điện một machine: mọi process của nó chết, I/O đang bay biến mất, mọi thứ chưa bền vững đi qua chính sách
 /// mất dữ liệu (`FaultConfig` khi `enabled`, ngược lại mất hết), socket biến mất IM LẶNG (peer không nhận reset).
 pub fn crash_machine(m: MachineId) -> Result<(), Dead> {

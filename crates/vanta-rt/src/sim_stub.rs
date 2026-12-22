@@ -25,6 +25,12 @@ pub fn spawn_process_on(_machine: MachineId) -> Result<ProcessId, Dead> {
 pub fn crash_process(_pid: ProcessId) -> Result<(), Dead> {
     needs_sim()
 }
+pub fn pause_process(_pid: ProcessId) -> Result<(), Dead> {
+    needs_sim()
+}
+pub fn resume_process(_pid: ProcessId) -> Result<(), Dead> {
+    needs_sim()
+}
 pub fn crash_machine(_m: MachineId) -> Result<(), Dead> {
     needs_sim()
 }
