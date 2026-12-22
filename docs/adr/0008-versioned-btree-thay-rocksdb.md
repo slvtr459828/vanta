@@ -16,3 +16,6 @@ Tự viết một versioned B+tree, lấy cảm hứng từ Redwood của FDB: p
 ## Phương án đã loại
 - RocksDB: lý do như phần bối cảnh, và nó không chạy được trong sim.
 - LSM tự viết: write amplification không cần thiết khi log tier đã hấp thụ độ trễ ghi.
+
+## Đính chính 2026-12-22
+MVCC lưu bền và snapshot chỉ đọc kéo dài: thay bằng ADR-0018 (cửa sổ MVCC trong RAM, đĩa một version). Các phần còn lại của quyết định (COW, checksum từng page, không WAL riêng, chạy trên `Disk`) giữ nguyên; prefix compression lùi, xem ADR-0018 mục "Xét lại khi M3b".

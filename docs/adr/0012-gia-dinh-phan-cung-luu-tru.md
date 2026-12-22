@@ -17,10 +17,14 @@
 ## Ngoài mô hình (sim không bắt được)
 - Firmware nói dối về FLUSH.
 - Bug riêng của từng filesystem.
-- Ghi lệch địa chỉ do controller (misdirected write; được mô hình hoá từ M3).
 - Lỗi bộ nhớ RAM.
+- Latent sector error, đĩa đầy và misdirected write trên mọi file ngoài file engine (log, coordinator): nợ 1 và 3 của plan M3a, dự kiến trả ở M3b.
+- Băng thông giới hạn (dời sang M3b).
 
-Những lỗi này được giảm thiểu bằng checksum end-to-end, so sánh chéo giữa các replica, scrub (M3), và Jepsen trên phần cứng thật (M5).
+Những lỗi này được giảm thiểu bằng checksum end-to-end, so sánh chéo giữa các replica, scrub (M3b), và Jepsen trên phần cứng thật (M5).
+
+## Đính chính 2026-12-22
+Latent sector error (`read` trả EIO), đĩa đầy (`NoSpace` đồng bộ) và misdirected write nay nằm **trong** mô hình, **chỉ cho file engine** (tiền tố `eng-`, ADR-0018); hợp đồng ở `docs/disk-contract.md`, mô hình ở `docs/fault-model.md`. Lý do giới hạn phạm vi: log và coordinator chưa chịu được các fault này (mất commit đã ack nếu lost write ở đuôi segment log; process chết lặp khi đĩa đầy), nên bật cho chúng chỉ sinh đỏ giả. Lỗi RAM và firmware nói dối vẫn ngoài mô hình.
 
 ## Trade-off
 - **Giá phải trả:**
