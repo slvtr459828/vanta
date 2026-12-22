@@ -50,6 +50,9 @@ const TAG_PROC: u64 = 8;
 const TAG_BACKEND: u64 = 9;
 #[cfg(vanta_sim)]
 const TAG_CLOCK: u64 = 10;
+/// Pause (`a` = process, `b` = 1) và resume (`b` = 0). Chỉ xuất hiện khi có pause: không đổi digest khi tắt.
+#[cfg(vanta_sim)]
+const TAG_PAUSE: u64 = 11;
 
 /// Lỗi trả về khi process gọi API runtime lúc không còn `Alive` (hoặc đích không `Alive`).
 /// Phase 03 (I/O, send) dùng cùng lỗi này qua `check_alive()` / `process_alive()`.
@@ -198,7 +201,7 @@ pub struct Stats {
     pub now: Instant,
 }
 
-/// Tên nhãn sự kiện trong trace (executor 1..=10, backend sim 16..=25).
+/// Tên nhãn sự kiện trong trace (executor 1..=11, backend sim 16..=25).
 pub fn tag_name(tag: u64) -> &'static str {
     match tag {
         TAG_RNG => "rng",
@@ -211,6 +214,7 @@ pub fn tag_name(tag: u64) -> &'static str {
         TAG_PROC => "process",
         9 => "backend",
         10 => "clock",
+        11 => "pause",
         16 => "topology",
         17 => "crash_machine",
         18 => "disk_submit",
@@ -313,6 +317,8 @@ struct Process {
     #[cfg_attr(not(vanta_sim), allow(dead_code, reason = "topology chỉ có ở sim"))]
     machine: MachineId,
     clock: Clock,
+    /// Đang bị pause (`Executor::pause`): task không được poll, wake chỉ đặt `queued`. Chỉ `Alive` mới pause được.
+    paused: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -326,6 +332,10 @@ struct State {
     ready: VecDeque<TaskId>,
     timers: BTreeMap<TimerKey, Timer>,
     timer_seq: u64,
+    /// Số process đang pause: 0 thì wake/spawn không phải tra process (đường nóng khi pause tắt).
+    paused: u32,
+    /// Timer `Sleep` đã đến hạn trong lúc process của nó pause, chờ nổ khi resume (khoá cũ, theo thứ tự khoá).
+    held: BTreeMap<TimerKey, (ProcessId, TaskId)>,
     processes: BTreeMap<ProcessId, Process>,
     next_pid: u32,
     now: Instant,
@@ -341,6 +351,10 @@ impl State {
     }
     fn alive(&self, pid: ProcessId) -> bool {
         self.proc_state(pid) == Some(ProcState::Alive)
+    }
+    /// Task `id` thuộc process đang pause (không được vào `ready`).
+    fn is_paused(&self, pid: ProcessId) -> bool {
+        self.paused > 0 && self.processes[&pid].paused
     }
     fn caller_alive(&self) -> bool {
         self.cur.is_none_or(|c| self.alive(c.pid))
@@ -386,6 +400,7 @@ impl Executor {
                 tasks: BTreeSet::new(),
                 machine: MachineId(0),
                 clock: Clock::default(),
+                paused: false,
             },
         );
         Executor {
@@ -398,6 +413,8 @@ impl Executor {
                 ready: VecDeque::new(),
                 timers: BTreeMap::new(),
                 timer_seq: 0,
+                paused: 0,
+                held: BTreeMap::new(),
                 processes,
                 next_pid: 1,
                 now: Instant::ZERO,
@@ -461,7 +478,9 @@ impl Executor {
             waker: raw::make_waker(exec_id, id),
             site: None,
         });
-        st.ready.push_back(id);
+        if !st.is_paused(pid) {
+            st.ready.push_back(id);
+        }
         st.processes
             .get_mut(&pid)
             .expect("process exists")
@@ -506,7 +525,10 @@ impl Executor {
         let Some(t) = st.slab.get_mut(id) else { return };
         if !t.queued {
             t.queued = true;
-            st.ready.push_back(id);
+            // Process đang pause: chỉ đặt cờ, `resume` mới đẩy vào `ready`.
+            if !(st.paused > 0 && st.processes[&t.process].paused) {
+                st.ready.push_back(id);
+            }
         }
     }
 
@@ -549,7 +571,11 @@ impl Executor {
     }
 
     fn cancel_timer(&self, key: TimerKey) {
-        self.st.borrow_mut().timers.remove(&key);
+        let mut st = self.st.borrow_mut();
+        st.timers.remove(&key);
+        if st.paused > 0 {
+            st.held.remove(&key);
+        }
     }
 
     // -- scheduling
@@ -644,6 +670,9 @@ impl Executor {
             let Some((key, target)) = fired else { break };
             match target {
                 Timer::Task(task) => {
+                    if self.hold_if_paused(key, task) {
+                        continue;
+                    }
                     self.event(TAG_TIMER, task.raw(), key.2);
                     self.wake_internal(task);
                 }
@@ -655,6 +684,96 @@ impl Executor {
             }
         }
         Ok(())
+    }
+
+    // -- pause (sim)
+
+    /// Timer `Sleep` đến hạn mà process của task đang pause: giữ lại theo khoá cũ, nổ khi `resume`. True = đã giữ.
+    #[cfg(vanta_sim)]
+    fn hold_if_paused(&self, key: TimerKey, task: TaskId) -> bool {
+        let mut st = self.st.borrow_mut();
+        if st.paused == 0 {
+            return false;
+        }
+        let Some(pid) = st.slab.get(task).map(|t| t.process) else {
+            return false;
+        };
+        if !st.processes[&pid].paused {
+            return false;
+        }
+        st.held.insert(key, (pid, task));
+        true
+    }
+
+    /// Pause process (đồng hồ vẫn chạy): task rời `ready` nhưng giữ cờ `queued`; wake chỉ đặt cờ; timer đến hạn dồn lại;
+    /// I/O đang bay vẫn hoàn tất; socket giữ nguyên. `Ok(false)` nếu process không `Alive` hoặc đã pause.
+    #[cfg(vanta_sim)]
+    pub(crate) fn pause(&self, pid: ProcessId) -> Result<bool, Dead> {
+        assert!(pid != ProcessId::ROOT, "ROOT process cannot be paused");
+        {
+            let mut st = self.st.borrow_mut();
+            st.gate()?;
+            let st = &mut *st;
+            let p = st.processes.get_mut(&pid).expect("unknown process");
+            if p.state != ProcState::Alive || p.paused {
+                return Ok(false);
+            }
+            p.paused = true;
+            st.paused += 1;
+            st.ready
+                .retain(|id| st.slab.get(*id).is_none_or(|t| t.process != pid));
+        }
+        self.event(TAG_PAUSE, u64::from(pid.0), 1);
+        Ok(true)
+    }
+
+    /// Resume: nổ hết timer dồn lại theo khoá `(hạn, nguồn, seq)`, rồi mọi task đang `queued` vào `ready` (task do timer
+    /// đánh thức trước, còn lại theo `TaskId` tăng dần). `Ok(false)` nếu process không đang pause (kể cả đã bị kill).
+    #[cfg(vanta_sim)]
+    pub(crate) fn resume(&self, pid: ProcessId) -> Result<bool, Dead> {
+        let due: Vec<(TimerKey, TaskId)> = {
+            let mut st = self.st.borrow_mut();
+            st.gate()?;
+            if !st.processes.get(&pid).is_some_and(|p| p.paused) {
+                return Ok(false);
+            }
+            let keys: Vec<TimerKey> = st
+                .held
+                .iter()
+                .filter(|(_, (p, _))| *p == pid)
+                .map(|(k, _)| *k)
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| st.held.remove(&k).map(|(_, t)| (k, t)))
+                .collect()
+        };
+        self.event(TAG_PAUSE, u64::from(pid.0), 0);
+        let mut order = Vec::with_capacity(due.len());
+        for (key, task) in due {
+            self.event(TAG_TIMER, task.raw(), key.2);
+            self.wake_internal(task); // vẫn pause: chỉ đặt `queued`
+            if !order.contains(&task) {
+                order.push(task);
+            }
+        }
+        let mut st = self.st.borrow_mut();
+        let st = &mut *st;
+        let p = st.processes.get_mut(&pid).expect("checked");
+        p.paused = false;
+        st.paused -= 1;
+        let rest: Vec<TaskId> = p
+            .tasks
+            .iter()
+            .copied()
+            .filter(|id| !order.contains(id) && st.slab.get(*id).is_some_and(|t| t.queued))
+            .collect();
+        order.extend(rest);
+        for id in order {
+            if st.slab.get(id).is_some_and(|t| t.queued) {
+                st.ready.push_back(id);
+            }
+        }
+        Ok(true)
     }
 
     // -- hook cho backend sim (crate::sim)
@@ -752,6 +871,7 @@ impl Executor {
                     tasks: BTreeSet::new(),
                     machine,
                     clock: Clock::default(),
+                    paused: false,
                 },
             );
             pid
@@ -789,7 +909,14 @@ impl Executor {
                 return Ok(());
             }
             p.state = ProcState::Dying;
-            (std::mem::take(&mut p.tasks), running, p.incarnation)
+            let tasks = std::mem::take(&mut p.tasks);
+            let incarnation = p.incarnation;
+            if std::mem::take(&mut p.paused) {
+                // Kill một process đang pause là hợp lệ: bỏ trạng thái pause và timer dồn lại của nó.
+                st.paused -= 1;
+                st.held.retain(|_, (owner, _)| *owner != pid);
+            }
+            (tasks, running, incarnation)
         };
         self.event(TAG_KILL, u64::from(pid.0), u64::from(incarnation));
         for id in &ids {
@@ -880,6 +1007,7 @@ impl Executor {
         }
         let mut st = self.st.borrow_mut();
         st.timers.clear();
+        st.held.clear();
         for p in st.processes.values_mut() {
             p.state = ProcState::Dead;
         }
@@ -944,7 +1072,7 @@ impl Runtime {
         let st = self.exec.st.borrow();
         Stats {
             live_tasks: st.slab.live,
-            pending_timers: st.timers.len(),
+            pending_timers: st.timers.len() + st.held.len(),
             polls: st.polls,
             rejected_calls: st.rejected,
             now: st.now,

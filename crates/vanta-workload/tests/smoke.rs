@@ -123,6 +123,7 @@ fn every_fault_kind_is_reachable_through_swarm() {
                 | FaultKind::Lse
                 | FaultKind::MisdirectedWrite
                 | FaultKind::DiskFull
+                | FaultKind::Pause
         ) {
             continue;
         }

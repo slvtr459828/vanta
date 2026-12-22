@@ -100,6 +100,12 @@ pub struct FaultConfig {
     /// Chu kỳ trung bình `Driver` làm một máy hết chỗ cho file trong phạm vi, và thời gian nó kéo dài (rồi trả lại vô hạn).
     pub disk_full_every: Duration,
     pub disk_full_len: Duration,
+
+    // ---- pause process (M3a phase 01b, thêm ở CUỐI: không đổi digest khi tắt)
+    /// Chu kỳ trung bình `Driver` pause một process trong `Targets.processes` (máy 0 không bao giờ là đích), và thời gian
+    /// pause tối đa (đều trong `[1 ns, pause_len_max]`, rồi `Driver` tự resume). `Duration::ZERO` ở một trong hai = tắt.
+    pub pause_every: Duration,
+    pub pause_len_max: Duration,
 }
 
 impl FaultConfig {
@@ -133,6 +139,8 @@ impl FaultConfig {
             misdirect_ppm: 0,
             disk_full_every: Duration::ZERO,
             disk_full_len: Duration::ZERO,
+            pause_every: Duration::ZERO,
+            pause_len_max: Duration::ZERO,
         }
     }
 
@@ -194,7 +202,7 @@ pub struct DiskFullSpan {
 
 // ---------------------------------------------------------------- bộ đếm
 
-pub const FAULT_KINDS: usize = 21;
+pub const FAULT_KINDS: usize = 22;
 
 /// Loại sự kiện fault, để đếm coverage. Một dòng của bảng M0 trong `docs/fault-model.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +245,8 @@ pub enum FaultKind {
     MisdirectedWrite,
     /// Đĩa của một máy hết chỗ cho file trong phạm vi (đầu mỗi khoảng đầy).
     DiskFull,
+    /// Một process bị pause (đồng hồ chạy, task không được poll; xem `docs/fault-model.md`).
+    Pause,
 }
 
 impl FaultKind {
@@ -262,6 +272,7 @@ impl FaultKind {
         FaultKind::Lse,
         FaultKind::MisdirectedWrite,
         FaultKind::DiskFull,
+        FaultKind::Pause,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -286,6 +297,7 @@ impl FaultKind {
             FaultKind::Lse => "lse",
             FaultKind::MisdirectedWrite => "misdirected_write",
             FaultKind::DiskFull => "disk_full",
+            FaultKind::Pause => "pause",
         }
     }
 }

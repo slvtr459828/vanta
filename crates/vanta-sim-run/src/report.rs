@@ -256,7 +256,7 @@ pub fn print_run(
     for k in FaultKind::ALL {
         let (h, s) = (a.kind_hits[k as usize], a.kind_seeds[k as usize]);
         // Mất AZ và partition AZ chỉ có ở workload kv (topology AZ1-3): smoke/durablelog luôn 0 hit. Cổng ci.sh của kv tự kiểm hai loại này.
-        // Fault đĩa M3a (`lse`, `misdirected_write`, `disk_full`) chỉ có ở workload bật `disk_fault_prefix`: chưa workload nào.
+        // Fault đĩa M3a (`lse`, `misdirected_write`, `disk_full`) chỉ có ở workload bật `disk_fault_prefix`: chưa workload nào. `pause`: núm swarm tắt mặc định (`--with-pause`).
         let off_by_default = matches!(
             k,
             FaultKind::AzLoss
@@ -264,6 +264,7 @@ pub fn print_run(
                 | FaultKind::Lse
                 | FaultKind::MisdirectedWrite
                 | FaultKind::DiskFull
+                | FaultKind::Pause
         );
         let bad = !off_by_default && gate.min_fault_hits.is_some_and(|m| h < m);
         cov_ok &= !bad;

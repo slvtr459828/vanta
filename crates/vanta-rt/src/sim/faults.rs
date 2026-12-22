@@ -12,9 +12,11 @@ use vanta_io::MachineId;
 
 use super::store::{Disk, FileId};
 
-use super::{crash_machine, crash_process, heal, link_between, partition};
+use super::{
+    crash_machine, crash_process, heal, link_between, partition, pause_process, resume_process,
+};
 use crate::Stream;
-use crate::exec::{Dead, Executor, cur, process_alive, sleep, with_rng};
+use crate::exec::{Dead, Executor, ProcessId, cur, process_alive, sleep, with_rng};
 use crate::simtypes::{
     Cut, DiskFullSpan, Domain, FaultConfig, FaultEvent, FaultKind, PPM, Targets,
 };
@@ -336,6 +338,8 @@ enum Src {
     Partition,
     DiskFull,
     DiskFullEnd,
+    Pause,
+    Resume,
 }
 
 /// Xếp lịch crash/partition/heal theo thời gian ảo, rút từ `Stream::Fault` (chỉ driver rút ở đó). Chạy trong
@@ -350,6 +354,9 @@ pub struct Driver {
     heals: Vec<(Instant, MachineId, MachineId)>,
     /// Các máy đang hết chỗ và lúc hết đầy.
     fulls: Vec<(Instant, MachineId)>,
+    pause: Option<Instant>,
+    /// Các process đang pause và lúc resume.
+    resumes: Vec<(Instant, ProcessId)>,
 }
 
 fn now_global() -> Instant {
@@ -372,6 +379,14 @@ fn schedule_full(f: &FaultConfig) -> Option<Instant> {
     schedule(f, f.disk_full_every)
 }
 
+/// Lịch pause: cần cả chu kỳ và độ dài tối đa khác 0.
+fn schedule_pause(f: &FaultConfig) -> Option<Instant> {
+    if f.pause_len_max.as_nanos() == 0 {
+        return None;
+    }
+    schedule(f, f.pause_every)
+}
+
 fn pick<T: Copy>(v: &[T]) -> Option<T> {
     if v.is_empty() {
         return None;
@@ -391,8 +406,10 @@ impl Driver {
             crash_p: schedule(&f, f.crash_process_every),
             part: schedule(&f, f.partition_every),
             full: schedule_full(&f),
+            pause: schedule_pause(&f),
             heals: Vec::new(),
             fulls: Vec::new(),
+            resumes: Vec::new(),
             f,
             t,
         }
@@ -405,9 +422,13 @@ impl Driver {
         self.crash_p = None;
         self.part = None;
         self.full = None;
+        self.pause = None;
         self.f.enabled = false;
         for (_, m) in self.fulls.drain(..) {
             disk_full_end(m); // giai đoạn lỗi đã kết thúc: đĩa có chỗ lại ngay
+        }
+        for (_, p) in self.resumes.drain(..) {
+            let _ = resume_process(p); // như trên: không process nào còn pause sau giai đoạn lỗi
         }
     }
 
@@ -423,11 +444,17 @@ impl Driver {
         {
             best = Some((Src::DiskFullEnd, t));
         }
+        if let Some(t) = self.resumes.iter().map(|x| x.0).min()
+            && best.is_none_or(|(_, b)| t < b)
+        {
+            best = Some((Src::Resume, t));
+        }
         for (s, t) in [
             (Src::CrashMachine, self.crash_m),
             (Src::CrashProcess, self.crash_p),
             (Src::Partition, self.part),
             (Src::DiskFull, self.full),
+            (Src::Pause, self.pause),
         ] {
             if let Some(t) = t
                 && best.is_none_or(|(_, b)| t < b)
@@ -479,6 +506,35 @@ impl Driver {
                     .expect("earliest() saw a disk-full end");
                 disk_full_end(self.fulls.remove(i).1);
                 Ok(None) // `Driver` tự phục hồi: harness không có gì để làm
+            }
+            Src::Resume => {
+                let i = self
+                    .resumes
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, x)| x.0)
+                    .map(|(i, _)| i)
+                    .expect("earliest() saw a resume");
+                resume_process(self.resumes.remove(i).1)?;
+                Ok(None) // `Driver` tự resume: harness không có gì để làm
+            }
+            Src::Pause => {
+                self.pause = schedule_pause(&self.f);
+                let Some(p) = pick(&self.t.processes) else {
+                    return Ok(None);
+                };
+                // Máy 0 (harness) không bao giờ là đích; process đang pause hay không `Alive` thì bỏ qua.
+                if !process_alive(p)
+                    || cur(|e| e.process_machine(p)) == MachineId(0)
+                    || self.resumes.iter().any(|x| x.1 == p)
+                {
+                    return Ok(None);
+                }
+                let len = 1 + with_rng(Stream::Fault, |r| r.below(self.f.pause_len_max.as_nanos()));
+                pause_process(p)?;
+                self.resumes
+                    .push((now_global() + Duration::from_nanos(len), p));
+                Ok(None)
             }
             Src::DiskFull => {
                 self.full = schedule_full(&self.f);
