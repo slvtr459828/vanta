@@ -30,6 +30,14 @@ thì không có chuỗi connect lỗi (slim không bật); không crash thì kh�
 Ablation (xem bảng chung ở mục "Ablation" cuối file): B6 chủ yếu do `latency_tail`/`conn_drop` (request cũ bị kẹt rồi áp lại), partition/crash chỉ phụ;
 B7 do partition (bỏ partition 564 -> 28); B8 do mọi cái chết im lặng (machine crash, hoặc process crash khi không còn kết nối peer mở); B9 do mọi nguyên nhân failover.
 
+Đo phase 02 (local, 1000 seed `0..1000`, fault bật, bản đúng sạch 2000/2000 và 300/300 fault tắt; lệnh `vsim run --workload btree-engine-eN --seeds 0..1000`):
+số seed đỏ ở cột "Số đo". Cột p ước ở trên là cận dưới thô và lệch hơn 10x so với số đo (E2, E3, E4 cao hơn nhiều, nhờ chế độ khoảng khoá nhỏ làm page dùng lại dày và crash nhắm giữa
+commit); không sửa vì vẫn là cận dưới. Không mutant nào cần chế độ làm dày riêng ngoài hai chế độ có sẵn của workload (khoá dài, khoảng khoá nhỏ). Ablation (cùng 1000 seed, `--disable-fault KIND`):
+E1 `bit_flip` 0/1000, E2 `misdirected_write` 0/1000, E6 `lse` 0/1000, E7 `disk_full` 0/1000, E8 `sync_error` 0/1000 (mỗi mutant cần đúng fault của nó); E14 `zombie_write` còn 17/1000
+(process crash luôn có zombie write ở độ trễ 0, nên E14 không chỉ phụ thuộc `zombie_ppm`); E5 `torn_write` còn 147/1000 (mất tập con `SubsetLoss` đủ để lộ). Một số mutant lộ qua triệu chứng
+thứ cấp (vd E5/E7/E8/E14 bị bắt bởi `Corrupt` không có sector hỏng trong sổ hoặc quét sai nội dung, không phải ở chính chỗ gài). Oracle nới đúng một chỗ so với "theo sector": `Corrupt` ở `open` hợp lệ khi
+sổ có sector hỏng bất kỳ (meta mới hơn hỏng thì rơi về meta cũ mà page cây cũ đã bị COW dùng lại, E-7).
+
 Ghi chú:
 - B9 theo nghĩa đen "backup trả đọc cũ" không xảy ra khi sao chép đồng bộ chặt; bản B9 ở đây là đọc bẩn rồi đọc cũ, bị bắt bởi bất kỳ nguyên nhân failover nào (partition, tail, crash, conn_drop), không riêng partition một chiều.
 - Chỉ C2 đòi đúng một tổ hợp fault; B6..B9 có nhiều fault thay thế được cho nhau (tail latency 25-38 ms hoạt động như partition với kết nối có thứ tự). Dấu hiệu đặc trưng cho partition là chuỗi `connect` lỗi liên tiếp, nên C2 dùng `SUSPECT`=3 (=2 để tail latency kích hoạt bug: đã thử, partition tắt vẫn bị bắt).
@@ -531,7 +539,7 @@ topology M2a (3 log, recovery, fault mới) làm đổi lịch; không bug nào 
 Bản đúng `coord-register` và `log-server`, 10^5 seed (10 shard × 10^4, fault bật, `--min-crash-sites 10`, run 49131366434): sạch 100000/100000 cả hai. `log-server`: kẹt hợp lệ (`stuck`, đếm theo lần chuyển gen) 703/10^5 seed
 (≤ 0,70%), `susp_seed` 9007 (~9%, như phase 02).
 
-## M3a (dự kiến; chưa gài, chưa đo)
+## M3a (E1..E10, E14 đã gài và đo ở phase 02; còn lại dự kiến)
 
 Danh sách bug gài ở M3a (engine bền `vanta-btree` và storage trên engine), chưa gài, chưa đo; cột số đo điền khi gài. Nguồn:
 `plans/261222-m3a-engine-ben/phase-00-adr-hop-dong.md`; hợp đồng: ADR-0018, `docs/disk-contract.md` (fault đĩa của file `eng-`).
@@ -546,17 +554,17 @@ cột này nếu lệch > 10x. Bug có p ước < 10^-4 ghi kèm **chế độ w
 
 | Bug | Lệch khỏi bản đúng | Điều kiện lộ | Lớp phòng thủ che | p ước (thô) | Chế độ làm dày (nếu p < 10^-4) | Phase | Số đo |
 |---|---|---|---|---|---|---|---|
-| E1 | bỏ kiểm crc khi đọc page | bit flip / xé page rồi đọc | crc | ~10^-2 | không cần | 02 | chưa đo |
-| E2 | bỏ `page_no` khỏi phép kiểm tự nhận dạng | misdirect đáp xuống offset của một page sống **căn theo page**, rồi page nạn nhân được đọc | `page_no` (crc không bắt được: page lạc vẫn có crc đúng) | ~10^-4 (misdirect ~10^-3/seed x trúng page sống ~10^-1) | misdirect căn page, đích chọn trong tập page sống; cây đủ lớn để phần lớn page là sống | 02 | chưa đo |
-| E3 | cha không kiểm `write_gen` của con | lost write ở page **được dùng lại**: page mới không đáp xuống, page cũ (tự nhất quán, `page_no` đúng) bị đọc như mới | `write_gen` ở con trỏ cha | ~10^-5 (lost write ~10^-3/seed x trúng page vừa dùng lại ~10^-2) | chế độ reuse cao: cây nhỏ, tần suất commit cao, ít vé giữ root cũ, nhả page sớm nhất có thể; misdirect nhắm page vừa được cấp lại | 02 | chưa đo |
-| E4 | nhả page cũ trước khi meta bền (vd để lấy chỗ khi đĩa đầy) | `NoSpace` hoặc crash giữa commit, rồi `open` lùi meta cũ trỏ vào page đã bị ghi đè | thứ tự commit (E-6, E-7) | ~10^-3 (crash giữa commit ~10^-2 x page cũ bị dùng lại ngay ~10^-1) | đĩa sát đầy để ép tái dùng sớm | 02 | chưa đo |
-| E5 | ghi meta trước `sync` dữ liệu | crash máy giữa hai write, sống meta mới mất page dữ liệu (`SubsetLoss`) | `sync` giữa dữ liệu và meta | ~10^-3 | không cần | 02 | chưa đo |
-| E6 | nuốt lỗi I/O khi đọc (EIO coi là page rỗng) | LSE trên page sống rồi đọc | `Corrupt` khi `read` lỗi | ~10^-3 | không cần | 02 | chưa đo |
-| E7 | `NoSpace` giữa commit coi là xong | đĩa đầy giữa chuỗi write COW | chờ mọi write, trả lỗi, không nâng meta | ~10^-3 | đĩa sát đầy | 02 | chưa đo |
-| E8 | retry `sync` lỗi thay vì `crash_self` | `sync` lỗi **và** sim mô hình mất page bẩn sau `sync` lỗi (hiện có: `Disk::discard`, fsyncgate B5). **Điều kiện gài:** nếu sim không mô hình mất page bẩn sau `sync` lỗi thì bỏ E8 khỏi catalog và ghi lý do ở đây | `sync` lỗi = lỗi chết | ~10^-3 (`sync_error_ppm` 5 000–150 000 mỗi `sync`, nhiều `sync` mỗi commit) | không cần | 02 | chưa đo |
-| E9 | dùng lại page khi vé đọc còn giữ root cũ | đọc chạy dở xuyên một commit, commit nhả page rồi cấp lại cho commit kế | vé đọc có `Drop`, E-7 | ~10^-3 | nhiều đọc dài chồng commit | 02 | chưa đo |
-| E10 | `open` chọn meta theo slot (vd luôn slot 0) thay vì theo `seq` | crash sau vài commit rồi `open`; slot lẻ mới hơn | chọn theo `seq` (E-5) | ~10^-1 | không cần | 02 | chưa đo |
-| E14 | `open` bỏ quiesce | process crash có zombie write đang bay (`zombie_ppm`, `zombie_delay_max`) rồi `open` lại ngay, write cũ đáp xuống đè page hoặc meta của incarnation mới | quiesce `ZOMBIE_MAX` (E-4) | ~10^-4 (crash process ~10^-1/seed x zombie hoãn ~0.5 x write đang bay ~10^-1 x đáp sau `open` đọc ~10^-1) | crash process dày quanh commit; `zombie_delay_max` cao; restart ngay sau crash | 02 | chưa đo |
+| E1 | bỏ kiểm crc khi đọc page | bit flip / xé page rồi đọc | crc | ~10^-2 | không cần | 02 | 60/1000 (6.0%), `btree-engine-e1`, safety |
+| E2 | bỏ `page_no` khỏi phép kiểm tự nhận dạng | misdirect đáp xuống offset của một page sống **căn theo page**, rồi page nạn nhân được đọc | `page_no` (crc không bắt được: page lạc vẫn có crc đúng) | ~10^-4 (misdirect ~10^-3/seed x trúng page sống ~10^-1) | misdirect căn page, đích chọn trong tập page sống; cây đủ lớn để phần lớn page là sống | 02 | 56/1000 (5.6%), `btree-engine-e2`, safety |
+| E3 | cha không kiểm `write_gen` của con | lost write ở page **được dùng lại**: page mới không đáp xuống, page cũ (tự nhất quán, `page_no` đúng) bị đọc như mới | `write_gen` ở con trỏ cha | ~10^-5 (lost write ~10^-3/seed x trúng page vừa dùng lại ~10^-2) | chế độ reuse cao: cây nhỏ, tần suất commit cao, ít vé giữ root cũ, nhả page sớm nhất có thể; misdirect nhắm page vừa được cấp lại | 02 | 283/1000 (28.3%), `btree-engine-e3`, safety |
+| E4 | nhả page cũ trước khi meta bền (vd để lấy chỗ khi đĩa đầy) | `NoSpace` hoặc crash giữa commit, rồi `open` lùi meta cũ trỏ vào page đã bị ghi đè | thứ tự commit (E-6, E-7) | ~10^-3 (crash giữa commit ~10^-2 x page cũ bị dùng lại ngay ~10^-1) | đĩa sát đầy để ép tái dùng sớm | 02 | 996/1000 (99.6%), `btree-engine-e4`, safety |
+| E5 | ghi meta trước `sync` dữ liệu | crash máy giữa hai write, sống meta mới mất page dữ liệu (`SubsetLoss`) | `sync` giữa dữ liệu và meta | ~10^-3 | không cần | 02 | 66/1000 (6.6%), `btree-engine-e5`, safety |
+| E6 | nuốt lỗi I/O khi đọc (EIO coi là page rỗng) | LSE trên page sống rồi đọc | `Corrupt` khi `read` lỗi | ~10^-3 | không cần | 02 | 182/1000 (18.2%), `btree-engine-e6`, safety |
+| E7 | `NoSpace` giữa commit coi là xong | đĩa đầy giữa chuỗi write COW | chờ mọi write, trả lỗi, không nâng meta | ~10^-3 | đĩa sát đầy | 02 | 34/1000 (3.4%), `btree-engine-e7`, safety |
+| E8 | retry `sync` lỗi thay vì `crash_self` | `sync` lỗi **và** sim mô hình mất page bẩn sau `sync` lỗi (hiện có: `Disk::discard`, fsyncgate B5). **Điều kiện gài:** nếu sim không mô hình mất page bẩn sau `sync` lỗi thì bỏ E8 khỏi catalog và ghi lý do ở đây | `sync` lỗi = lỗi chết | ~10^-3 (`sync_error_ppm` 5 000–150 000 mỗi `sync`, nhiều `sync` mỗi commit) | không cần | 02 | 292/1000 (29.2%), `btree-engine-e8`, safety |
+| E9 | dùng lại page khi vé đọc còn giữ root cũ | đọc chạy dở xuyên một commit, commit nhả page rồi cấp lại cho commit kế | vé đọc có `Drop`, E-7 | ~10^-3 | nhiều đọc dài chồng commit | 02 | 22/1000 (2.2%), `btree-engine-e9`, safety |
+| E10 | `open` chọn meta theo slot (vd luôn slot 0) thay vì theo `seq` | crash sau vài commit rồi `open`; slot lẻ mới hơn | chọn theo `seq` (E-5) | ~10^-1 | không cần | 02 | 884/1000 (88.4%), `btree-engine-e10`, safety |
+| E14 | `open` bỏ quiesce | process crash có zombie write đang bay (`zombie_ppm`, `zombie_delay_max`) rồi `open` lại ngay, write cũ đáp xuống đè page hoặc meta của incarnation mới | quiesce `ZOMBIE_MAX` (E-4) | ~10^-4 (crash process ~10^-1/seed x zombie hoãn ~0.5 x write đang bay ~10^-1 x đáp sau `open` đọc ~10^-1) | crash process dày quanh commit; `zombie_delay_max` cao; restart ngay sau crash | 02 | 31/1000 (3.1%), `btree-engine-e14`, safety |
 | E11 | split làm mất cell biên | split tại cell cuối/đầu của page | thuật toán split | ~10^-1 | không cần | 03 | chưa đo |
 | E12 | nhả chuỗi overflow khi value cũ còn sống ở root đã bền | ghi đè value overflow rồi crash trước meta bền, hoặc đọc qua vé giữ root cũ | E-7 áp cho overflow | ~10^-3 | value overflow xuất hiện đều trong workload | 03 | chưa đo |
 | E13 | range scan bỏ key đầu của leaf kế | scan qua ranh giới leaf | thuật toán scan | ~10^-1 | không cần | 03 | chưa đo |
