@@ -48,6 +48,7 @@ version = "0.0.0"
 name = "vanta-kv"
 version = "0.0.0"
 dependencies = [
+ "vanta-btree",
  "vanta-io",
  "vanta-rt",
 ]

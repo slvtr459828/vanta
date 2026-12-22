@@ -1,0 +1,182 @@
+//! Flush của storage xuống engine, `open` và xử lý `Corrupt` (M3a phase 04a, ADR-0018).
+//!
+//! - **`D'`** là version của batch lớn nhất đã áp mà `<= applied - WINDOW` (chung hằng với resolver), không phải số `applied - WINDOW`:
+//!   `D'` luôn là version của một batch có thật. Bất biến `D <= applied - WINDOW` làm `TooOld` của storage luôn hợp lệ theo witness (d).
+//! - **Batch tại `D'`** là trạng thái xác định của log tại `D'` (ADR-0018 E-5b: `D` không định danh nội dung, nên sau `open` lùi engine
+//!   có thể thấy một `D'` đã từng commit với nội dung khác; storage an toàn vì nội dung tại `D'` do log quyết): giá trị cuối `<= D'`
+//!   của mọi key có entry RAM trong `(D, D']`, cộng tombstone triển khai từ các range-tombstone `<= D'`, RAM đè lên tombstone triển
+//!   khai (key bị xoá rồi `Set` lại). Triển khai đọc engine ở root `D` (không commit nào chạy chồng) và chỉ range-tombstone `<= D'`;
+//!   hai thứ này không đổi trong lúc flush, còn RAM `<= D'` cũng không đổi (`apply` chỉ thêm version `> applied`).
+//! - **Chia commit** theo version, không theo số key: một batch tại `D'` phải là trạng thái trọn vẹn của log tại `D'` (mọi commit nhãn `d`
+//!   đều là một `D` thật; một commit dở nhãn `D'` hay nhãn cũ đều cho phép đọc sai sau crash). Nên khi các range-tombstone triển khai
+//!   được đã quá `DEPLOY_CAP` key thì dừng trước range-tombstone có version lớn hơn kế tiếp và đặt `D'` ngay dưới nó; phần còn lại để lượt flush
+//!   sau. Một range-tombstone đơn lẻ phủ hơn `DEPLOY_CAP` key vẫn triển khai trong MỘT commit (bao bởi số key trong engine).
+//! - **Thứ tự**: chỉ SAU `Ok` của `engine.commit` mới đặt `D = D'` và dọn RAM `<= D'`. `NoSpace` giữ `D` và RAM, nhịp sau thử lại.
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::rc::Rc;
+
+use vanta_btree::{Engine, EngineError, OK};
+use vanta_rt::{Duration, crash_self, disk, sleep};
+
+use super::{Backing, PATH, PULL_RETRY, Store};
+use crate::resolver::WINDOW;
+use crate::types::{Key, KeyRange, Value, Version, key_after};
+
+/// Nhịp flush (giả lập).
+const FLUSH_EVERY: Duration = Duration::from_secs(1);
+/// Số key triển khai tối thiểu để một commit dừng nhận thêm range-tombstone (xem đầu file).
+pub(super) const DEPLOY_CAP: usize = 4096;
+/// Số dòng mỗi lần `engine.range` khi triển khai một range-tombstone.
+const DEPLOY_CHUNK: usize = 1024;
+
+/// Kết quả một lượt `flush_once` (chỗ đếm của bộ đếm độ phủ).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Flushed {
+    /// Không có batch nào đủ già để xuống engine.
+    Idle,
+    /// Đã commit `D = d`, `deployed` tombstone triển khai từ range-tombstone.
+    Committed { d: Version, deployed: usize },
+    /// Đĩa đầy: `D` và RAM giữ nguyên.
+    NoSpace,
+}
+
+impl<B: Backing> Store<B> {
+    /// `D'` hợp lệ lớn nhất, nếu có batch nào `> D` đủ già.
+    fn flush_target(&self) -> Option<Version> {
+        let limit = self.applied.get().saturating_sub(WINDOW);
+        self.batches
+            .borrow()
+            .iter()
+            .rev()
+            .find(|v| **v <= limit)
+            .copied()
+    }
+
+    /// Triển khai `r` thành tombstone cho mọi key của engine trong `r` (root hiện tại = root đã bền).
+    async fn deploy(
+        &self,
+        r: &KeyRange,
+        tombs: &mut BTreeMap<Key, Option<Value>>,
+    ) -> Result<(), EngineError> {
+        let mut cursor = r.begin.clone();
+        while cursor < r.end {
+            let rows = self
+                .engine
+                .range(&KeyRange::new(cursor.clone(), r.end.clone()), DEPLOY_CHUNK)
+                .await?;
+            let Some((last, _)) = rows.last().filter(|_| rows.len() == DEPLOY_CHUNK) else {
+                tombs.extend(rows.into_iter().map(|(k, _)| (k, None)));
+                return Ok(());
+            };
+            cursor = key_after(last);
+            tombs.extend(rows.into_iter().map(|(k, _)| (k, None)));
+        }
+        Ok(())
+    }
+
+    /// Một commit xuống engine. `Err` là lỗi không sống chung được (`Corrupt`, `Io`): người gọi gọi `fatal`.
+    pub(crate) async fn flush_once(&self) -> Result<Flushed, EngineError> {
+        let Some(target) = self.flush_target() else {
+            return Ok(Flushed::Idle);
+        };
+        let rts: Vec<(Version, KeyRange)> = self
+            .rtombs
+            .borrow()
+            .iter()
+            .take_while(|(t, _)| *t <= target)
+            .cloned()
+            .collect();
+        let mut tombs: BTreeMap<Key, Option<Value>> = BTreeMap::new();
+        let mut stop = target;
+        for (i, (t, r)) in rts.iter().enumerate() {
+            self.deploy(r, &mut tombs).await?;
+            if tombs.len() >= DEPLOY_CAP
+                && let Some((next, _)) = rts.get(i + 1).filter(|(n, _)| n > t)
+            {
+                // `t` là version của một batch, nên luôn có batch `<= next - 1` không nhỏ hơn `t`.
+                stop = self
+                    .batches
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|v| **v < *next)
+                    .copied()
+                    .expect("batch của range-tombstone");
+                break;
+            }
+        }
+        let deployed = tombs.len();
+        let batch: Vec<(Key, Option<Value>)> = {
+            let data = self.data.borrow();
+            for (k, vs) in data.iter() {
+                let i = vs.partition_point(|e| e.0 <= stop);
+                if let Some(e) = vs[..i].last() {
+                    tombs.insert(k.clone(), e.1.clone());
+                }
+            }
+            tombs.into_iter().collect()
+        };
+        match self.engine.commit(&batch, stop).await {
+            Ok(()) => {
+                self.settle(stop);
+                Ok(Flushed::Committed { d: stop, deployed })
+            }
+            Err(EngineError::NoSpace) => Ok(Flushed::NoSpace),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Sau `Ok` của `commit(.., d)`: đặt `D = d`, dọn RAM `<= d`. Đồng bộ.
+    ///
+    /// Không cần hoãn dọn vì vé đọc: một đọc đang chạy dở khi flush chen vào đã giữ điểm bền cũ và sẽ làm lại hoặc `TooOld` (xem
+    /// `Store::range`; `get` quyết định xong RAM trước khi `await`), nên không đọc nào còn dựa vào entry `<= d`.
+    fn settle(&self, d: Version) {
+        self.durable.set(d);
+        let mut data = self.data.borrow_mut();
+        data.retain(|_, vs| {
+            vs.retain(|e| e.0 > d);
+            !vs.is_empty()
+        });
+        self.rtombs.borrow_mut().retain(|(t, _)| *t > d);
+        let mut batches = self.batches.borrow_mut();
+        while batches.front().is_some_and(|v| *v <= d) {
+            batches.pop_front();
+        }
+    }
+}
+
+/// Mở engine tại `PATH` (file mới nếu chưa có). `NoSpace` thì thử lại; `Corrupt`/`Io` thì `fatal`.
+pub(super) async fn open_store() -> Rc<Store<Engine<OK>>> {
+    loop {
+        match Engine::<OK>::open(PATH).await {
+            Ok(e) => return Rc::new(Store::new(e)),
+            Err(EngineError::NoSpace) => sleep(PULL_RETRY).await,
+            Err(e) => match fatal(e).await {},
+        }
+    }
+}
+
+/// Task flush: mỗi `FLUSH_EVERY`, commit tới khi hết gì để đẩy (nhiều commit nếu bị chia theo `DEPLOY_CAP`).
+pub(super) async fn flush_loop(store: Rc<Store<Engine<OK>>>) {
+    loop {
+        sleep(FLUSH_EVERY).await;
+        loop {
+            match store.flush_once().await {
+                Ok(Flushed::Committed { .. }) => {}
+                Ok(Flushed::Idle | Flushed::NoSpace) => break,
+                Err(e) => match fatal(e).await {},
+            }
+        }
+    }
+}
+
+/// Lỗi engine không phục hồi tại chỗ. `Corrupt`: M3a không có replica khác nên xoá file, `sync_dir`, rồi crash; lần khởi động sau mở file
+/// rỗng và kéo log từ 0 (log còn đủ lịch sử). Mọi lỗi khác chỉ crash (engine tự `crash_self` khi `sync` lỗi; `Io` còn lại là process đã chết).
+pub(super) async fn fatal(e: EngineError) -> Infallible {
+    if matches!(e, EngineError::Corrupt { .. }) {
+        let _ = disk::remove(PATH);
+        let _ = disk::sync_dir();
+    }
+    crash_self(format!("storage engine: {e:?}")).await
+}

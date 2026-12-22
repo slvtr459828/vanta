@@ -204,6 +204,7 @@ fn commit_read_back_and_duplicate_append_end_to_end() {
         let (px, st) = (c.px_addr(), c.st_addr());
         on(c.client, async move {
             let cl = Client::new(px, st);
+            sleep(vanta_btree::ZOMBIE_MAX).await; // storage mở engine (`open` chờ ZOMBIE_MAX) trước khi phục vụ đọc
             let mut t = cl.begin().await.expect("grv");
             t.set(b"a", b"1");
             t.set(b"b", b"2");
@@ -587,6 +588,7 @@ fn concurrent_read_modify_write_conflicts_end_to_end() {
         let (px, st) = (c.px_addr(), c.st_addr());
         on(c.client, async move {
             let cl = Client::new(px, st);
+            sleep(vanta_btree::ZOMBIE_MAX).await; // storage mở engine (`open` chờ ZOMBIE_MAX) trước khi phục vụ đọc
             let mut a = cl.begin().await.expect("grv");
             let mut b = cl.begin().await.expect("grv");
             assert!(b.read_version() >= a.read_version());
@@ -681,6 +683,7 @@ fn lost_resolver_reply_is_retried_and_returns_the_same_decisions() {
             let (px, st) = (c.px_addr(), c.st_addr());
             let outcomes = on(c.client, async move {
                 let cl = Client::new(px, st);
+                sleep(vanta_btree::ZOMBIE_MAX).await; // storage mở engine (`open` chờ ZOMBIE_MAX) trước khi phục vụ đọc
                 let mut out = Vec::new();
                 for i in 0..8u32 {
                     let mut t = cl.begin().await.expect("grv");

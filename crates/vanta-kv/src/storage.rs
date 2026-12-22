@@ -1,27 +1,41 @@
-//! Storage MVCC trong RAM (ADR-0014 L1, ADR-0015 V4): một bản, một bên đọc của log. `BTreeMap<Key, Vec<(Version,
-//! Option<Value>)>>` (mỗi key một danh sách tăng theo version; `None` = tombstone) và `applied`.
+//! Storage MVCC (ADR-0014 L1, ADR-0015 V4/V5, ADR-0018): một bản, một bên đọc của log. Phần `<= D` nằm trong engine
+//! (`vanta-btree`, file `eng-storage`), cửa sổ `(D, applied]` nằm trong RAM.
 //!
+//! - **RAM** = `BTreeMap<Key, Vec<(Version, Option<Value>)>>` (mỗi key một danh sách tăng theo version; `None` = tombstone) cộng
+//!   danh sách **range-tombstone** `(version, range)` và danh sách version các batch đã áp (`> D`).
 //! - **Áp batch** theo thứ tự `idx` của transaction và thứ tự ghi của mutation (V4), gộp thành giá trị cuối của mỗi key
 //!   tại version đó RỒI mới chèn: mỗi key tối đa một entry mỗi version. `ClearRange` đặt tombstone ở mọi key đang
-//!   sống tại thời điểm áp (kể cả key vừa `Set` trước đó trong cùng version); `Set` sau `ClearRange` thì sống.
-//! - **Đọc** `get(k, rv)`/`get_range(r, rv, limit)`: chờ `applied >= rv` tối đa `FUTURE_WAIT`, quá thì `FutureVersion`
-//!   (ADR-0015 V5); trả phiên bản lớn nhất <= `rv`.
+//!   sống trong RAM tại thời điểm áp (kể cả key vừa `Set` trước đó trong cùng version) và ghi thêm một range-tombstone cho các
+//!   key chỉ có trong engine; `Set` sau `ClearRange` thì sống. `apply` vẫn đồng bộ.
+//! - **Đọc** `get(k, rv)`/`range(r, rv, limit)`: (a) chờ `applied >= rv` tối đa `FUTURE_WAIT`, quá thì `FutureVersion` (V5); (b) `rv`
+//!   thấp hơn điểm bền của engine thì `TooOld`; (c) trong CÙNG MỘT bước đồng bộ (không `await` xen giữa) quyết định phần RAM và
+//!   khởi động lần đọc engine, vì `Engine::{get, range}` lấy vé đọc ở lần poll đầu. Điểm bền dùng ở (b) là
+//!   `engine.durable_point()` chứ không phải `D` của storage: meta mới của `commit` có hiệu lực trước khi `commit` trả `Ok`, nên
+//!   trong khoảng đó root mà vé đọc thấy đã là `D'` trong khi `D` còn cũ. Key không có entry RAM nào `<= rv` thì giá trị là giá trị
+//!   engine, trừ khi một range-tombstone `T <= rv` phủ nó (RAM không có version nào của key trong `(T, rv]` vì không có entry `<= rv`).
+//! - **Range** trộn RAM tại `rv` với `engine.range` theo từng lượt: tombstone che dòng của engine làm thiếu so với `limit` thì nạp
+//!   tiếp từ key sau dòng cuối. Mỗi lượt là một vé đọc mới, nên sau lượt phải kiểm điểm bền chưa đổi; đổi (một lần flush chen vào,
+//!   RAM `<= D'` có thể đã bị dọn) thì làm lại từ đầu, và `rv < D'` mới thì `TooOld`. Nhờ vậy không cần ghi nhớ vé đọc để hoãn dọn RAM.
+//! - **Flush/`D`/restart/`Corrupt`**: xem `flush`.
 //! - **Vòng kéo** `pull(applied)` tới một trong ba log bằng một `RpcClient` riêng: reply của một long-poll giữ một chỗ trong cổng
 //!   `MAX_INFLIGHT`, nên không dùng chung client với RPC khác.
-//!
-//! Bộ nhớ MVCC không bao giờ dọn ở M1 (bị chặn bởi độ dài một run, ADR-0015 trade-off).
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+mod flush;
+#[cfg(test)]
+mod tests;
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::rc::Rc;
 
+use vanta_btree::{Engine, EngineError, OK};
 use vanta_rt::sync::{Either, Notify, select2};
 use vanta_rt::{Addr, Duration, Listener, now, sleep, spawn};
 
 use crate::core_state::CoreState;
 use crate::msg::{LogReq, LogResp, StReq, StResp};
 use crate::rpc::{RpcClient, RpcError, serve};
-use crate::types::{Gen, Key, KeyRange, Mutation, TxnSlice, Value, Version};
+use crate::types::{Gen, Key, KeyRange, Mutation, TxnSlice, Value, Version, key_after};
 use crate::{BugFlags, RPC_TIMEOUT, coord, crash_point};
 
 /// Thời gian tối đa một đọc chờ `applied >= rv`. Nhỏ hơn `RPC_TIMEOUT` để `FutureVersion` về kịp client.
@@ -29,6 +43,10 @@ pub const FUTURE_WAIT: Duration = Duration::from_millis(50);
 /// Trần byte một lần `pull` (mềm: luôn ít nhất một batch).
 const PULL_BYTES: u32 = 256 * 1024;
 const PULL_RETRY: Duration = Duration::from_millis(10);
+/// File engine trên đĩa của máy storage. Tiền tố `eng-` đưa nó vào phạm vi fault đĩa M3a (`disk_fault_prefix`).
+const PATH: &str = "eng-storage";
+/// Số dòng tối thiểu mỗi lần nạp `engine.range` trong một lượt đọc: lượt nhỏ hơn thì tombstone làm lượt sau lặp lại quá nhiều lần.
+const RANGE_CHUNK: usize = 32;
 /// C1 (đột biến): log im lặng quá ngần này (tip cũ hơn, tính bằng version = µs) thì storage coi là không còn gì phải chờ.
 /// Lớn hơn nhịp heartbeat của proxy (`proxy::HEARTBEAT`, 100 ms) và một vòng retry `append`, nên chỉ cắt dài mới chạm.
 pub const C1_IDLE_US: u64 = 250_000;
@@ -41,10 +59,62 @@ fn bounds(r: &KeyRange) -> (Bound<&[u8]>, Bound<&[u8]>) {
 
 type Versions = Vec<(Version, Option<Value>)>;
 
-#[derive(Default)]
-pub struct Store {
+/// Entry lớn nhất `<= rv` của một key.
+fn at(vs: &Versions, rv: Version) -> Option<&(Version, Option<Value>)> {
+    let i = vs.partition_point(|e| e.0 <= rv);
+    vs[..i].last()
+}
+
+/// Thứ storage cần từ engine; `Engine` là hiện thực thật, test đơn vị dùng một engine giả (không cần sim) để chèn `NoSpace`, điểm
+/// giữa `commit`, và đọc chen giữa các lượt.
+pub(crate) trait Backing {
+    fn durable_point(&self) -> Version;
+    async fn get(&self, key: &[u8]) -> Result<Option<Value>, EngineError>;
+    async fn range(&self, r: &KeyRange, limit: usize) -> Result<Vec<(Key, Value)>, EngineError>;
+    async fn commit(&self, batch: &[(Key, Option<Value>)], d: Version) -> Result<(), EngineError>;
+}
+
+impl Backing for Engine<OK> {
+    fn durable_point(&self) -> Version {
+        Engine::durable_point(self)
+    }
+    async fn get(&self, key: &[u8]) -> Result<Option<Value>, EngineError> {
+        Engine::get(self, key).await
+    }
+    async fn range(&self, r: &KeyRange, limit: usize) -> Result<Vec<(Key, Value)>, EngineError> {
+        let r = vanta_btree::KeyRange::new(r.begin.clone(), r.end.clone());
+        Engine::range(self, &r, limit).await
+    }
+    async fn commit(&self, batch: &[(Key, Option<Value>)], d: Version) -> Result<(), EngineError> {
+        Engine::commit(self, batch, d).await
+    }
+}
+
+/// Đọc không trả được giá trị.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadError {
+    /// `rv` thấp hơn điểm bền của engine.
+    TooOld,
+    Engine(EngineError),
+}
+
+impl From<EngineError> for ReadError {
+    fn from(e: EngineError) -> Self {
+        ReadError::Engine(e)
+    }
+}
+
+pub(crate) struct Store<B: Backing> {
+    engine: B,
+    /// Cửa sổ MVCC trong RAM: mọi entry `> durable`.
     data: RefCell<BTreeMap<Key, Versions>>,
+    /// Range-tombstone `(version, range)` chưa triển khai xuống engine (`version > durable`), tăng theo version.
+    rtombs: RefCell<Vec<(Version, KeyRange)>>,
+    /// Version các batch đã áp mà `> durable`, tăng dần: `D'` của flush luôn là version của một batch có thật.
+    batches: RefCell<VecDeque<Version>>,
     applied: Cell<Version>,
+    /// `D`: engine đã bền mọi thứ `<= durable`. Chỉ đặt sau khi `engine.commit` trả `Ok`.
+    durable: Cell<Version>,
     advanced: Notify,
     /// Đã kéo log thành công ít nhất một lần (K9, C1).
     warm: Cell<bool>,
@@ -52,22 +122,29 @@ pub struct Store {
     tip: Cell<Version>,
 }
 
-fn at(vs: &Versions, rv: Version) -> Option<&Value> {
-    let i = vs.partition_point(|e| e.0 <= rv);
-    vs[..i].last().and_then(|e| e.1.as_ref())
-}
-
-impl Store {
-    pub fn new() -> Self {
-        Self::default()
+impl<B: Backing> Store<B> {
+    /// Storage mới mở trên `engine`: `applied = D`, RAM rỗng; vòng kéo lấy phần `> D` từ log.
+    pub(crate) fn new(engine: B) -> Self {
+        let d = engine.durable_point();
+        Store {
+            engine,
+            data: RefCell::default(),
+            rtombs: RefCell::default(),
+            batches: RefCell::default(),
+            applied: Cell::new(d),
+            durable: Cell::new(d),
+            advanced: Notify::default(),
+            warm: Cell::new(false),
+            tip: Cell::new(0),
+        }
     }
 
-    pub fn applied(&self) -> Version {
+    pub(crate) fn applied(&self) -> Version {
         self.applied.get()
     }
 
     /// Áp batch `v` (các transaction theo thứ tự `idx`). `v` phải lớn hơn `applied`: log chỉ giao batch mới.
-    pub fn apply(&self, v: Version, slices: &[TxnSlice]) {
+    pub(crate) fn apply(&self, v: Version, slices: &[TxnSlice]) {
         assert!(
             v > self.applied.get(),
             "storage: batch {v} không lớn hơn applied {}",
@@ -91,6 +168,9 @@ impl Store {
                     for k in hit {
                         staged.insert(k, None);
                     }
+                    // Key chỉ có trong engine không có entry RAM để đặt tombstone: range-tombstone che chúng khi đọc và được
+                    // triển khai thành tombstone theo key lúc flush. Mutant S5: bỏ dòng này (`ClearRange` chỉ che key trong RAM).
+                    self.rtombs.borrow_mut().push((v, r.clone()));
                 }
                 Mutation::ClearRange(_) => {}
             }
@@ -98,30 +178,119 @@ impl Store {
         for (k, val) in staged {
             data.entry(k).or_default().push((v, val));
         }
+        self.batches.borrow_mut().push_back(v);
         self.applied.set(v);
         drop(data);
         self.advanced.notify_waiters();
     }
 
-    /// Không chờ: người gọi đã bảo đảm `applied >= rv`.
-    pub fn get_at(&self, k: &[u8], rv: Version) -> Option<Value> {
-        self.data.borrow().get(k).and_then(|vs| at(vs, rv).cloned())
+    /// Range-tombstone `T <= rv` phủ `key` (đã biết RAM không có entry nào của `key` `<= rv`).
+    fn masked(&self, key: &[u8], rv: Version) -> bool {
+        self.rtombs
+            .borrow()
+            .iter()
+            .take_while(|(t, _)| *t <= rv)
+            .any(|(_, r)| r.contains(key))
     }
 
-    pub fn range_at(&self, r: &KeyRange, rv: Version, limit: usize) -> Vec<(Key, Value)> {
-        if r.is_empty() {
-            return Vec::new();
+    /// Không chờ `applied`: người gọi đã bảo đảm `applied >= rv` (xem đầu file về thứ tự (a) (b) (c)).
+    pub(crate) async fn get(&self, key: &[u8], rv: Version) -> Result<Option<Value>, ReadError> {
+        // (b) + (c): từ đây tới lúc `engine.get` được poll lần đầu không có `await`.
+        if rv < self.engine.durable_point() {
+            return Err(ReadError::TooOld);
         }
-        self.data
+        // Mutant S6: chụp RAM, `await`, rồi mới lấy vé engine.
+        let ram = self
+            .data
             .borrow()
-            .range::<[u8], _>(bounds(r))
-            .filter_map(|(k, vs)| at(vs, rv).map(|v| (k.clone(), v.clone())))
-            .take(limit)
-            .collect()
+            .get(key)
+            .and_then(|vs| at(vs, rv).cloned());
+        match ram {
+            Some((_, v)) => Ok(v),
+            None if self.masked(key, rv) => Ok(None),
+            None => Ok(self.engine.get(key).await?),
+        }
+    }
+
+    pub(crate) async fn range(
+        &self,
+        r: &KeyRange,
+        rv: Version,
+        limit: usize,
+    ) -> Result<Vec<(Key, Value)>, ReadError> {
+        if r.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        'restart: loop {
+            let d0 = self.engine.durable_point();
+            if rv < d0 {
+                return Err(ReadError::TooOld);
+            }
+            let mut out = Vec::new();
+            let mut cursor = r.begin.clone();
+            loop {
+                let n = (limit - out.len()).max(RANGE_CHUNK);
+                let rows = self
+                    .engine
+                    .range(&KeyRange::new(cursor.clone(), r.end.clone()), n)
+                    .await?;
+                // Điểm bền không đổi => vé của lượt này giữ đúng root `d0`, và RAM chưa bị dọn quá `d0`.
+                if self.engine.durable_point() != d0 {
+                    continue 'restart;
+                }
+                let next = (rows.len() == n)
+                    .then(|| key_after(&rows[rows.len() - 1].0))
+                    .filter(|b| *b < r.end);
+                let end = next.as_ref().unwrap_or(&r.end);
+                self.merge(&cursor, end, rows, rv, limit, &mut out);
+                match next {
+                    Some(b) if out.len() < limit => cursor = b,
+                    _ => return Ok(out),
+                }
+            }
+        }
+    }
+
+    /// Trộn dòng engine trong `[cursor, end)` với RAM tại `rv`, nối vào `out` tới `limit`. Đồng bộ.
+    fn merge(
+        &self,
+        cursor: &[u8],
+        end: &[u8],
+        rows: Vec<(Key, Value)>,
+        rv: Version,
+        limit: usize,
+        out: &mut Vec<(Key, Value)>,
+    ) {
+        let data = self.data.borrow();
+        let mut ram = (cursor < end)
+            .then(|| data.range::<[u8], _>((Bound::Included(cursor), Bound::Excluded(end))))
+            .into_iter()
+            .flatten()
+            .peekable();
+        let mut eng = rows.into_iter().peekable();
+        while out.len() < limit {
+            let key = match (ram.peek(), eng.peek()) {
+                (None, None) => return,
+                (Some((k, _)), None) => (*k).clone(),
+                (None, Some((k, _))) => k.clone(),
+                (Some((a, _)), Some((b, _))) => (*a).min(b).clone(),
+            };
+            let from_ram = ram.next_if(|(k, _)| **k == key);
+            let from_eng = eng.next_if(|(k, _)| *k == key);
+            let hit = from_ram.and_then(|(_, vs)| at(vs, rv));
+            let value = match (hit, from_eng) {
+                (Some((_, v)), _) => v.clone(),
+                (None, Some((_, v))) if !self.masked(&key, rv) => Some(v),
+                (None, _) => None,
+            };
+            if let Some(v) = value {
+                out.push((key, v));
+            }
+        }
     }
 
     /// `true` khi `applied >= rv`; `false` nếu quá `FUTURE_WAIT`.
-    pub async fn wait_applied(&self, rv: Version) -> bool {
+    pub(crate) async fn wait_applied(&self, rv: Version) -> bool {
         let mut timer = Box::pin(sleep(FUTURE_WAIT));
         loop {
             if self.applied.get() >= rv {
@@ -146,20 +315,39 @@ impl Store {
                 if !stale_ok && !self.wait_applied(rv).await {
                     return StResp::FutureVersion;
                 }
-                StResp::Value(self.get_at(&key, rv))
+                self.get(&key, rv).await.map(StResp::Value)
             }
             StReq::GetRange { range, rv, limit } => {
                 if !stale_ok && !self.wait_applied(rv).await {
                     return StResp::FutureVersion;
                 }
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-                StResp::Range(self.range_at(&range, rv, limit))
+                self.range(&range, rv, limit).await.map(StResp::Range)
             }
+        };
+        let resp = match resp {
+            Ok(r) => r,
+            Err(ReadError::TooOld) => StResp::TooOld,
+            // Hỏng engine: không có replica khác để sửa (M3a), dựng lại từ log. Không trả lời; client thấy `Reset`.
+            Err(ReadError::Engine(e)) => match flush::fatal(e).await {},
         };
         // Đã đọc xong, chưa trả lời: crash ở đây làm client thấy `Reset`.
         crash_point().await;
         resp
     }
+}
+
+/// Reply trong lúc engine còn đang mở (sau restart `open` chờ `ZOMBIE_MAX`): chưa có gì để đọc. Bản đúng để client abort
+/// (`FutureVersion`); K4/K9 bỏ chờ nên trả rỗng như storage rỗng của M1.
+async fn not_open(q: StReq, bugs: BugFlags) -> StResp {
+    if bugs.k4 || bugs.k9 {
+        return match q {
+            StReq::Get { .. } => StResp::Value(None),
+            StReq::GetRange { .. } => StResp::Range(Vec::new()),
+        };
+    }
+    sleep(FUTURE_WAIT).await;
+    StResp::FutureVersion
 }
 
 /// Storage dừng vì log trả phản hồi ngoài giao thức của `Pull` (chỉ ở `Source::Fixed`, nơi gen không bao giờ đổi).
@@ -211,7 +399,7 @@ async fn pull_once(
     rpc.call(&req, RPC_TIMEOUT).await
 }
 
-fn take_batches(store: &Store, resp: LogResp) {
+fn take_batches<B: Backing>(store: &Store<B>, resp: LogResp) {
     if let LogResp::Batches {
         batches,
         last_version,
@@ -227,13 +415,14 @@ fn take_batches(store: &Store, resp: LogResp) {
 }
 
 /// Vòng kéo log: một log bất kỳ trong ba (log nào cũng giao cùng một chuỗi, chỉ tới KCV mà chính nó đã nhận), đổi sang log
-/// kế khi RPC lỗi để một log bị cắt không chặn storage. Không có điểm crash có nhãn trong vòng này: `apply` đồng bộ và state
-/// chỉ ở RAM nên crash trước hay sau đều dẫn tới cùng một storage rỗng kéo lại từ log, còn điểm đầu vòng từng có (M1) nay
-/// 0 hit ở 10^4 seed (cổng `scripts/ci.sh`): task kéo gần như luôn treo trong `pull` RPC, crash ở đó đã được đếm ở `rpc.rs`.
+/// kế khi RPC lỗi để một log bị cắt không chặn storage. Không có điểm crash có nhãn trong vòng này: `apply` đồng bộ và cửa sổ
+/// RAM chỉ là `(D, applied]` nên crash trước hay sau đều dẫn tới cùng một storage mở lại tại `D` và kéo phần còn lại từ log, còn
+/// điểm đầu vòng từng có (M1) nay 0 hit ở 10^4 seed (cổng `scripts/ci.sh`): task kéo gần như luôn treo trong `pull` RPC, crash ở đó
+/// đã được đếm ở `rpc.rs`.
 ///
 /// `target` là gen mới nhất đã biết. Gen lớn hơn gen đang kéo thì thử `Pull` ở đó trước: chỉ khi nhận `Batches` mới chuyển
 /// (gen mới chưa có `Append` đầu thì tiền tố `<= RV` chưa giao; storage không rollback, chỉ tiến theo log đã chịu giao).
-async fn pull_loop(store: Rc<Store>, target: Target, strict: bool) -> PullError {
+async fn pull_loop(store: Rc<Store<Engine>>, target: Target, strict: bool) -> PullError {
     let mut cur: Option<Pulling> = None;
     loop {
         let want = *target.borrow();
@@ -280,14 +469,20 @@ async fn pull_loop(store: Rc<Store>, target: Target, strict: bool) -> PullError 
 }
 
 /// Kéo log theo `source` và phục vụ đọc trên `listener` cho tới khi process chết. `Err` khi vòng kéo gặp phản hồi ngoài giao thức
-/// (xem `PullError`).
+/// (xem `PullError`). Mở engine tại `PATH` trước khi kéo (`open` chờ `ZOMBIE_MAX`; trong lúc đó đọc nhận `not_open`), bắt đầu từ
+/// `applied = D`; flush chạy ở một task riêng của process này.
 pub async fn run(listener: Listener, source: Source, bugs: BugFlags) -> Result<(), PullError> {
-    let store = Rc::new(Store::new());
+    let cell: Rc<OnceCell<Rc<Store<Engine>>>> = Rc::default();
     let serving = serve(listener, {
-        let store = Rc::clone(&store);
+        let cell = Rc::clone(&cell);
         move |q: StReq| {
-            let store = Rc::clone(&store);
-            async move { store.handle(q, bugs).await }
+            let cell = Rc::clone(&cell);
+            async move {
+                match cell.get() {
+                    Some(store) => store.handle(q, bugs).await,
+                    None => not_open(q, bugs).await,
+                }
+            }
         }
     });
     let (target, strict) = match source {
@@ -300,126 +495,14 @@ pub async fn run(listener: Listener, source: Source, bugs: BugFlags) -> Result<(
             (t, false)
         }
     };
-    match select2(
-        Box::pin(pull_loop(store, target, strict)),
-        Box::pin(serving),
-    )
-    .await
-    {
+    let pulling = async move {
+        let store = flush::open_store().await;
+        let _ = cell.set(Rc::clone(&store));
+        let _ = spawn(flush::flush_loop(Rc::clone(&store)));
+        pull_loop(store, target, strict).await
+    };
+    match select2(Box::pin(pulling), Box::pin(serving)).await {
         Either::Left(e) => Err(e),
         Either::Right(()) => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// LCG nhỏ: test không dùng `Rng` của sim (không cần runtime).
-    struct Lcg(u64);
-    impl Lcg {
-        fn next(&mut self, n: u64) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (self.0 >> 33) % n
-        }
-    }
-
-    fn key(i: u64) -> Key {
-        vec![b'a' + u8::try_from(i).expect("small")]
-    }
-
-    fn rrange(g: &mut Lcg) -> KeyRange {
-        KeyRange::new(key(g.next(9)), key(g.next(9)))
-    }
-
-    /// Mô hình áp tuần tự từng mutation lên `BTreeMap` thường.
-    fn model_apply(m: &mut BTreeMap<Key, Value>, slices: &[TxnSlice]) {
-        for mu in slices.iter().flatten() {
-            match mu {
-                Mutation::Set(k, v) => {
-                    m.insert(k.clone(), v.clone());
-                }
-                Mutation::ClearRange(r) => m.retain(|k, _| !r.contains(k)),
-            }
-        }
-    }
-
-    #[test]
-    fn set_and_clear_interleaved_in_one_version_match_the_sequential_model() {
-        for seed in 0..300 {
-            let mut g = Lcg(seed);
-            let store = Store::new();
-            let mut model = BTreeMap::new();
-            let mut snaps: Vec<(Version, BTreeMap<Key, Value>)> = vec![(0, BTreeMap::new())];
-            let mut v = 0;
-            for _ in 0..12 {
-                v += 1 + g.next(3);
-                let slices: Vec<TxnSlice> = (0..g.next(4))
-                    .map(|_| {
-                        (0..g.next(5))
-                            .map(|_| {
-                                if g.next(3) == 0 {
-                                    Mutation::ClearRange(rrange(&mut g))
-                                } else {
-                                    Mutation::Set(
-                                        key(g.next(8)),
-                                        vec![u8::try_from(g.next(256)).expect("< 256")],
-                                    )
-                                }
-                            })
-                            .collect()
-                    })
-                    .collect();
-                model_apply(&mut model, &slices);
-                store.apply(v, &slices);
-                snaps.push((v, model.clone()));
-            }
-            for (sv, snap) in &snaps {
-                for i in 0..9 {
-                    assert_eq!(
-                        store.get_at(&key(i), *sv),
-                        snap.get(&key(i)).cloned(),
-                        "seed {seed} v {sv}"
-                    );
-                }
-                for _ in 0..6 {
-                    let r = rrange(&mut g);
-                    let limit = usize::try_from(g.next(5)).expect("small");
-                    let want: Vec<_> = snap
-                        .iter()
-                        .filter(|(k, _)| r.contains(k))
-                        .take(limit)
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    assert_eq!(
-                        store.range_at(&r, *sv, limit),
-                        want,
-                        "seed {seed} v {sv} {r:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn clear_hits_a_key_set_earlier_in_the_same_version_but_not_one_set_after() {
-        let s = Store::new();
-        let k = |x: &str| x.as_bytes().to_vec();
-        let slices = vec![
-            vec![
-                Mutation::Set(k("b"), k("1")),
-                Mutation::ClearRange(KeyRange::new("a", "c")),
-                Mutation::Set(k("b2"), k("2")),
-            ],
-            vec![Mutation::ClearRange(KeyRange::new("b2", "b3"))],
-            vec![Mutation::Set(k("b2"), k("3"))],
-        ];
-        s.apply(5, &slices);
-        assert_eq!(s.get_at(b"b", 5), None);
-        assert_eq!(s.get_at(b"b2", 5), Some(k("3")));
-        assert_eq!(s.get_at(b"b2", 4), None);
     }
 }
