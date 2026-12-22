@@ -333,10 +333,23 @@ pub(crate) fn errno_to_err(errno: i32) -> IoError {
         libc::ECONNRESET | libc::EPIPE | libc::ECONNABORTED => IoError::Reset,
         libc::ECONNREFUSED => IoError::Refused,
         libc::EADDRINUSE => IoError::AddrInUse,
+        libc::ENOSPC => IoError::NoSpace,
         e => IoError::Io(e),
     }
 }
 
 pub(crate) fn cvt(res: i32) -> Result<usize, IoError> {
     usize::try_from(res).map_err(|_| errno_to_err(-res))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errno_mapping_keeps_eio_generic_and_types_enospc() {
+        assert_eq!(errno_to_err(libc::ENOSPC), IoError::NoSpace);
+        assert_eq!(errno_to_err(libc::EIO), IoError::Io(libc::EIO));
+        assert_eq!(cvt(-libc::ENOSPC), Err(IoError::NoSpace));
+    }
 }

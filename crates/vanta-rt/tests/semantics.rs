@@ -49,6 +49,10 @@ mod h {
     pub fn port() -> u16 {
         vanta_rt_real::testkit::free_port()
     }
+    /// Thư mục đĩa có tên `full` trỏ tới `/dev/full`: mọi write trả ENOSPC.
+    pub fn dev_full(e: &Env) {
+        std::os::unix::fs::symlink("/dev/full", e.0.join("full")).expect("symlink /dev/full");
+    }
     pub fn ops_live() -> usize {
         vanta_rt_real::ops_live()
     }
@@ -102,6 +106,21 @@ async fn pair() -> (Conn, Conn) {
 }
 
 // ---------------------------------------------------------------- disk
+
+/// Hợp đồng lỗi đĩa: write hết chỗ trả `NoSpace` (không phải `Io(errno)` chung), buffer trả về nguyên vẹn. Sim sinh
+/// `NoSpace` bằng `FaultKind::DiskFull` (`vanta-rt/tests/faults.rs`); ở đây là phía backend thật (ENOSPC).
+#[cfg(not(vanta_sim))]
+#[test]
+fn real_write_enospc_is_nospace() {
+    let env = h::env("disk-enospc");
+    h::dev_full(&env);
+    h::run(env, async {
+        let f = disk::open("full", false).unwrap();
+        let (r, b) = f.write_at(buf(512, 7), 0).await;
+        assert_eq!(r, Err(IoError::NoSpace));
+        assert!(b.iter().all(|&x| x == 7));
+    });
+}
 
 #[test]
 fn disk_success_paths() {

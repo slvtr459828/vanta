@@ -94,6 +94,9 @@ pub enum IoError {
     /// Net: không có ai listen ở địa chỉ đó.
     Refused,
     AddrInUse,
+    /// Đĩa hết chỗ (ENOSPC): thao tác bị từ chối đồng bộ, không byte nào được ghi. Khác `Io(EIO)`: lỗi này hồi phục
+    /// được (có chỗ trống lại thì ghi tiếp), không làm hỏng dữ liệu đã có.
+    NoSpace,
     /// Lỗi của OS (backend real): errno. Sim không sinh lỗi này ở phase 03 (phase 05: `sync` lỗi).
     Io(i32),
 }
@@ -108,6 +111,7 @@ impl fmt::Display for IoError {
             IoError::Closed => f.write_str("connection closed"),
             IoError::Refused => f.write_str("connection refused"),
             IoError::AddrInUse => f.write_str("address in use"),
+            IoError::NoSpace => f.write_str("no space left on device"),
             IoError::Io(e) => write!(f, "os error {e}"),
         }
     }
