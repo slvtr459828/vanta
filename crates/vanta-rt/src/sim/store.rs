@@ -665,6 +665,9 @@ impl Disk {
 
     /// Có sector hỏng còn sống nào chạm tới byte `[a, b)` của file không? `reason`: chỉ xét lý do đó (`None` = mọi lý do).
     pub(crate) fn damaged(&self, f: FileId, a: u64, b: u64, reason: Option<BadReason>) -> bool {
+        if a >= b {
+            return false;
+        }
         let fd = &self.files[f];
         fd.marks.iter().any(|k| {
             reason.is_none_or(|r| r == k.reason)
@@ -1193,5 +1196,14 @@ mod tests {
         assert!(d.fits(g, 4096), "file mới dùng lại chỗ của file vừa xoá");
         d.crash(|_, _| false, |_| false); // `Remove` mất, `Create` của eng-b mất
         assert_eq!(d.scoped_used(), 4096, "tên cũ sống lại thì tính lại");
+    }
+
+    #[test]
+    fn damaged_of_an_empty_range_is_false() {
+        let (mut d, f) = eng_disk();
+        d.mark_lse(f, 2);
+        assert!(d.damaged(f, 1024, 1025, None));
+        assert!(!d.damaged(f, 1024, 1024, None));
+        assert!(!d.damaged(f, 1030, 1024, None));
     }
 }
