@@ -345,9 +345,10 @@ fn delete_range_overflow_match_the_model() {
     for seed in 0..4 {
         run(seed, async move {
             let p = machine();
-            let model = on(p, async move {
+            let (model, peak) = on(p, async move {
                 let e = E::open("eng-t").await.unwrap();
                 let mut model = Model::new();
+                let mut peak = 0;
                 for c in 1..=60u64 {
                     let mut b: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
                     for _ in 0..1 + below(20) {
@@ -377,8 +378,9 @@ fn delete_range_overflow_match_the_model() {
                         let got = e.range(&KeyRange::new(b.clone(), en.clone()), limit).await;
                         assert_eq!(got.unwrap(), model_range(&model, &b, &en, limit));
                     }
+                    peak = peak.max(live_and_file_pages("eng-t").await.0);
                 }
-                model
+                (model, peak)
             })
             .await;
             sim::crash_process(p).unwrap();
@@ -406,11 +408,14 @@ fn delete_range_overflow_match_the_model() {
                     .await
                     .unwrap();
                 assert_eq!(e.get(&key(1)).await.unwrap().unwrap().len(), 100_000);
-                let len = disk::open("eng-t", false).unwrap().len().unwrap();
-                // 60 commit x ~20 khoá, mỗi value lớn <= 33 page: không có nhả thì file vượt xa mức này
+                let (_, file) = live_and_file_pages("eng-t").await;
+                // File không co, nên số page của nó là đỉnh số page sống (`peak`, đo sau mỗi commit) cộng phần đang ở limbo
+                // (page do vài commit cuối nhả, chưa tái dùng được vì còn vé đọc/cửa sổ bền) và 2 page meta. Bản đúng đo
+                // được file <= peak + 12% (seed 0..4); bản không nhả chuỗi overflow >= 3.8 x peak. Mốc +25% nằm giữa, rộng
+                // gấp đôi phía đúng mà vẫn bắt được rò.
                 assert!(
-                    len < 4096 * 4000,
-                    "file {len} B: chuỗi overflow không được nhả?"
+                    file <= peak + peak / 4 + 2,
+                    "file {file} page, đỉnh sống {peak}: chuỗi overflow không được nhả?"
                 );
             })
             .await;
