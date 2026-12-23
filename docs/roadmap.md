@@ -11,7 +11,7 @@ Nguồn: `plans/reports/brainstorm-261205-vanta-distributed-db.md`, `docs/adr/`.
 | M0 | Runtime tất định + simulator | 12–15 tuần | — |
 | M1 | Đường transaction, không replicate, không recovery | 18–22 tuần | M0 |
 | M2a | Log replicate + coordinator + recovery theo thế hệ | 19–24 tuần | M1 |
-| M3a | Engine bền thay storage RAM (một replica) | 12–13 tuần | M2a |
+| M3a | Engine bền thay storage RAM (một replica) — **xong** (2026-12-23) | 12–13 tuần | M2a |
 | M3b | Team 3 replica, cắt log theo `D`, fetch từ peer, scrub cục bộ | chưa ước | M3a |
 | M3c | Nhiều shard, bản đồ shard, split/move | chưa ước | M3b |
 | M2b | Nhiều proxy, nhiều resolver theo key range | 4–6 tuần | M3, và một nút thắt đo được |
@@ -95,7 +95,8 @@ Plan: `plans/261222-m3a-engine-ben/plan.md`; ADR-0018 (format page, COW, durable
 - **Nội dung:** crate `vanta-btree` (B+tree COW một version, page tự nhận dạng, meta luân phiên, durable point `D`); storage giữ cửa sổ MVCC `(D, applied]` trong RAM phủ lên engine; restart từ `D`; `Corrupt` thì xoá file và dựng lại từ log (log vẫn giữ toàn bộ lịch sử, chưa có đường mất dữ liệu mới).
 - **Fault mới (mỗi fault một bug chứng minh):** latent sector error, misdirected write, đĩa đầy, **chỉ trên file `eng-`**; pause process (D12 đo dưới pause, không mutant riêng).
 - **Cổng ra:** `btree-engine` 10⁷ seed sạch và 4 workload `kv-*` 10⁶ seed sạch, với torn write, bit flip, misdirected write, LSE, đĩa đầy, lỗi fsync; catalog E/S bắt đủ trong ngân sách; determinism và golden. Kiểm đĩa thật (phase 05) chạy trong M3a nhưng **không chặn cổng M3a**, chặn M3b.
-- **Nợ chuyển sang M3b:** fault đĩa cho log/coordinator (nợ 1, 3), `D` lùi khi meta lost write (nợ 2).
+- **Trạng thái: xong (2026-12-23).** E 10⁷ và 4 `kv-*` 10⁶ sạch, 43 mutant đỏ ở 10⁴, determinism và cross-arch khớp, ≈ 512 CPU-h; bảng kết quả trong plan.md.
+- **Nợ chuyển sang M3b:** fault đĩa cho log/coordinator (nợ 1, 3), `D` lùi khi meta lost write (nợ 2). Nợ 4 (proxy không kiểm trần key/value) chuyển sang M4 cùng lỗi có kiểu cho value quá trần.
 - **KHÔNG làm:** cắt log, team replica, scrub, free-list bền, MVCC trên đĩa, snapshot dài.
 
 ### M3b — Team replica, cắt log, sửa replica

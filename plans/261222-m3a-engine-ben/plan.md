@@ -1,7 +1,7 @@
 ---
 title: "M3a — Engine bền thay storage RAM"
 description: "Crate vanta-btree (B+tree COW một version, page tự nhận dạng, write_gen không dùng lại, meta luân phiên, durable point D); storage giữ cửa sổ MVCC trong RAM phủ lên engine; fault đĩa mới (LSE, misdirected, đĩa đầy) trên file engine; cổng phân tầng E 10⁷, cluster 10⁶."
-status: in-progress
+status: completed
 priority: P1
 effort: 12-13w
 branch: main
@@ -33,7 +33,7 @@ của người dùng ở đầu report). Đọc thêm: ADR-0008, 0012, 0013 (K1)
 | 4a | Storage trên engine: cửa sổ RAM, range-tombstone, flush `D`, `TooOld`, restart từ `D`, `Corrupt`, bộ đếm độ phủ | 3a-3 | Done (4 `kv-*` 10⁵ sạch, S1..S6 và catalog M1/M2a đỏ ở 10⁴, độ phủ ≥ 1% trừ `rtomb_deployed` ở 3 workload không có `ClearRange`; ms/seed M3a/M2a ≈ 1,0) | 2.5w | [phase-04a](./phase-04a-storage-tren-engine.md) |
 | 4b | Value tự mô tả, `corrupt_reached_client` | 3a-3 | Done (4 `kv-*` 10⁵ sạch, `corrupt_reached_client` = 0; `kv-e1` 396/10⁵ đỏ) | 1w | [phase-04b](./phase-04b-value-tu-mo-ta.md) |
 | 5 | Kiểm đĩa thật trên GitHub (spike, replay prefix bất kỳ, binary engine) | 3a-3 | Done (bản đúng 100 chu kỳ sạch, E5 bắt ở điểm đổi thứ tự) | 1.5w | [phase-05](./phase-05-dia-that.md) |
-| 6 | Cổng ra M3a: E 10⁷, 4 `kv-*` 10⁶, determinism, golden | cổng M3a | Pending | 1w | [phase-06](./phase-06-cong-ra.md) |
+| 6 | Cổng ra M3a: E 10⁷, 4 `kv-*` 10⁶, determinism, golden | cổng M3a | Done (xem "Kết quả exit gate M3a") | 1w | [phase-06](./phase-06-cong-ra.md) |
 
 Đường găng 0 → 1 → 2 → 3 → 4a → 4b → 6 có base 10.6w; cộng 20% dự phòng thì ≈ 12.7w. Con số này vượt cận trên 12w của
 report. Phần tăng do red team thêm quiesce/zombie, chế độ reuse cao, range-tombstone và tách 04b. Phase 01b và 05 chạy song song,
@@ -84,6 +84,36 @@ dự kiến ở phase 00, số đo p ghi vào `docs/bug-catalog.md` ở từng p
 - **`join_all`:** quyết ở phase 02 theo phiếu của stub (spawn + đếm trước; chỉ thêm `sync::join_all` nếu cách đó làm
   commit khó đọc).
 
+## Kết quả exit gate M3a
+Commit `ad69b0b` (branch `m3a-engine-ben`), `SEED_EPOCH` 20 (tăng một lần, phase 04a), `FORMAT_EPOCH` 2, `PAGE_EPOCH` 1,
+`--liveness-k 3`, fault M2a + fault đĩa M3a trên `eng-` + pause mặc định cho `kv-*`. Runner GitHub 4 lõi.
+
+| Mục | Run | Seed | Kết quả | job-h | ms/seed (wall, -j4) |
+|---|---|---|---|---|---|
+| E `btree-engine` | 51179856873 | 10⁷ (10 × 10⁶) | 0 đỏ | 23,3 | 8,4 (≈ 34 CPU-ms; -j1 đo ở phase 03: 21,9) |
+| `kv-random` | 51179878952 | 10⁶ | 0 đỏ, `corrupt_reached_client` 0 | 8,8 | 32 |
+| `kv-bank` | 51179878952 | 10⁶ | 0 đỏ, `corrupt_reached_client` 0 | 12,2 | 44 |
+| `kv-write-skew` | 51179878952 | 10⁶ | 0 đỏ, `corrupt_reached_client` 0 | 10,9 | 39 |
+| `kv-register` | 51179878952 | 10⁶ | 0 đỏ, `corrupt_reached_client` 0 | 11,1 | 40 |
+| Catalog E1..E14, S1..S6, `kv-e1`, K1..K7, K9, K10, C1, noresolver, D5..D14, D16 | 51179907224 | 10⁴ mỗi mutant | 43/43 đỏ (thấp nhất: K7 5, D10 68, S3 74, S6 85, E14 251) | 3,5 | — |
+| Determinism (process mới 10⁴, debug/release 10³, 7 workload gồm `btree-engine`) | 51179930814 | — | khớp hết, lệch 0 | 4,3 | — |
+| Cross-arch (aarch64) và ci | 51179824101, 51179824144 | — | xanh | — | — |
+| Golden | `vsim golden`, `vsim allocs` trong ci | 240 digest | xanh, epoch 20 | — | — |
+| Đĩa thật (không chặn) | phase 05, run 51108056347 | 100 chu kỳ | sạch; E5 bắt 4/4 shard ở điểm đổi thứ tự | 3,7 | — |
+
+Độ phủ storage trên 10⁶ seed mỗi `kv-*` (số seed có bộ đếm > 0; ngưỡng 1% = 10⁴): mọi bộ đếm đạt
+(`st_corrupt_rebuild` thấp nhất 12501 ở `kv-write-skew`), trừ `st_rtomb_deployed` = 0 ở `kv-bank`, `kv-write-skew`,
+`kv-register` vì ba workload không phát `ClearRange` (cấu trúc; range-tombstone phủ bởi `kv-random` 959482 seed và S5).
+
+**Ngân sách:** toàn bộ run GitHub từ 2026-12-22 = 128 job-h ≈ 512 CPU-h (soak 101, ci 14,9, determinism 4,3, realdisk 3,7,
+cross-arch 3,5), dưới 780. Không chạm điểm dừng nào ngoài điểm 2 ở phase 03 (đã xử lý bằng crc32c slicing-by-8).
+
+**Xét lại trade-off có điều kiện đo được:**
+- Cửa sổ RAM = `WINDOW`: mọi bộ đếm độ phủ ≥ 1% trên 10⁶ seed → giữ.
+- Quiesce lúc `open` dựa vào trần trễ zombie: đĩa thật phase 05 sạch → giữ (trên backend thật vẫn là giả định, M3b xét lại).
+- ms/seed M3a/M2a cùng job ≈ 1,0 (điểm dừng 3 không chạm). Tầng E ≈ 34 CPU-ms/seed ở -j4 (cao hơn -j1 21,9 vì tranh lõi).
+- Cổng phân tầng E 10⁷ / C 10⁶: chưa có bug cluster lọt → giữ.
+
 ## Trade-off
 | Quyết định | Cái giá | Xét lại khi |
 |---|---|---|
@@ -111,6 +141,11 @@ dự kiến ở phase 00, số đo p ghi vào `docs/bug-catalog.md` ở từng p
    (`coord.rs:249-262`), process chết lặp, master recover liên tục, cụm mất liveness. Ở M3a không lộ vì fault đĩa chỉ áp
    cho tiền tố `eng-`. Điều kiện xoá: log và coordinator xử lý `NoSpace` (chờ, không chết) và EIO (coi như mất replica),
    có bug chứng minh, rồi bỏ giới hạn tiền tố; mục tiêu M3b cùng nợ 1.
+4. **Proxy không kiểm trần key/value** (thêm ở review phase 04a). Kịch bản lỗi: một peer gửi `Commit` có key > `MAX_KEY` hoặc
+   value > `MAX_VALUE`; proxy ack, log giữ; storage flush tới batch đó thì `engine.commit` assert, restart kéo lại log rồi panic
+   lại, lặp mãi. Không lộ trong sim vì mọi client đi qua `Transaction::set`. Điều kiện xoá: proxy trả lỗi có kiểu cho batch
+   vượt trần (M4), hoặc sớm hơn nếu có client không qua `vanta_kv::client`. Comment tại `proxy.rs` nhánh `PxReq::Commit`,
+   ghi ở ADR-0018 mục Nợ.
 
 Không có nợ nào khác. Các mục lùi ở report (snapshot dài, prefix compression, scrub, so chéo replica) là trade-off. Zombie
 write được chặn bằng quiesce lúc `open` (trade-off, dựa vào giả định trần trễ trong hợp đồng đĩa), không phải nợ.

@@ -687,3 +687,26 @@ này ở bản đúng trong 300 seed vì cần proxy kẹt >= `COMMIT_WAIT` trù
 - Cùng run: `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register` mỗi cái 10^5 sạch, `corrupt_reached_client` = 0.
 - Value dài hơn 12 B làm đổi lịch nên seed ghim đổi (không tăng `SEED_EPOCH`, luồng RNG không đổi): `kv-k2` 11 -> 9, `kv-k10`
   0 -> 1, `kv-s2` 17 -> 11, `kv-d16` 0 -> 16.
+
+### Số đo cổng ra M3a (phase 06, `SEED_EPOCH` 20)
+GitHub, commit `ad69b0b`, `--liveness-k 3`, fault M2a + fault đĩa M3a trên `eng-`, pause mặc định cho `kv-*`.
+- Bản đúng: `btree-engine` **10^7 sạch** (run 51179856873, 23,3 job-h); `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register` mỗi cái
+  **10^6 sạch**, `corrupt_reached_client` = 0 (run 51179878952, 43 job-h).
+- Catalog ở 10^4 mỗi mutant (run 51179907224), **43/43 đỏ**:
+  - E1 662, E2 337, E3 1817, E4 9961, E5 618, E6 1417, E7 372, E8 3039, E9 4090, E10 7987, E11 7774, E12 8450, E13 7776, E14 251;
+  - S1 296, S2 1300, S3 74, S4 4094, S5 536, S6 85, `kv-e1` 30;
+  - K1 7547, K2 3127, K3 555, K4 8917, K5 3502, K6 9277, K7 5, K9 1489, K10 4345, C1 1199, noresolver 7505;
+  - D5 597, D6 102, D7 5775 (liveness), D8 4060, D9 1032 (panic), D10 68, D11 162, D12 4169, D13 183, D14 3564, D16 1217 (liveness).
+- Độ phủ storage (số seed / 10^6 có bộ đếm > 0):
+
+  | Bộ đếm | random | bank | write-skew | register |
+  |---|---|---|---|---|
+  | `st_engine_reads` | 988444 | 255599 | 197504 | 986045 |
+  | `st_restart_d` | 202655 | 189743 | 204637 | 201818 |
+  | `st_crash_in_commit` | 121207 | 118256 | 121609 | 120757 |
+  | `st_corrupt_rebuild` | 13036 | 25157 | 12501 | 12650 |
+  | `st_nospace_retry` | 34504 | 274783 | 35197 | 34363 |
+  | `st_rtomb_deployed` | 959482 | 0 | 0 | 0 |
+
+  `st_rtomb_deployed` = 0 ở ba workload không phát `ClearRange` (cấu trúc).
+- Determinism (run 51179930814): 7 workload khớp 10^4/10^4 process mới, 10^3/10^3 debug với release. Cross-arch xanh (run 51179824101).

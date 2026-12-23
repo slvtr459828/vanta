@@ -50,6 +50,14 @@ Bản đầu của ADR này ghi một meta khởi động với `seq` đẩy lê
 
 **E-11 Mô hình phiên bản.** Cửa sổ `(D, applied]` ở RAM của storage, đĩa giữ một version tại `D ≤ applied − WINDOW`. Không có snapshot chỉ đọc kéo dài. Đọc ở `rv < D` trả `TooOld`. ADR-0008 được thay ở điểm "MVCC lưu bền và snapshot": xem Đính chính ở ADR-0008.
 
+## Đính chính (hiện thực M3a)
+- **Chụp RAM + engine không ghim vé tường minh.** Storage kiểm `durable_point()` và gọi `Engine::get`/`range` trong cùng một
+  bước đồng bộ; hai hàm này lấy vé đọc lúc **gọi** (trả `impl Future` sau khi đã lấy vé), nên root được đọc chắc chắn là root
+  bền lúc kiểm. `range` của storage làm lại khi `durable_point()` đổi sau lượt đọc. Hợp đồng nằm trong kiểu, không trong comment.
+- **Flush lớn chỉ tách commit ở ranh giới version** (`DEPLOY_CAP`), không theo số key: một commit dở nhãn `D'` không phải trạng
+  thái của log tại `D'`, trái E-5b. Một range-tombstone phủ rất nhiều key vẫn thành một commit lớn (trade-off, xét lại khi cần
+  xoá range > ~10^6 key: xoá theo range trong engine).
+
 ## Trade-off
 - Giá phải trả:
   - Mỗi `open` tốn thêm `ZOMBIE_MAX` sim-time; đúng đắn dựa vào giả định trần trễ zombie trên backend thật.

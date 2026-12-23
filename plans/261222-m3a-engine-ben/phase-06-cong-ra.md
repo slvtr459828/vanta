@@ -5,7 +5,7 @@ plan.md (Ngân sách, điểm dừng), phase 01–05, `.github/workflows/{soak,d
 `../261208-m2a-log-replicate-recovery/phase-07-cong-ra.md` (khuôn bảng kết quả).
 
 ## Overview
-- Ưu tiên P1 · Pending · 1w (phần lớn là thời gian chờ GitHub).
+- Ưu tiên P1 · Done (bảng "Kết quả exit gate M3a" trong plan.md) · 1w (phần lớn là thời gian chờ GitHub).
 - Chỉ vòng đóng cổng chạy N. Vòng nào đỏ thì sửa, chạy lại 10⁵, rồi mới chạy lại N.
 - <!-- Red Team: ngân sách chỉ đủ ~2 vòng cluster - 2026-12-22 --> Vòng chạy lại N chỉ chạy lại **nhóm đỏ** (tầng hoặc
   workload có seed đỏ), cộng tầng nào chịu ảnh hưởng của bản sửa. Ví dụ sửa engine thì chạy lại E và cả 4 `kv-*`; sửa
