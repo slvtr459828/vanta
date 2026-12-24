@@ -436,8 +436,14 @@ pub(crate) fn lock(sh: &Shared, generation: Gen, of_gen: Gen) -> LogResp {
         }
         st.locked_gen = generation;
     }
+    // D32 (đột biến): khai cuối segment trên cùng dù tiền tố thủng.
+    let end = if sh.bugs.d32 {
+        st.segs[&of_gen].end()
+    } else {
+        st.readable_end(of_gen)
+    };
     LogResp::LockedOk {
-        end: st.segs[&of_gen].end(),
+        end,
         suspicious: st.suspicious(of_gen),
     }
 }

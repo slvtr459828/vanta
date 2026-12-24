@@ -112,6 +112,12 @@ impl State {
         }
     }
 
+    /// Mốc đọc được liền mạch của `gen` qua cả chuỗi tiền tố (0 khi thiếu một segment trong chuỗi). Nhỏ hơn `Seg::end()`
+    /// khi một tầng tiền tố mất đuôi: `Fetch` dừng ở lỗ, nên đây mới là `end` mà log giao được.
+    pub fn readable_end(&self, generation: Gen) -> Version {
+        parts(self, generation, Version::MAX, &mut Vec::new()).unwrap_or(0)
+    }
+
     /// Log nghi ngờ segment `gen`: chính nó có byte sai, hoặc tiền tố của nó bị mất dữ liệu.
     pub fn suspicious(&self, generation: Gen) -> bool {
         self.segs
@@ -138,12 +144,11 @@ pub async fn run_genesis(listener: Listener, bugs: BugFlags) {
     run_inner(listener, bugs, true).await;
 }
 
-/// Log của máy hiện tại có nghi ngờ segment `generation` không, tính lại từ đĩa (`recover` không cắt, không xoá). Oracle "kẹt hợp lệ"
-/// của harness (06b): chạy trong một process tạm trên máy của log, không phải trong chính log.
-pub async fn suspicious_on_disk(generation: Gen) -> vanta_rt::IoResult<bool> {
-    Ok(recover::recover(BugFlags::default())
-        .await?
-        .suspicious(generation))
+/// Đĩa của máy hiện tại còn segment `generation` đọc được không (`recover` không cắt, không xoá). Oracle "kẹt hợp lệ" của
+/// harness: chạy trong một process tạm trên máy của log, không phải trong chính log.
+pub async fn readable_on_disk(generation: Gen) -> vanta_rt::IoResult<bool> {
+    let st = recover::recover(BugFlags::default()).await?;
+    Ok(st.segs.contains_key(&generation))
 }
 
 async fn run_inner(listener: Listener, bugs: BugFlags, genesis: bool) {

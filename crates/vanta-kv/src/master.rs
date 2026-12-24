@@ -6,9 +6,9 @@
 //! | bước | việc |
 //! |---|---|
 //! | 1 | `read(g)` ở coordinator: khoá register, lấy `CoreState` cũ (`value_gen = 0` = genesis) |
-//! | 2 | `Lock{g, of_gen}` tới 3 log cũ; chờ log không nghi ngờ đầu tiên rồi thêm `LOCK_GRACE` cho log còn lại |
-//! | 3 | `RV = min(end)` trên các log không nghi ngờ đã trả lời |
-//! | 4 | giữ log đã trả lời: `InitSegment{g, of_gen, RV}`; thiếu thì tuyển log thay: `InitSegment{g, 0, 0}` + `Fetch`/`Copy` tới `RV` |
+//! | 2 | `Lock{g, of_gen}` tới 3 log cũ; chờ >= 2 log ở >= 2 AZ khác nhau rồi thêm `LOCK_GRACE` cho log còn lại |
+//! | 3 | `RV = max(end)` trên mọi log đã trả lời, kể cả đáng ngờ (`end` = mốc đọc được liền mạch) |
+//! | 4 | giữ log đã trả lời và không đáng ngờ: `InitSegment{g, of_gen, p_i}`; thiếu thì tuyển log thay: `InitSegment{g, 0, 0}`; mọi log được chép `(p_i, RV]` |
 //! | 5 | tuyển resolver (`Resolver::from(RV)`), rồi proxy (chưa mở) |
 //! | 6 | `write(g, CoreState)`; `Rejected` = có master gen cao hơn, thoát |
 //! | 7 | listen, `Sequencer::from(RV)` |
@@ -18,7 +18,7 @@
 //! hỏng, `fd`). Storage tuyển ở genesis và giữ qua các gen (tuyển lại storage chết là việc của 06b). `Probe` là kênh quan
 //! sát của harness, không phải giao thức.
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use vanta_rt::sync::{Either, mpsc, select2};
@@ -35,8 +35,8 @@ use crate::sequencer::{Sequencer, serve_seq};
 use crate::types::{Batch, Gen, Version};
 use crate::worker::{self, WORKER_PORT};
 
-/// Sau log không nghi ngờ đầu tiên trả lời `Lock`, chờ thêm chừng này cho log còn lại (log chậm không bị bỏ lại
-/// không cần thiết, nhưng log chết không làm treo bước 2).
+/// Đã đủ điều kiện chốt `RV` thì chờ thêm chừng này cho log còn lại (log chậm không bị bỏ lại không cần thiết, nhưng log
+/// chết không làm treo bước 2).
 const LOCK_GRACE: Duration = Duration::from_millis(30);
 const RETRY: Duration = Duration::from_millis(10);
 /// Số lần thử tối đa tới một log thay thế trước khi tuyển lại.
@@ -66,9 +66,8 @@ pub struct GenRecord {
 pub struct Probe {
     /// `hits[k-1]`: số master đã chết đúng ở điểm vào bước `k` (`die_at == k`), nhãn crash của cổng A3.
     pub hits: [Cell<u64>; 8],
-    /// Số lần bước 2 xong mà không log nào dùng được vì mọi log đã trả lời đều nghi ngờ (recovery phải thoát chờ log khác; 06b: tỷ lệ
-    /// seed phải chờ vì chỉ còn log nghi ngờ).
-    pub susp_only: Cell<u64>,
+    /// Số lần cả ba log đã trả lời mà chưa đủ 2 log ở 2 AZ (recovery thoát, chờ candidate thử lại).
+    pub lock_short: Cell<u64>,
     /// `(gen, bước, giờ sim ns)` mỗi lần master vào một bước: ngân sách từng bước của cổng thời gian 06b.
     steps: RefCell<Vec<(Gen, u8, u64)>>,
     /// Số lần một master vào bước `k >= 2` khi một gen CAO HƠN đã `read` thành công (zombie: bị fence mà vẫn chạy).
@@ -323,9 +322,20 @@ async fn lock_one(
     }
 }
 
-/// Bước 2-3: log đã khoá, không nghi ngờ, kèm `end`; và `RV = min(end)`. Nhiều log trả lời hơn thì RV thấp hơn: đúng R3,
-/// RV phải là mốc mà MỌI log được giữ đều có.
-async fn step2(cx: &Ctx, old: &CoreState) -> Result<Vec<(usize, Version)>, Stop> {
+/// Một log đã trả lời `Lock` ở bước 2.
+#[derive(Clone, Copy)]
+struct Locked {
+    /// Chỉ số trong `CoreState::logs` của gen cũ.
+    i: usize,
+    /// Mốc đọc được liền mạch của segment gen cũ.
+    end: Version,
+    suspicious: bool,
+}
+
+/// Bước 2: khoá log gen cũ và chờ tới khi có `LockedOk` của >= 2 log ở >= 2 AZ khác nhau, rồi thêm `LOCK_GRACE` cho log còn
+/// lại. Một log bất kỳ có thể nói sai (mất đuôi mà vẫn trông sạch), nhưng hai log ở hai AZ thì không cùng ở AZ xấu. Cả ba đã
+/// trả lời mà chưa đủ thì thoát, candidate thử lại.
+async fn step2(cx: &Ctx, old: &CoreState) -> Result<Vec<Locked>, Stop> {
     let g = cx.p.generation;
     let done = Rc::new(Cell::new(false));
     let (tx, mut rx) = mpsc::channel(3);
@@ -338,44 +348,41 @@ async fn step2(cx: &Ctx, old: &CoreState) -> Result<Vec<(usize, Version)>, Stop>
         });
     }
     drop(tx);
-    let (mut got, mut replied, mut susp) = (Vec::new(), 0, false);
+    let (mut got, mut replied) = (Vec::<Locked>::new(), 0);
     let mut deadline = None;
     let out = loop {
         let wait = deadline.map_or(Duration::from_millis(3_600_000), |d| d - now());
         match select2(Box::pin(rx.recv()), Box::pin(sleep(wait))).await {
             Either::Left(Some((i, res))) => {
                 replied += 1;
-                susp |= matches!(
-                    res,
-                    LockRes::Ok {
-                        suspicious: true,
-                        ..
-                    }
-                );
                 match res {
-                    // D8 (đột biến): log nghi ngờ cũng tham gia `RV`.
-                    LockRes::Ok { end, suspicious } if !suspicious || cx.p.bugs.d8 => {
-                        got.push((i, end));
-                    }
+                    LockRes::Ok { end, suspicious } => got.push(Locked { i, end, suspicious }),
                     LockRes::Fenced => break Err(Stop::Fenced),
-                    LockRes::Ok { .. } | LockRes::Unusable => {}
+                    LockRes::Unusable => {}
                 }
-                if !got.is_empty() && deadline.is_none() {
+                // D19 (đột biến): chốt ngay từ log trả lời đầu tiên.
+                if cx.p.bugs.d19 && !got.is_empty() {
+                    deadline = Some(now());
+                    break Ok(());
+                }
+                let azs: BTreeSet<_> = got.iter().map(|l| cx.az_of(old.logs[l.i])).collect();
+                if azs.len() >= 2 && deadline.is_none() {
                     deadline = Some(now() + LOCK_GRACE);
                 }
                 if replied == 3 {
-                    break Ok(got);
+                    break Ok(());
                 }
             }
-            Either::Left(None) => break Ok(got),
-            Either::Right(()) => break Ok(got),
+            Either::Left(None) | Either::Right(()) => break Ok(()),
         }
     };
     done.set(true);
-    if susp && matches!(&out, Ok(g) if g.is_empty()) {
-        cx.probe.susp_only.set(cx.probe.susp_only.get() + 1);
+    out?;
+    if deadline.is_none() {
+        cx.probe.lock_short.set(cx.probe.lock_short.get() + 1);
+        return Err(Stop::Exit("chưa đủ 2 log ở 2 AZ để chọn RV"));
     }
-    out
+    Ok(got)
 }
 
 /// Gọi `req` tới log `log` (lệnh của master đều idempotent). Lỗi RPC thì nhờ worker dựng lại log (nó có thể vừa chết sau
@@ -523,7 +530,7 @@ async fn copy_history(
 async fn step4(
     cx: &Ctx,
     old: Option<&CoreState>,
-    locked: &[(usize, Version)],
+    locked: &[Locked],
     rv: Version,
 ) -> Result<[Addr; 3], Stop> {
     let g = cx.p.generation;
@@ -532,7 +539,7 @@ async fn step4(
     let mut donors: Vec<Donor> = old.map_or_else(Vec::new, |o| {
         locked
             .iter()
-            .map(|(i, end)| (o.logs[*i], RpcClient::new(o.logs[*i]), *end))
+            .map(|l| (o.logs[l.i], RpcClient::new(o.logs[l.i]), l.end))
             .collect()
     });
     // `RV` vượt `end` của mọi log đã khoá thì không nguồn nào giao được: tính sai `RV`.
@@ -541,9 +548,9 @@ async fn step4(
         "RV vượt end đọc được của mọi log đã khoá"
     );
     if let Some(old) = old {
-        for (i, end) in locked {
-            let a = old.logs[*i];
-            let p_i = (*end).min(rv);
+        for l in locked.iter().filter(|l| !l.suspicious) {
+            let a = old.logs[l.i];
+            let p_i = l.end.min(rv);
             let rpc = RpcClient::<LogReq, LogResp>::new(a);
             let req = LogReq::InitSegment {
                 generation: g,
@@ -637,12 +644,17 @@ async fn recover(
     if enter(3) {
         crash_here().await;
     }
-    // Không log nào trả lời không nghi ngờ: không có RV an toàn, thoát để harness kích lại (log có thể chỉ chậm).
+    // Mọi commit đã ack nằm ở cả ba log, nên log đọc được xa nhất có đủ. Log đáng ngờ vẫn góp: phần đọc được của nó đã qua
+    // crc và nối chuỗi.
     let rv = match &old {
-        // D9 (đột biến): `max` thay `min`.
         Some(_) => {
-            let ends = locked.iter().map(|(_, e)| *e);
-            if cx.p.bugs.d9 { ends.max() } else { ends.min() }
+            // D8 (đột biến): loại log đáng ngờ khỏi `max`.
+            let ends = locked
+                .iter()
+                .filter(|l| !(cx.p.bugs.d8 && l.suspicious))
+                .map(|l| l.end);
+            // D9 (đột biến): `min` thay `max`.
+            if cx.p.bugs.d9 { ends.min() } else { ends.max() }
                 .ok_or(Stop::Exit("không log để chọn RV"))?
         }
         None => 0,

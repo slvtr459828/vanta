@@ -33,6 +33,7 @@
 //! Transaction chạy trong task phụ (`spawn`) của process client (ví dụ transaction "ngủ" của `kv-bank`) chết cùng
 //! process: không tính cho liveness của slot, và ở lúc heal bị giết như mọi thứ của client.
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::rc::Rc;
 
@@ -51,8 +52,8 @@ use vanta_rt::sim::{
 };
 use vanta_rt::sync::{Either, oneshot, select2};
 use vanta_rt::{
-    Duration, Instant, MachineId, ProcessId, Stream, kill, now, process_alive, restart, sleep,
-    spawn, spawn_in, with_rng,
+    Addr, Duration, Instant, MachineId, ProcessId, Stream, kill, now, process_alive, restart,
+    sleep, spawn, spawn_in, with_rng,
 };
 use vanta_sim::{Ctx, HistHasher, HistoryHash, OneFault, Verdict};
 
@@ -883,7 +884,7 @@ pub struct History {
     pub(crate) fin: Option<Fin>,
     pub(crate) stuck: Option<String>,
     /// Heal quá hạn nhưng kẹt là hợp lệ (xem `valid_stuck`): `check_kv` không tính là vi phạm, `stats` đếm riêng.
-    pub(crate) valid_stuck: bool,
+    pub(crate) valid_stuck: Option<ValidStuck>,
     /// Cổng thời gian (`--one-fault`): số đo `*_ns` của lần tiêm duy nhất; rỗng khi không chạy chế độ đó.
     pub(crate) gate: Vec<(&'static str, u64)>,
     /// Số lần `expire` của resolver đã chạy (số đo; không vào digest).
@@ -949,8 +950,8 @@ fn recovery_stats(f: &Fleet) -> Vec<(&'static str, u64)> {
         .map(|(k, h)| (*k, h.get()))
         .collect();
     v.extend([
-        ("susp_only", p.susp_only.get()),
-        ("susp_only_seeds", u64::from(p.susp_only.get() > 0)),
+        ("lock_short", p.lock_short.get()),
+        ("lock_short_seeds", u64::from(p.lock_short.get() > 0)),
         ("zombie_master", p.zombie.get()),
         ("gens_opened", p.opened_gen.get()),
         ("core_crashes", c.core_crashes),
@@ -1065,7 +1066,10 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
     let fin = ctx
         .heal_phase(Box::pin(heal(Rc::clone(&c), Rc::clone(&stage))))
         .await;
-    let valid_stuck = fin.is_none() && valid_stuck(&c.fleet).await;
+    let valid_stuck = match fin {
+        None => valid_stuck(&c.fleet).await,
+        Some(_) => None,
+    };
     let stuck = fin.is_none().then(|| {
         format!(
             "heal phase did not finish within T: stuck at step '{}', slots without a new commit {:?}; {}",
@@ -1108,23 +1112,31 @@ async fn on_machine<T: 'static>(m: MachineId, f: impl Future<Output = T> + 'stat
     r
 }
 
-/// Oracle "kẹt hợp lệ" (06b), tính TỪ TRẠNG THÁI ĐĨA (không từ nhật ký fault) lúc heal quá hạn: kẹt là hợp lệ nếu mọi log của
-/// `CoreState` chốt cuối đều nghi ngờ (recovery không có RV an toàn, ADR-0017 R3), hoặc đa số coordinator `Corrupt` (không đủ
-/// quorum; ngân sách fault chặn ở 1 nên nhánh này chỉ đúng với đột biến D2/D3 hay khi ngân sách bị phá).
-async fn valid_stuck(f: &Fleet) -> bool {
-    let Some(core) = f.probe().confirmed() else {
-        return false;
-    };
-    let mut all_suspect = true;
-    for l in core.logs {
-        let r = on_machine(l.0, log::suspicious_on_disk(core.generation)).await;
-        if !matches!(r, Some(Ok(true))) {
-            all_suspect = false;
-            break;
+/// Oracle "kẹt hợp lệ", tính TỪ TRẠNG THÁI ĐĨA (không từ nhật ký fault) lúc heal quá hạn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValidStuck {
+    /// Bộ log của `CoreState` chốt cuối phủ dưới 3 AZ và các log còn segment đọc được nằm ở dưới 2 AZ (nợ E của M3b):
+    /// recovery không bao giờ đủ điều kiện chọn `RV` (ADR-0017 R3).
+    Logs,
+    /// Đa số coordinator `Corrupt` (không đủ quorum; ngân sách fault chặn ở 1 nên nhánh này chỉ đúng với đột biến D2/D3 hay
+    /// khi ngân sách bị phá).
+    Coordinators,
+}
+
+async fn valid_stuck(f: &Fleet) -> Option<ValidStuck> {
+    let core = f.probe().confirmed()?;
+    let az = |a: Addr| f.env.workers.iter().position(|w| w.0 == a.0).map(|i| i / 3);
+    if core.logs.map(az).into_iter().collect::<BTreeSet<_>>().len() < 3 {
+        let mut readable = BTreeSet::new();
+        for l in core.logs {
+            let r = on_machine(l.0, log::readable_on_disk(core.generation)).await;
+            if matches!(r, Some(Ok(true))) {
+                readable.insert(az(l));
+            }
         }
-    }
-    if all_suspect {
-        return true;
+        if readable.len() < 2 {
+            return Some(ValidStuck::Logs);
+        }
     }
     let mut corrupt = 0;
     for a in f.coords {
@@ -1135,7 +1147,7 @@ async fn valid_stuck(f: &Fleet) -> bool {
             corrupt += 1;
         }
     }
-    corrupt >= 2
+    (corrupt >= 2).then_some(ValidStuck::Coordinators)
 }
 
 /// Phần `check` chung: liveness của heal, log tới barrier, storage phục vụ đúng barrier; rồi `f(txns, log)` là phần riêng
@@ -1151,7 +1163,7 @@ pub(crate) fn check_kv(
         ));
     }
     let Some(fin) = &h.fin else {
-        if h.valid_stuck {
+        if h.valid_stuck.is_some() {
             return Verdict::Pass;
         }
         return Verdict::LivenessViolation(
@@ -1190,7 +1202,11 @@ pub(crate) fn stats(h: &History) -> Vec<(&'static str, u64)> {
         ),
         ("resolver_expires", u64::from(h.expires)),
     ];
-    v.push(("valid_stuck", u64::from(h.valid_stuck)));
+    v.push(("valid_stuck", u64::from(h.valid_stuck.is_some())));
+    v.push((
+        "valid_stuck_logs",
+        u64::from(h.valid_stuck == Some(ValidStuck::Logs)),
+    ));
     v.push(("corrupt_reached_client", h.corrupt.0));
     v.extend(h.gate.iter().copied());
     v.extend(h.rec.iter().copied());

@@ -370,6 +370,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
 
 #[cfg(test)]
 mod tests {
+    use crate::kv_harness::ValidStuck;
     use std::cell::Cell;
     use std::future::Future;
     use std::rc::Rc;
@@ -549,7 +550,7 @@ mod tests {
             expires: 0,
             rec: Vec::new(),
             stuck: Some("heal phase did not finish within T: stuck at step 'barrier'".into()),
-            valid_stuck: false,
+            valid_stuck: None,
             gate: Vec::new(),
             corrupt: (0, None),
         };
@@ -567,7 +568,7 @@ mod tests {
             expires: 0,
             rec: Vec::new(),
             stuck: Some("heal phase did not finish within T".into()),
-            valid_stuck: true,
+            valid_stuck: Some(ValidStuck::Logs),
             gate: Vec::new(),
             corrupt: (0, None),
         };
@@ -584,7 +585,7 @@ mod tests {
             expires: 0,
             rec: Vec::new(),
             stuck: Some("heal phase did not finish within T".into()),
-            valid_stuck: true,
+            valid_stuck: Some(ValidStuck::Logs),
             gate: Vec::new(),
             corrupt: (2, Some("writer-txn 7 read key k01".into())),
         };

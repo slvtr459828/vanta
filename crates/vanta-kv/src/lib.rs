@@ -93,10 +93,14 @@ pub struct BugFlags {
     /// Log (D7): `InitSegment` dùng lại segment của gen trước, cắt tại chỗ về `prefix_rv` rồi đổi tên thành gen mới, thay vì dựng
     /// segment riêng nối tiền tố: recovery dở dang (gen mới chưa chốt) làm mất segment gen cũ mà register còn trỏ tới.
     pub d7: bool,
-    /// Master (D8): `RV = min(end)` tính cả log nghi ngờ (byte sai trong bản ghi đã ack làm `end` của nó thấp): mất commit đã ack.
+    /// Master (D8): loại log đáng ngờ khỏi `RV = max(end)` (đuôi xé làm log có đủ dữ liệu thành đáng ngờ): mất commit đã ack.
     pub d8: bool,
-    /// Master (D9): `RV = max(end)` thay `min`: log ngắn hơn không có `RV`.
+    /// Master (D9): `RV = min(end)` thay `max`: log mất đuôi mà trông sạch kéo `RV` xuống.
     pub d9: bool,
+    /// Master (D19): chốt `RV` từ log trả lời `Lock` đầu tiên, không chờ đủ 2 log ở 2 AZ.
+    pub d19: bool,
+    /// Log (D32, liveness): `Lock` trả cuối segment trên cùng thay mốc đọc được: tiền tố thủng thì `RV` không ai giao được.
+    pub d32: bool,
     /// Master (D10): mở proxy (và sequencer) TRƯỚC `write(g)` ở register: gen chưa chốt nhận commit.
     pub d10: bool,
     /// Resolver (D11): gen mới không trả `TooOld` cho `rv < RV` (bỏ sàn RV, chỉ còn cửa sổ `WINDOW`).
