@@ -407,34 +407,39 @@ async fn call_new(rpc: &RpcClient<LogReq, LogResp>, req: &LogReq) -> Option<LogR
     None
 }
 
-/// Donor của `copy_history`: log đã trả lời `Lock` kèm `end` lúc đó.
+/// Donor của `copy_history`: log đã trả lời `Lock` kèm `end` lúc đó (mốc đọc được).
 type Donor = (Addr, RpcClient<LogReq, LogResp>, Version);
 
-/// Chép lịch sử `(0, rv]` của gen `of_gen` từ `donors` vào segment `g` của log `dst`. `Copy` cuối trả `OkEnd{end}`.
-/// Donor đã trả lời `Lock` với `end >= rv` mà giờ không còn đủ lịch sử tới `rv` (bit rot sau crash máy cắt đuôi segment, hoặc mất
-/// segment: log đó giờ nghi ngờ, đúng R3) bị bỏ khỏi `donors`; log khác của `Lock` vẫn có `end >= rv`. Donor có `end < rv` lúc `Lock`
-/// là `RV` tính sai (D9): assert. Hết donor, hoặc mọi donor im lặng liên tiếp, thì master thoát (`Stop::Exit`): recovery kế `Lock`
-/// lại, log mất dữ liệu khi đó là log nghi ngờ.
+/// Chép `(from, rv]` của gen `of_gen` từ `donors` vào segment `g` của log `dst` (`from` = tiền tố `dst` đã có). `Copy` cuối trả
+/// `OkEnd{end}`. Chỉ donor có `end > from` dùng được; donor đã khai `end > from` mà giờ không còn đoạn đó (bit rot sau crash
+/// máy cắt đuôi segment, hoặc mất segment: log đó giờ nghi ngờ) bị bỏ khỏi `donors`. Hết donor, hoặc mọi donor im lặng liên
+/// tiếp, thì master thoát (`Stop::Exit`): recovery kế `Lock` lại và tính `RV` từ cái còn đọc được.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mỗi tham số là một đầu vào của một lần chép, chỉ gọi từ step4"
+)]
 async fn copy_history(
     dst: &RpcClient<LogReq, LogResp>,
     donors: &mut Vec<Donor>,
     g: Gen,
     of_gen: Gen,
+    mut from: Version,
     rv: Version,
     d14: bool,
     hb: &fd::Progress,
 ) -> Result<bool, Stop> {
-    let mut from = 0;
     let mut d = 0;
     let mut silent = 0;
     loop {
-        let batches: Vec<Batch> = if rv == 0 {
+        // `from >= rv`: chỉ còn `Copy` cuối (rỗng) để lấy `OkEnd`.
+        let batches: Vec<Batch> = if from >= rv {
             Vec::new()
         } else {
-            if donors.is_empty() {
+            let usable: Vec<usize> = (0..donors.len()).filter(|i| donors[*i].2 > from).collect();
+            if usable.is_empty() {
                 return Err(Stop::Exit("không còn log nguồn đủ lịch sử tới RV"));
             }
-            let i = d % donors.len();
+            let i = usable[d % usable.len()];
             match donors[i]
                 .1
                 .call(
@@ -447,10 +452,8 @@ async fn copy_history(
                 )
                 .await
             {
-                // Donor hết lịch sử trước `rv`: không còn batch nào sau `from`. (`from >= rv` thì rỗng là hợp lệ: log đích đã có
-                // tới `rv`, chỉ còn `Copy` cuối để lấy `OkEnd`.)
-                Ok(LogResp::Batches { batches, .. }) if batches.is_empty() && from < rv => {
-                    assert!(donors[i].2 >= rv, "donor không đủ lịch sử tới RV");
+                // Donor khai `end > from` mà không giao được gì sau `from`: đã mất dữ liệu.
+                Ok(LogResp::Batches { batches, .. }) if batches.is_empty() => {
                     let _ = donors.remove(i);
                     continue;
                 }
@@ -462,14 +465,13 @@ async fn copy_history(
                 Ok(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
                 // Donor không còn segment `of_gen` (hoặc chuỗi tiền tố của nó).
                 Ok(LogResp::WrongGen { .. }) => {
-                    assert!(donors[i].2 >= rv, "donor không đủ lịch sử tới RV");
                     let _ = donors.remove(i);
                     continue;
                 }
                 Ok(other) => panic!("master: donor trả {other:?} cho Fetch"),
                 Err(_) => {
                     silent += 1;
-                    if silent > NEW_LOG_TRIES as usize * donors.len() {
+                    if silent > NEW_LOG_TRIES as usize * usable.len() {
                         return Err(Stop::Exit("log nguồn không trả lời"));
                     }
                     revive(donors[i].0).await;
@@ -515,9 +517,9 @@ async fn copy_history(
     }
 }
 
-/// Bước 4: tập log của gen mới. `locked`: `(chỉ số log cũ, end)` của log đã khoá, không nghi ngờ (rỗng ở genesis). Log đã
-/// trả lời được giữ (`InitSegment` nối tiền tố gen cũ tới `rv`); thiếu thì tuyển log thay (máy khác mọi log cũ, ưu tiên AZ
-/// chưa dùng) và chép `(0, rv]` từ log đã khoá.
+/// Bước 4: tập log của gen mới. Mọi log của gen mới nhận `InitSegment{prefix_rv: p_i}` rồi được chép `(p_i, rv]`: log đã
+/// trả lời được giữ với `p_i = min(end_i, rv)` (thiếu đuôi thì bù, đủ thì không chép); thiếu log thì tuyển log thay (máy khác
+/// mọi log cũ, ưu tiên AZ chưa dùng) với `p_i = 0`. `locked`: `(chỉ số log cũ, end)` của log đã khoá (rỗng ở genesis).
 async fn step4(
     cx: &Ctx,
     old: Option<&CoreState>,
@@ -533,30 +535,50 @@ async fn step4(
             .map(|(i, end)| (o.logs[*i], RpcClient::new(o.logs[*i]), *end))
             .collect()
     });
+    // `RV` vượt `end` của mọi log đã khoá thì không nguồn nào giao được: tính sai `RV`.
+    assert!(
+        rv == 0 || donors.iter().any(|d| d.2 >= rv),
+        "RV vượt end đọc được của mọi log đã khoá"
+    );
     if let Some(old) = old {
         for (i, end) in locked {
             let a = old.logs[*i];
+            let p_i = (*end).min(rv);
             let rpc = RpcClient::<LogReq, LogResp>::new(a);
             let req = LogReq::InitSegment {
                 generation: g,
                 prev_gen: old_gen,
-                prefix_rv: rv,
+                prefix_rv: p_i,
             };
             match call(&rpc, a, &req).await {
-                Some(LogResp::Ok) => logs.push(a),
+                Some(LogResp::Ok) => {
+                    // D20 (đột biến): giữ log thiếu đuôi mà không chép.
+                    if p_i < rv
+                        && !cx.p.bugs.d20
+                        && !copy_history(
+                            &rpc,
+                            &mut donors,
+                            g,
+                            old_gen,
+                            p_i,
+                            rv,
+                            cx.p.bugs.d14,
+                            &cx.hb,
+                        )
+                        .await?
+                    {
+                        donors.retain(|d| d.0 != a);
+                        continue;
+                    }
+                    logs.push(a);
+                }
                 Some(LogResp::Locked { .. }) => return Err(Stop::Fenced),
                 Some(LogResp::WrongGen { generation }) if generation > g => {
                     return Err(Stop::Fenced);
                 }
-                // Log đã trả lời `Lock` với `end >= rv` mà giờ mất dữ liệu (segment `of_gen` ngắn hơn `rv` sau bit rot): không giữ,
-                // không làm donor; tuyển log thay và chép từ log còn lại. `end < rv` là `RV` tính sai (D9): assert.
-                Some(LogResp::WrongGen { .. }) => {
-                    assert!(
-                        *end >= rv,
-                        "log trả WrongGen cho InitSegment: RV vượt end đã khoá"
-                    );
-                    donors.retain(|d| d.0 != a);
-                }
+                // `p_i <= end_i` nên log chỉ từ chối khi đã mất dữ liệu sau `Lock` (bit rot): không giữ, không làm donor; tuyển
+                // log thay và chép từ log còn lại.
+                Some(LogResp::WrongGen { .. }) => donors.retain(|d| d.0 != a),
                 // Log không trả lời và không dựng lại được: không giữ, không làm donor.
                 None => donors.retain(|d| d.0 != a),
                 Some(other) => panic!("master: log trả {other:?} cho InitSegment"),
@@ -583,8 +605,8 @@ async fn step4(
             Some(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
             Some(other) => panic!("master: log mới trả {other:?} cho InitSegment"),
         }
-        if old.is_some()
-            && !copy_history(&rpc, &mut donors, g, old_gen, rv, cx.p.bugs.d14, &cx.hb).await?
+        if rv > 0
+            && !copy_history(&rpc, &mut donors, g, old_gen, 0, rv, cx.p.bugs.d14, &cx.hb).await?
         {
             continue;
         }

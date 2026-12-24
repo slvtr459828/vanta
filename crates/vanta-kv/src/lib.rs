@@ -107,6 +107,8 @@ pub struct BugFlags {
     pub d16: bool,
     /// Candidate (D22, liveness): kẹt tính theo `step` đứng yên, bỏ qua `progress`: recovery chép lịch sử dài bị đè mãi.
     pub d22: bool,
+    /// Master (D20): giữ log thiếu đuôi (`InitSegment` tiền tố `end_i`) mà không chép `(end_i, RV]`: lỗ trong chuỗi `prev`.
+    pub d20: bool,
     /// Storage (S1): `commit` lỗi `NoSpace` mà vẫn đặt `D` và dọn RAM `<= D'` như đã bền: cửa sổ `(D cũ, D']` mất khỏi cả RAM lẫn engine.
     pub s1: bool,
     /// Storage (S2): dọn RAM `<= D'` TRƯỚC khi `commit` bền: đọc trong lúc commit chạy, và mọi lượt sau một `NoSpace`, thiếu phần đã dọn.
