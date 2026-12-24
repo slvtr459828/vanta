@@ -1097,7 +1097,10 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
 
 /// Chạy `f` trong một process tạm trên máy `m` (đĩa của máy là thứ cần đọc), chờ tối đa 2 s; `None` nếu quá hạn hoặc không dựng
 /// được process.
-async fn on_machine<T: 'static>(m: MachineId, f: impl Future<Output = T> + 'static) -> Option<T> {
+pub(crate) async fn on_machine<T: 'static>(
+    m: MachineId,
+    f: impl Future<Output = T> + 'static,
+) -> Option<T> {
     let pid = spawn_process_on(m).ok()?;
     let (tx, rx) = oneshot::channel();
     spawn_in(pid, async move {

@@ -75,7 +75,7 @@ pub const H3: u8 = 11;
 pub const D13: u8 = 12;
 pub const D6: u8 = 13;
 pub const D12: u8 = 14;
-/// Mutant của M2a phase 05b: D5 (khoá log không bền), D7 (dùng lại segment gen cũ), D8 (`RV` tính cả log nghi ngờ), D9 (`RV = max`),
+/// Mutant của M2a phase 05b: D5 (khoá log không bền), D7 (dùng lại segment gen cũ), D8 (`RV` loại log nghi ngờ), D9 (`RV = min`),
 /// D10 (proxy mở trước `write`), D11 (resolver mới không `TooOld`), D14 (chép lịch sử bỏ batch cuối).
 pub const D5: u8 = 15;
 pub const D7: u8 = 16;
@@ -104,16 +104,27 @@ pub const S6: u8 = 33;
 /// Để có răng: bit flip chỉ xảy ra lúc crash máy và chỉ ở seed bật fault, nên fixture ép `bitflip_ppm = 1_000_000` và ghi lạnh value 300 B
 /// (bọc 312 B <= `INLINE_MAX`, cell nằm trong lá) để flip rơi vào vùng có dữ liệu thay vì phần trống của trang.
 pub const E1: u8 = 34;
-/// Ablation của M2a phase 06b: đột biến D8 nhưng KHÔNG lịch `LogRot`; chỉ có fault ngẫu nhiên của swarm (crash máy, mất AZ, bit flip).
+/// Ablation của M2a phase 06b: đột biến D8 nhưng KHÔNG lịch `TornShort`; chỉ có fault ngẫu nhiên của swarm (crash máy, mất AZ, bit flip).
 pub const D8_RAND: u8 = 27;
 /// Mutant của M3b phase 01 (`docs/bug-catalog.md`). D22 (liveness): kẹt tính theo bước, bỏ qua số batch đã chép. Lịch `SlowCopy`;
 /// `-ctl` cùng lịch, không đột biến, phải sạch.
 pub const D22: u8 = 35;
 pub const D22_CTL: u8 = 36;
-/// Lịch sử nạp trước của lịch `SlowCopy`: 96 chunk, mỗi chunk trên 90 ms qua mạng chậm, chép khoảng 9 s. Dài hơn `STALL_BASE << 2`
-/// (8 s) nên D22 đè ba lần liền và lần thứ tư không kịp xong trong ngân sách heal; đủ ngắn để bản đúng xong. Phase cắt log phải
-/// giữ nguyên lịch sử này cho hai fixture D22, không thì D22 hết đỏ.
-const SLOW_COPY_PRELOAD: u64 = 24 << 20;
+/// Mutant còn lại của M3b phase 01 (đối chứng `-ctl` = cùng lịch, không đột biến). D19: chốt `RV` từ log trả lời đầu tiên; D20: log
+/// được giữ không chép bù; D32: `Lock` trả `Seg::end()`; D33: không trải lại log ra 3 AZ.
+pub const D9_CTL: u8 = 37;
+pub const D13_CTL: u8 = 38;
+pub const D19: u8 = 39;
+pub const D20: u8 = 40;
+pub const D32: u8 = 41;
+pub const D32_CTL: u8 = 42;
+pub const D33: u8 = 43;
+pub const D33_CTL: u8 = 44;
+pub const D6_CTL: u8 = 45;
+/// Lịch sử nạp trước của lịch `SlowCopy`: 192 chunk, mỗi chunk hơn 50 ms qua mạng chậm (donor thường cùng máy với master nên
+/// chỉ `Copy` đi qua mạng), chép khoảng 10 s. Dài hơn `STALL_BASE << 2` (8 s) nên D22 đè ba lần liền và lần thứ tư không kịp xong
+/// trong ngân sách heal; đủ ngắn để bản đúng xong. Phase cắt log phải giữ nguyên lịch sử này cho hai fixture D22, không thì D22 hết đỏ.
+const SLOW_COPY_PRELOAD: u64 = 48 << 20;
 
 /// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
 pub struct KvRandom<const BUG: u8>;
@@ -220,7 +231,12 @@ impl<const BUG: u8> Scenario for KvRandom<BUG> {
     type State = Cell<u64>;
     const SCHED: Sched = match BUG {
         D5 | D5_CTL => Sched::LockedLogsRestart,
-        D8 | D8_CTL => Sched::LogRot,
+        D8 | D8_CTL => Sched::TornShort,
+        D9 | D9_CTL | D19 | D20 => Sched::TailLoss,
+        D13 | D13_CTL => Sched::CutAck,
+        D32 | D32_CTL => Sched::PrefixHole,
+        D6 | D6_CTL => Sched::LostTail,
+        D33 | D33_CTL => Sched::Respread,
         D10 | D10_CTL => Sched::HalfWrite,
         D11 | D11_CTL => Sched::StaleCommit,
         D22 | D22_CTL => Sched::SlowCopy,
@@ -296,6 +312,15 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         D8_RAND => "kv-d8-rand",
         D22 => "kv-d22",
         D22_CTL => "kv-d22-ctl",
+        D9_CTL => "kv-d9-ctl",
+        D13_CTL => "kv-d13-ctl",
+        D19 => "kv-d19",
+        D20 => "kv-d20",
+        D32 => "kv-d32",
+        D32_CTL => "kv-d32-ctl",
+        D33 => "kv-d33",
+        D33_CTL => "kv-d33-ctl",
+        D6_CTL => "kv-d6-ctl",
         S1 => "kv-s1",
         S2 => "kv-s2",
         S3 => "kv-s3",
@@ -347,6 +372,10 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             d14: BUG == D14,
             d16: BUG == D16,
             d22: BUG == D22,
+            d19: BUG == D19,
+            d20: BUG == D20,
+            d32: BUG == D32,
+            d33: BUG == D33,
             s1: BUG == S1,
             s2: BUG == S2,
             s3: BUG == S3,
@@ -423,7 +452,8 @@ mod tests {
             return;
         }
         let mut in_log = 0;
-        for seed in 0..8 {
+        // Ca "Unknown đã vào log" xuất hiện khoảng 1/5 seed (dải 0..8 không còn seed nào sau luật `RV = max`).
+        for seed in 0..24 {
             let (txns, gens, fin) = run(seed, async move {
                 let c = cluster().await;
                 let core = c.fleet.stable_core().expect("gen khoẻ sau boot");

@@ -111,14 +111,14 @@ fn kv_bank_reaches_resolver_expire_and_too_old() {
 const BUGS: [(&str, u64); 10] = [
     ("kv-noresolver", 0),
     ("kv-k1", 0),
-    ("kv-k2", 9),
+    ("kv-k2", 11),
     ("kv-k3", 24),
     ("kv-k4", 0),
     ("kv-k5", 1),
     ("kv-k6", 0),
     ("kv-k9", 0),
     ("kv-k10", 1),
-    ("kv-c1", 12),
+    ("kv-c1", 6),
 ];
 
 #[test]
@@ -157,25 +157,28 @@ fn try_run(name: &str, seed: u64) -> Result<SeedReport, String> {
     })
 }
 
-/// Fixture M2a (phase 05b) và K7 (về bảng sau khi checker đo lại tuổi `too_old` theo `WINDOW`): (workload, seed fail thấp
-/// nhất ở dải đã đo). K7 p thấp (2/10^4) nên bảng này KHÔNG quét các seed nhỏ hơn như `BUGS`; test chỉ khẳng định seed đó đỏ
-/// (verdict hoặc panic) và repro cho đúng kết quả cũ. D5/D8/D10/D11 chạy lịch chaos tường minh (`kv_sched`).
-const M2A_BUGS: [(&str, u64); 12] = [
+/// Fixture M2a (phase 05b), M3b phase 1a và K7: (workload, seed fail thấp nhất ở dải đã đo). K7 p thấp (2/10^4) nên bảng này KHÔNG
+/// quét các seed nhỏ hơn như `BUGS`; test chỉ khẳng định seed đó đỏ (verdict hoặc panic) và repro cho đúng kết quả cũ.
+/// D5/D6/D8/D9/D10/D11/D13/D19/D20/D32/D33 chạy lịch chaos tường minh (`kv_sched`). D22 không nằm đây: mỗi seed chép 48 MiB.
+const M2A_BUGS: [(&str, u64); 16] = [
     // K7 (kv-bank, p ~ 7/10^4): seed đỏ thấp nhất của 10^4 seed GitHub (run 51127839526), repro cùng digest ở local.
     ("kv-k7", 906),
-    // Seed bên dưới đo lại sau khi `kv-random` thêm transaction ghi lạnh, scan lạnh và đọc cũ (`SEED_EPOCH` 20), 300 seed đầu mỗi mutant;
-    // đo lại ở phase 04b (value tự mô tả đổi digest): chỉ `kv-d16` đổi (0 -> 16).
-    ("kv-d5", 4),
-    ("kv-d6", 4),
+    // Seed bên dưới đo ở M3b phase 1a (luật `RV` mới đổi digest mọi recovery).
+    ("kv-d5", 1),
+    ("kv-d6", 71),
     ("kv-d7", 1),
     ("kv-d8", 1),
-    ("kv-d9", 4),
-    ("kv-d10", 205),
-    ("kv-d11", 27),
+    ("kv-d9", 1),
+    ("kv-d10", 255),
+    ("kv-d11", 1),
     ("kv-d12", 0),
-    ("kv-d13", 37),
-    ("kv-d14", 2),
-    ("kv-d16", 16),
+    ("kv-d13", 2),
+    ("kv-d14", 1),
+    ("kv-d16", 0),
+    ("kv-d19", 3),
+    ("kv-d20", 1),
+    ("kv-d32", 11),
+    ("kv-d33", 4),
 ];
 
 #[test]
@@ -202,15 +205,15 @@ fn m2a_mutants_fail_at_their_first_seed_and_repro_is_identical() {
 /// `kv-random` có transaction ghi lạnh, scan lạnh và đọc cũ cho các điều kiện đó. Cột 3 là prefix của vi phạm (`""` = loại nào cũng được).
 const S_BUGS: [(&str, u64, &str); 7] = [
     ("kv-s1", 45, ""),
-    ("kv-s2", 11, ""),
-    ("kv-s3", 63, ""),
+    ("kv-s2", 24, ""),
+    ("kv-s3", 57, ""),
     ("kv-s4", 8, ""),
-    ("kv-s5", 1, ""),
+    ("kv-s5", 23, ""),
     ("kv-s6", 132, ""),
     // Mutant engine E1 trên đường storage (phase 04b): seed đỏ thấp nhất của 3000 seed (fixture ép bit flip và ghi lạnh 300 B, xem `E1`).
     // `corrupt_reached_client` là phép kiểm phát hiện sớm có tên riêng (không cần mô hình, byte rác không vào history); witness cũng bắt được
     // nếu byte rác vào history, nên cột 3 ghim tên vi phạm để bảng không đỏ vì lý do khác.
-    ("kv-e1", 489, "corrupt_reached_client"),
+    ("kv-e1", 42, "corrupt_reached_client"),
 ];
 
 #[test]
@@ -236,7 +239,17 @@ fn explicit_schedules_are_clean_on_the_correct_system() {
     if !SIM_BACKEND {
         return;
     }
-    for name in ["kv-d5-ctl", "kv-d8-ctl", "kv-d10-ctl", "kv-d11-ctl"] {
+    for name in [
+        "kv-d5-ctl",
+        "kv-d6-ctl",
+        "kv-d8-ctl",
+        "kv-d9-ctl",
+        "kv-d10-ctl",
+        "kv-d11-ctl",
+        "kv-d13-ctl",
+        "kv-d32-ctl",
+        "kv-d33-ctl",
+    ] {
         for seed in 0..20 {
             assert_eq!(run(name, seed).verdict, Verdict::Pass, "{name} seed {seed}");
         }

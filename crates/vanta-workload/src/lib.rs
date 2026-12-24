@@ -26,7 +26,7 @@ pub mod witness;
 use vanta_sim::Entry;
 
 /// Registry: mảng tĩnh con trỏ hàm, không trạng thái. `golden: true` = vào `golden/digests.txt`.
-pub static WORKLOADS: [Entry; 90] = [
+pub static WORKLOADS: [Entry; 99] = [
     Entry::of::<smoke::Smoke<false>>(true),
     // Fixture của harness: workload này CỐ Ý fail khi một điểm `buggify!()` nổ (cho test repro/exit code).
     Entry::of::<smoke::Smoke<true>>(false),
@@ -112,6 +112,15 @@ pub static WORKLOADS: [Entry; 90] = [
     Entry::of::<kv_random::KvRandom<{ kv_random::D8_RAND }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::D22 }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::D22_CTL }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D9_CTL }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D13_CTL }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D19 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D20 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D32 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D32_CTL }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D33 }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D33_CTL }>>(false),
+    Entry::of::<kv_random::KvRandom<{ kv_random::D6_CTL }>>(false),
     // Mutant S1..S6 của storage trên engine (M3a phase 04a): fixture CỐ Ý fail, không golden.
     Entry::of::<kv_random::KvRandom<{ kv_random::S1 }>>(false),
     Entry::of::<kv_random::KvRandom<{ kv_random::S2 }>>(false),
