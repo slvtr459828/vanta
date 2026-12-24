@@ -101,6 +101,8 @@ pub struct BugFlags {
     pub d19: bool,
     /// Log (D32, liveness): `Lock` trả cuối segment trên cùng thay mốc đọc được: tiền tố thủng thì `RV` không ai giao được.
     pub d32: bool,
+    /// Master (D33, liveness): không trải lại log ra 3 AZ sau khi một AZ về: mất thêm một log là không còn đủ 2 AZ.
+    pub d33: bool,
     /// Master (D10): mở proxy (và sequencer) TRƯỚC `write(g)` ở register: gen chưa chốt nhận commit.
     pub d10: bool,
     /// Resolver (D11): gen mới không trả `TooOld` cho `rv < RV` (bỏ sàn RV, chỉ còn cửa sổ `WINDOW`).

@@ -78,7 +78,15 @@ pub struct Progress {
 
 /// Gửi `Hb` mỗi `HB_PERIOD` tới `target`. Lỗi RPC (rớt kết nối, timeout) chưa là "chết": thử lại tới khi quá `T_FD` kể từ ack
 /// cuối. `give_up`: trả về khi quá hạn đó (vai trò chết); không thì tiếp tục mãi (candidate có thể tạm không với tới được).
-pub async fn beat(target: Addr, generation: Gen, progress: Rc<Progress>, give_up: bool) {
+/// `streak`: mốc bắt đầu chuỗi ack liên tục hiện tại. Đứt khi quá `T_FD` không có ack (cùng ngưỡng nghi chết): một lần rớt
+/// kết nối chưa phải là mất liên lạc.
+pub async fn beat(
+    target: Addr,
+    generation: Gen,
+    progress: Rc<Progress>,
+    give_up: bool,
+    streak: Rc<Cell<Option<Instant>>>,
+) {
     let rpc = RpcClient::<CtlReq, CtlResp>::new(target);
     let mut last_ack = now();
     loop {
@@ -89,8 +97,12 @@ pub async fn beat(target: Addr, generation: Gen, progress: Rc<Progress>, give_up
         };
         if rpc.call(&q, T_FD).await.is_ok() {
             last_ack = now();
-        } else if give_up && now() - last_ack >= T_FD {
-            return;
+            streak.set(streak.get().or(Some(last_ack)));
+        } else if now() - last_ack >= T_FD {
+            streak.set(None);
+            if give_up {
+                return;
+            }
         }
         sleep(HB_PERIOD).await;
     }

@@ -194,6 +194,7 @@ async fn role_main(
             workers: env.workers.clone(),
             me: addr,
             bugs,
+            respread: arg,
         };
         let why = master::run(p, Rc::clone(&env.probe)).await;
         master::exit(&env.probe, generation, why).await;

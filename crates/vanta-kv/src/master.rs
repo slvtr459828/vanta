@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use vanta_rt::sync::{Either, mpsc, select2};
-use vanta_rt::{Addr, Duration, MachineId, crash_self, net, now, sleep, spawn};
+use vanta_rt::{Addr, Duration, Instant, MachineId, crash_self, net, now, sleep, spawn};
 
 use crate::BugFlags;
 use crate::RPC_TIMEOUT;
@@ -39,6 +39,12 @@ use crate::worker::{self, WORKER_PORT};
 /// chết không làm treo bước 2).
 const LOCK_GRACE: Duration = Duration::from_millis(30);
 const RETRY: Duration = Duration::from_millis(10);
+/// Bộ log phủ dưới 3 AZ thì candidate của AZ thiếu phải ack `Hb` liên tục chừng này (nhân đôi sau mỗi lần trải lại không
+/// thành, tối đa `2^RESPREAD_MAX`) rồi master mới bàn giao để trải lại.
+const RESPREAD_AFTER: Duration = Duration::from_secs(3);
+const RESPREAD_MAX: u64 = 6;
+/// Lý do bàn giao khi trải lại log (`handoff` đọc để tăng mức giãn).
+const RESPREAD: &str = "trải lại log ra 3 AZ";
 /// Số lần thử tối đa tới một log thay thế trước khi tuyển lại.
 const NEW_LOG_TRIES: u32 = 4;
 /// Trạng thái recovery của một gen, harness đọc.
@@ -177,6 +183,8 @@ pub struct Params {
     pub me: Addr,
     /// Cờ đột biến D8, D9, D10, D14 (mặc định tắt).
     pub bugs: BugFlags,
+    /// Số lần liền trước đã trải lại log mà bộ log vẫn phủ dưới 3 AZ (`Recruit(Master).arg`).
+    pub respread: u64,
 }
 
 /// Lý do recovery dừng.
@@ -196,6 +204,10 @@ struct Ctx {
     hb: Rc<fd::Progress>,
     /// Gửi vào khi cần recovery gen kế: một vai trò không ack `Hb`, hoặc proxy báo `LogStuck`.
     dead: mpsc::Sender<&'static str>,
+    /// Chuỗi ack `Hb` liên tục của candidate mỗi AZ.
+    streaks: [Rc<Cell<Option<Instant>>>; 3],
+    /// Bộ log của gen này, khi đã `write` xong.
+    logs: Cell<Option<[Addr; 3]>>,
 }
 
 impl Ctx {
@@ -205,6 +217,13 @@ impl Ctx {
             .iter()
             .position(|w| w.0 == a.0)
             .map(|i| i / 3)
+    }
+
+    /// AZ không có log nào trong `logs`.
+    fn missing_azs(&self, logs: &[Addr]) -> Vec<usize> {
+        (0..3)
+            .filter(|z| !logs.iter().any(|a| self.az_of(*a) == Some(*z)))
+            .collect()
     }
 
     /// Thứ tự thử tuyển `role` (khởi đầu xoay theo gen và `salt` để vai trò không dồn vào một máy): máy ở AZ chưa dùng
@@ -535,7 +554,8 @@ async fn step4(
 ) -> Result<[Addr; 3], Stop> {
     let g = cx.p.generation;
     let old_gen = old.map_or(0, |o| o.generation);
-    let mut logs: Vec<Addr> = Vec::new();
+    // Log của gen mới kèm mốc đã có trước khi chép bù (log thay: `rv`).
+    let mut logs: Vec<(Addr, Version)> = Vec::new();
     let mut donors: Vec<Donor> = old.map_or_else(Vec::new, |o| {
         locked
             .iter()
@@ -577,7 +597,7 @@ async fn step4(
                         donors.retain(|d| d.0 != a);
                         continue;
                     }
-                    logs.push(a);
+                    logs.push((a, p_i));
                 }
                 Some(LogResp::Locked { .. }) => return Err(Stop::Fenced),
                 Some(LogResp::WrongGen { generation }) if generation > g => {
@@ -594,32 +614,79 @@ async fn step4(
     }
     let avoid: Vec<MachineId> = old.map_or_else(Vec::new, |o| o.logs.iter().map(|a| a.0).collect());
     while logs.len() < 3 {
-        let taken: Vec<usize> = logs.iter().filter_map(|a| cx.az_of(*a)).collect();
+        let taken: Vec<usize> = logs.iter().filter_map(|(a, _)| cx.az_of(*a)).collect();
         let mut avoid = avoid.clone();
-        avoid.extend(logs.iter().map(|a| a.0));
+        avoid.extend(logs.iter().map(|(a, _)| a.0));
         let order = cx.order(logs.len(), &avoid, &taken);
         let a = cx.recruit(&order, Role::Log, 0, Vec::new()).await;
-        let rpc = RpcClient::<LogReq, LogResp>::new(a);
-        let req = LogReq::InitSegment {
-            generation: g,
-            prev_gen: 0,
-            prefix_rv: 0,
-        };
-        match call_new(&rpc, &req).await {
-            None => continue,
-            Some(LogResp::Ok) => {}
-            Some(LogResp::Locked { .. }) => return Err(Stop::Fenced),
-            Some(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
-            Some(other) => panic!("master: log mới trả {other:?} cho InitSegment"),
+        if seed_log(cx, a, &mut donors, old_gen, rv).await? {
+            logs.push((a, rv));
         }
-        if rv > 0
-            && !copy_history(&rpc, &mut donors, g, old_gen, 0, rv, cx.p.bugs.d14, &cx.hb).await?
-        {
-            continue;
-        }
-        logs.push(a);
     }
-    Ok([logs[0], logs[1], logs[2]])
+    // Hai log giữ lại chung một AZ: thử MỘT lượt trên các máy của AZ thiếu, được thì bỏ log trùng có `end` thấp hơn. Không
+    // được thì giữ nguyên, `lead` chờ AZ đó về rồi bàn giao. D33 (đột biến): không trải lại.
+    let addrs: Vec<Addr> = logs.iter().map(|l| l.0).collect();
+    if let Some(z) = cx.missing_azs(&addrs).first().copied()
+        && !cx.p.bugs.d33
+    {
+        let mut avoid = avoid.clone();
+        avoid.extend(addrs.iter().map(|a| a.0));
+        for i in cx.order(3, &avoid, &[]) {
+            if i / 3 != z {
+                continue;
+            }
+            let req = WorkerReq::Recruit {
+                role: Role::Log,
+                generation: g,
+                arg: 0,
+                addrs: Vec::new(),
+            };
+            let Ok(WorkerResp::Recruited { addr }) = cx.workers[i].call(&req, RPC_TIMEOUT).await
+            else {
+                continue;
+            };
+            if !seed_log(cx, addr, &mut donors, old_gen, rv).await? {
+                continue;
+            }
+            let dup = (0..3)
+                .filter(|k| {
+                    let az = cx.az_of(logs[*k].0);
+                    logs.iter().filter(|l| cx.az_of(l.0) == az).count() > 1
+                })
+                .min_by_key(|k| logs[*k].1);
+            if let Some(k) = dup {
+                logs[k] = (addr, rv);
+            }
+            break;
+        }
+    }
+    Ok([logs[0].0, logs[1].0, logs[2].0])
+}
+
+/// Dựng segment gen mới trên log vừa tuyển tại `a` (`InitSegment` không tiền tố, rồi chép toàn bộ tới `rv`). `false`: log
+/// không trả lời.
+async fn seed_log(
+    cx: &Ctx,
+    a: Addr,
+    donors: &mut Vec<Donor>,
+    old_gen: Gen,
+    rv: Version,
+) -> Result<bool, Stop> {
+    let g = cx.p.generation;
+    let rpc = RpcClient::<LogReq, LogResp>::new(a);
+    let req = LogReq::InitSegment {
+        generation: g,
+        prev_gen: 0,
+        prefix_rv: 0,
+    };
+    match call_new(&rpc, &req).await {
+        None => return Ok(false),
+        Some(LogResp::Ok) => {}
+        Some(LogResp::Locked { .. }) => return Err(Stop::Fenced),
+        Some(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
+        Some(other) => panic!("master: log mới trả {other:?} cho InitSegment"),
+    }
+    Ok(rv == 0 || copy_history(&rpc, donors, g, old_gen, 0, rv, cx.p.bugs.d14, &cx.hb).await?)
 }
 
 /// Bước 1-6. `enter(k)` chạy ở điểm vào mỗi bước (tiến độ, zombie, nhãn crash): `true` = chết ở đây.
@@ -737,7 +804,7 @@ async fn recover(
     for (why, a) in named {
         let dead = cx.dead.clone();
         let _ = spawn(async move {
-            fd::beat(fd::ctl_of(a), g, Rc::default(), true).await;
+            fd::beat(fd::ctl_of(a), g, Rc::default(), true, Rc::default()).await;
             let _ = dead.send(why).await;
         });
     }
@@ -774,8 +841,9 @@ pub async fn run(p: Params, probe: Rc<Probe>) -> &'static str {
     let cc = coord::Client::new(coords);
     let hb = Rc::new(fd::Progress::default());
     hb.step.set(1);
-    for a in fd::candidates(&p.workers) {
-        let _ = spawn(fd::beat(a, g, Rc::clone(&hb), false));
+    let streaks: [Rc<Cell<Option<Instant>>>; 3] = Default::default();
+    for (a, streak) in fd::candidates(&p.workers).into_iter().zip(&streaks) {
+        let _ = spawn(fd::beat(a, g, Rc::clone(&hb), false, Rc::clone(streak)));
     }
     let (dead, mut rx) = mpsc::channel(8);
     if let Ok(l) = net::listen(fd::ctl_of(me).1) {
@@ -788,6 +856,8 @@ pub async fn run(p: Params, probe: Rc<Probe>) -> &'static str {
         workers,
         dead,
         hb,
+        streaks,
+        logs: Cell::new(None),
     };
     match select2(Box::pin(lead(&cx, &cc)), Box::pin(rx.recv())).await {
         Either::Left(why) => why,
@@ -830,6 +900,16 @@ async fn lead(cx: &Ctx, cc: &coord::Client) -> &'static str {
             .call(&LogReq::Retire { generation: g }, RPC_TIMEOUT)
             .await;
     }
+    cx.logs.set(Some(core.logs));
+    let missing = cx.missing_azs(&core.logs);
+    if !missing.is_empty() && !cx.p.bugs.d33 {
+        let wait = Duration::from_nanos(RESPREAD_AFTER.as_nanos() << cx.p.respread);
+        let back = |z: &usize| cx.streaks[*z].get().is_some_and(|s| now() - s >= wait);
+        while !missing.iter().any(back) {
+            sleep(fd::HB_PERIOD).await;
+        }
+        let _ = cx.dead.send(RESPREAD).await;
+    }
     std::future::pending().await
 }
 
@@ -841,10 +921,17 @@ async fn handoff(cx: &Ctx, cc: &coord::Client, why: &'static str) -> &'static st
         return "gen mới hơn";
     }
     let me = cx.p.workers.iter().position(|w| w.0 == cx.p.me.0);
+    // Mức giãn trải lại đi theo chuỗi bàn giao: về 0 khi bộ log đã phủ 3 AZ.
+    let spread = cx.logs.get().is_some_and(|l| cx.missing_azs(&l).is_empty());
+    let respread = match why {
+        _ if spread => 0,
+        RESPREAD => (cx.p.respread + 1).min(RESPREAD_MAX),
+        _ => cx.p.respread,
+    };
     let req = WorkerReq::Recruit {
         role: Role::Master,
         generation: g + 1,
-        arg: 0,
+        arg: respread,
         addrs: Vec::new(),
     };
     if let Some(i) = me {
