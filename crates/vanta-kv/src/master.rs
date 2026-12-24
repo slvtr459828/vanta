@@ -193,6 +193,8 @@ struct Ctx {
     p: Params,
     probe: Rc<Probe>,
     workers: Vec<RpcClient<WorkerReq, WorkerResp>>,
+    /// Tiến độ recovery (`Hb` tới candidate).
+    hb: Rc<fd::Progress>,
     /// Gửi vào khi cần recovery gen kế: một vai trò không ack `Hb`, hoặc proxy báo `LogStuck`.
     dead: mpsc::Sender<&'static str>,
 }
@@ -420,6 +422,7 @@ async fn copy_history(
     of_gen: Gen,
     rv: Version,
     d14: bool,
+    hb: &fd::Progress,
 ) -> Result<bool, Stop> {
     let mut from = 0;
     let mut d = 0;
@@ -479,6 +482,7 @@ async fn copy_history(
         let mut batches = batches;
         let last_v = batches.last().map_or(from, |b| b.0);
         let last = last_v >= rv;
+        let sent = batches.len() as u64;
         // D14 (đột biến): chunk cuối bỏ batch `RV`.
         if d14 && last {
             batches.pop();
@@ -489,7 +493,11 @@ async fn copy_history(
             chunk: batches,
             last,
         };
-        match call_new(dst, &req).await {
+        let resp = call_new(dst, &req).await;
+        if matches!(resp, Some(LogResp::Ok | LogResp::OkEnd { .. })) {
+            hb.copied.set(hb.copied.get() + sent);
+        }
+        match resp {
             None => return Ok(false),
             Some(LogResp::Ok) if !last => from = last_v,
             Some(LogResp::OkEnd { end }) if last => {
@@ -575,7 +583,9 @@ async fn step4(
             Some(LogResp::WrongGen { generation }) if generation > g => return Err(Stop::Fenced),
             Some(other) => panic!("master: log mới trả {other:?} cho InitSegment"),
         }
-        if old.is_some() && !copy_history(&rpc, &mut donors, g, old_gen, rv, cx.p.bugs.d14).await? {
+        if old.is_some()
+            && !copy_history(&rpc, &mut donors, g, old_gen, rv, cx.p.bugs.d14, &cx.hb).await?
+        {
             continue;
         }
         logs.push(a);
@@ -683,7 +693,6 @@ async fn recover(
         at_ns: now().as_nanos(),
     });
     // Từ đây vai trò nào của gen không ack `Hb` trong `T_FD` thì recovery gen kế được kích (`run`).
-    let zero = Rc::new(Cell::new(0));
     let named = [
         ("hb proxy", core.proxy),
         ("hb resolver", core.resolver),
@@ -692,9 +701,9 @@ async fn recover(
         ("hb log2", core.logs[2]),
     ];
     for (why, a) in named {
-        let (zero, dead) = (Rc::clone(&zero), cx.dead.clone());
+        let dead = cx.dead.clone();
         let _ = spawn(async move {
-            fd::beat(fd::ctl_of(a), g, zero, true).await;
+            fd::beat(fd::ctl_of(a), g, Rc::default(), true).await;
             let _ = dead.send(why).await;
         });
     }
@@ -729,9 +738,10 @@ async fn serve_ctl(listener: vanta_rt::Listener, g: Gen, dead: mpsc::Sender<&'st
 pub async fn run(p: Params, probe: Rc<Probe>) -> &'static str {
     let (g, me, coords) = (p.generation, p.me, p.coords);
     let cc = coord::Client::new(coords);
-    let step = Rc::new(Cell::new(1));
+    let hb = Rc::new(fd::Progress::default());
+    hb.step.set(1);
     for a in fd::candidates(&p.workers) {
-        let _ = spawn(fd::beat(a, g, Rc::clone(&step), false));
+        let _ = spawn(fd::beat(a, g, Rc::clone(&hb), false));
     }
     let (dead, mut rx) = mpsc::channel(8);
     if let Ok(l) = net::listen(fd::ctl_of(me).1) {
@@ -743,18 +753,19 @@ pub async fn run(p: Params, probe: Rc<Probe>) -> &'static str {
         probe,
         workers,
         dead,
+        hb,
     };
-    match select2(Box::pin(lead(&cx, &cc, &step)), Box::pin(rx.recv())).await {
+    match select2(Box::pin(lead(&cx, &cc)), Box::pin(rx.recv())).await {
         Either::Left(why) => why,
         Either::Right(why) => handoff(&cx, &cc, why.unwrap_or("kênh đóng")).await,
     }
 }
 
 /// Recovery 8 bước rồi phục vụ; chỉ trả khi master phải thoát.
-async fn lead(cx: &Ctx, cc: &coord::Client, step: &Cell<u8>) -> &'static str {
+async fn lead(cx: &Ctx, cc: &coord::Client) -> &'static str {
     let (g, me, p_d10) = (cx.p.generation, cx.p.me, cx.p.bugs.d10);
     let enter = |k: u8| {
-        step.set(k);
+        cx.hb.step.set(k);
         cx.probe.enter(g, k)
     };
     let core = match recover(cx, cc, &enter).await {
@@ -778,7 +789,7 @@ async fn lead(cx: &Ctx, cc: &coord::Client, step: &Cell<u8>) -> &'static str {
     }
     cx.probe.set(g, GenState::Opened);
     cx.probe.opened_gen.set(cx.probe.opened_gen.get().max(g));
-    step.set(0);
+    cx.hb.step.set(0);
     for a in core.logs {
         let rpc = RpcClient::<LogReq, LogResp>::new(a);
         let _ = rpc

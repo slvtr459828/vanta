@@ -95,6 +95,9 @@ pub(crate) trait Scenario: 'static {
 
     /// Lịch chaos tường minh của fixture (`kv_sched`); bản đúng không có.
     const SCHED: Sched = Sched::None;
+
+    /// Lịch sử tối thiểu (byte) nạp trước client và fault, cho lịch cần bước chép dài (D22). `--preload-bytes` lớn hơn thì thắng.
+    const PRELOAD: u64 = 0;
 }
 
 // ---- Value tự mô tả (M3a phase 04b) ------------------------------------------------------------------------------------
@@ -966,7 +969,7 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
     let topo = topology();
     let c = Cluster::<S>::boot(&topo, bugs).await;
     S::setup(&c.rec, &c.root_client()).await;
-    preload(&c, ctx.preload_bytes).await;
+    preload(&c, ctx.preload_bytes.max(S::PRELOAD)).await;
     c.start_clients();
 
     // Crash máy và mất AZ do harness (`domain_loop`, một miền một lúc, rồi bật lại): `Driver` dùng `Targets.machines` cho cả
@@ -1005,7 +1008,10 @@ pub(crate) async fn run_kv<S: Scenario>(ctx: Ctx, bugs: BugFlags) -> History {
         chaos(cc, faults, end).await;
         let _ = done_tx.send(());
     });
-    if S::SCHED != Sched::None && ctx.faults.crash_process_every.as_nanos() > 0 {
+    // `SlowCopy` chạy không fault ngẫu nhiên (xem `kv_random`): nó không chờ núm crash.
+    if S::SCHED != Sched::None
+        && (ctx.faults.crash_process_every.as_nanos() > 0 || S::SCHED == Sched::SlowCopy)
+    {
         let (cc, faults) = (Rc::clone(&c), ctx.faults);
         let _ = spawn(kv_sched::run(cc, faults, end));
     }

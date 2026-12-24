@@ -23,7 +23,7 @@ use vanta_kv::fd;
 use vanta_kv::msg::{PxReq, PxResp};
 use vanta_kv::rpc::RpcClient;
 use vanta_kv::types::Mutation;
-use vanta_rt::sim::{self, Cut, Domain, FaultConfig, spawn_process_on};
+use vanta_rt::sim::{self, Cut, Domain, FaultConfig, Link, spawn_process_on};
 use vanta_rt::sync::oneshot;
 use vanta_rt::{Duration, Instant, IoBuf, disk, kill, now, process_alive, sleep, spawn_in};
 
@@ -39,6 +39,7 @@ pub(crate) enum Sched {
     LogRot,
     HalfWrite,
     StaleCommit,
+    SlowCopy,
 }
 
 /// Số lần tối đa mỗi seed (mỗi lần kéo theo một recovery thêm).
@@ -60,7 +61,12 @@ pub(crate) async fn run<S: Scenario>(c: Rc<Cluster<S>>, faults: FaultConfig, end
             Sched::HalfWrite if faults.partition_every.as_nanos() > 0 => half_write(&c).await,
             Sched::HalfWrite => return,
             Sched::StaleCommit => stale_commit(&c).await,
+            Sched::SlowCopy => slow_copy(&c).await,
         };
+        // Lịch giữ một máy tắt tới hết seed thì chạy đúng một lần.
+        if done && S::SCHED == Sched::SlowCopy {
+            return;
+        }
         runs += u32::from(done);
     }
 }
@@ -192,6 +198,50 @@ async fn log_rot<S: Scenario>(c: &Rc<Cluster<S>>) -> bool {
         f.respawn_log(&row);
     }
     true
+}
+
+/// Trễ một chiều giữa hai máy worker của lịch `SlowCopy`: một vòng 44 ms vẫn dưới `CONNECT_TIMEOUT` (50 ms, nên còn mở được kết
+/// nối mới), `RPC_TIMEOUT` và `T_FD`, nhưng mỗi chunk chép (`Fetch` rồi `Copy`) tốn hơn 90 ms.
+const SLOW_BASE: Duration = Duration::from_millis(22);
+
+/// Chôn một log (chết tới hết seed, `Fleet::bury_log`) rồi làm chậm mạng giữa mọi máy worker: recovery kế phải chép cả lịch sử đã nạp
+/// (`Scenario::PRELOAD`) sang log thay thế, lâu hơn `STALL_BASE << 2`. Bản đúng tính tiến độ theo batch đã chép nên chờ được.
+async fn slow_copy<S: Scenario>(c: &Rc<Cluster<S>>) -> bool {
+    let f = &c.fleet;
+    let Some(core) = f.stable_core() else {
+        return false;
+    };
+    // Không bao giờ đóng miền: không chồng thêm lỗi máy/AZ lên lúc chép.
+    if !f.try_open_domain() {
+        return false;
+    }
+    let slow = Link {
+        base: SLOW_BASE,
+        ..sim::DEFAULT_LINK
+    };
+    set_worker_links(c, slow);
+    if !f.bury_log(core.logs[0]) {
+        set_worker_links(c, sim::DEFAULT_LINK);
+        return false;
+    }
+    // Mạng chậm chỉ trong lúc chép: một commit qua ba chặng 44 ms vượt `RPC_TIMEOUT`. Gen mới không mở được (D22) thì chậm tới
+    // hết seed.
+    while f.probe().opened_gen.get() <= core.generation {
+        sleep(Duration::from_millis(10)).await;
+    }
+    set_worker_links(c, sim::DEFAULT_LINK);
+    true
+}
+
+fn set_worker_links<S: Scenario>(c: &Cluster<S>, link: Link) {
+    let workers = &c.fleet.env.workers;
+    for a in workers {
+        for b in workers {
+            if a.0 != b.0 {
+                let _ = sim::set_link(Domain::Machine(a.0), Domain::Machine(b.0), link);
+            }
+        }
+    }
 }
 
 async fn half_write<S: Scenario>(c: &Rc<Cluster<S>>) -> bool {

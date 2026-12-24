@@ -7,10 +7,11 @@
 //!   38,4 ms, làm tròn 40 ms. `K = 4`: một vòng `Hb`+`HbAck` ở p99.9 tệ nhất là 2 × 40 = 80 ms, cộng một chu kỳ nhịp
 //!   (`HB_PERIOD`, 40 ms) vẫn dưới `T_FD = 160 ms` với dư; K nhỏ hơn thì nghi nhầm master khoẻ ở đuôi dài, K lớn hơn thì
 //!   phát hiện chậm vô ích. `T_FD` phải > `BACKOFF_CAP + CONNECT_TIMEOUT` (70 ms, `rpc` assert) nên K >= 2 là cận dưới.
-//! - **Nhịp tim** `Hb{gen, step}`: master gửi tới candidate (suốt đời) và tới proxy/resolver/log của gen (sau `Opened`).
-//!   `step` = bước recovery đang chạy, 0 khi đã mở. Bên nhận trả `HbAck` hoặc `WrongGen`.
+//! - **Nhịp tim** `Hb{gen, step, progress}`: master gửi tới candidate (suốt đời) và tới proxy/resolver/log của gen (sau `Opened`).
+//!   `step` = bước recovery đang chạy, 0 khi đã mở; `progress` = số batch đã chép (bước 4 dài theo lịch sử). Bên nhận trả
+//!   `HbAck` hoặc `WrongGen`.
 //! - **Candidate**: mỗi AZ một cái, sống trong process worker của máy đầu AZ. Nghi master khi không có `Hb` quá `T_FD`
-//!   hoặc recovery đứng yên ở một bước quá `stall(fails)`. Candidate `i` chờ thêm `i × T_FD`, thêm jitter luỹ thừa 2 sau
+//!   hoặc recovery đứng yên (cả `step` lẫn `progress`) quá `stall(fails)`. Candidate `i` chờ thêm `i × T_FD`, thêm jitter luỹ thừa 2 sau
 //!   mỗi lần recovery trước không mở được, rồi kiểm lại (một lần kiểm gộp mọi timer đã chồng lại: đọc trạng thái mới nhất,
 //!   `peek`) trước khi tuyển master gen kế. Master tuyển vào chỉ nhờ `read(g)` thắng ở register (R2): gen thua `Rejected` thì
 //!   chết lặng, candidate thấy im lặng rồi thử gen cao hơn sau backoff.
@@ -45,8 +46,8 @@ pub const HB_PERIOD: Duration = Duration::from_millis(40);
 pub const CAND_PORT: Port = 9001;
 /// Offset cổng điều khiển so với cổng vai trò (`worker::role_port`).
 const CTL_OFFSET: Port = 5;
-/// Recovery đứng yên ở một bước lâu hơn `STALL_BASE << min(fails, 3)` thì candidate coi là kẹt. Phải lớn hơn bước dài nhất
-/// khi khoẻ (bước 4 chép lịch sử, `log::THROUGHPUT`), nếu không recovery đang tiến triển bị đè.
+/// Recovery đứng yên (không đổi bước, không chép thêm batch) lâu hơn `STALL_BASE << min(fails, 3)` thì candidate coi là kẹt.
+/// Phải lớn hơn khoảng lặng dài nhất khi khoẻ (một chunk chép, `log::THROUGHPUT`).
 const STALL_BASE: Duration = Duration::from_millis(2000);
 
 /// Cổng điều khiển của vai trò tại `a`.
@@ -66,15 +67,25 @@ pub async fn serve_hb(listener: Listener, generation: Gen) {
     .await;
 }
 
+/// Tiến độ recovery của một master, đi theo mọi `Hb`. Vai trò của gen nhận bản mặc định (0, 0).
+#[derive(Default)]
+pub struct Progress {
+    /// Bước recovery đang chạy, 0 khi đã `Opened`.
+    pub step: Cell<u8>,
+    /// Số batch đã chép sang log khác trong recovery này (chỉ tăng).
+    pub copied: Cell<u64>,
+}
+
 /// Gửi `Hb` mỗi `HB_PERIOD` tới `target`. Lỗi RPC (rớt kết nối, timeout) chưa là "chết": thử lại tới khi quá `T_FD` kể từ ack
 /// cuối. `give_up`: trả về khi quá hạn đó (vai trò chết); không thì tiếp tục mãi (candidate có thể tạm không với tới được).
-pub async fn beat(target: Addr, generation: Gen, step: Rc<Cell<u8>>, give_up: bool) {
+pub async fn beat(target: Addr, generation: Gen, progress: Rc<Progress>, give_up: bool) {
     let rpc = RpcClient::<CtlReq, CtlResp>::new(target);
     let mut last_ack = now();
     loop {
         let q = CtlReq::Hb {
             generation,
-            step: step.get(),
+            step: progress.step.get(),
+            progress: progress.copied.get(),
         };
         if rpc.call(&q, T_FD).await.is_ok() {
             last_ack = now();
@@ -98,6 +109,7 @@ pub fn candidates(workers: &[Addr]) -> Vec<Addr> {
 struct View {
     generation: Gen,
     step: u8,
+    progress: u64,
     seen_at: Instant,
     step_at: Instant,
 }
@@ -112,11 +124,13 @@ struct Candidate {
     launched: Cell<Gen>,
     /// D16 (đột biến): không chờ theo thứ tự, không backoff, tuyển lại ngay khi master mình tuyển chết.
     d16: bool,
+    /// D22 (đột biến): chỉ `step` đổi mới tính là tiến triển.
+    d22: bool,
 }
 
 impl Candidate {
     /// Nhận một `Hb`: cập nhật góc nhìn, trả gen cao nhất đã biết.
-    fn hear(&self, g: Gen, step: u8) -> CtlResp {
+    fn hear(&self, g: Gen, step: u8, progress: u64) -> CtlResp {
         let v = self.view.get();
         if g < v.generation {
             return CtlResp::WrongGen {
@@ -131,14 +145,17 @@ impl Candidate {
             self.view.set(View {
                 generation: g,
                 step,
+                progress,
                 seen_at: t,
                 step_at: t,
             });
         } else {
+            let still = step == v.step && (self.d22 || progress == v.progress);
             self.view.set(View {
                 seen_at: t,
                 step,
-                step_at: if step == v.step { v.step_at } else { t },
+                progress,
+                step_at: if still { v.step_at } else { t },
                 ..v
             });
         }
@@ -181,6 +198,7 @@ impl Candidate {
         self.view.set(View {
             generation: g,
             step: 0,
+            progress: 0,
             seen_at: t,
             step_at: t,
         });
@@ -207,19 +225,25 @@ pub async fn run_candidate(env: Rc<Env>, machine: MachineId, id: u64, listener: 
         view: Cell::new(View {
             generation: 0,
             step: 0,
+            progress: 0,
             seen_at: t,
             step_at: t,
         }),
         fails: Cell::new(0),
         launched: Cell::new(0),
         d16: env.bugs.d16,
+        d22: env.bugs.d22,
     });
     let hear = Rc::clone(&c);
     let _ = spawn(serve(listener, move |q: CtlReq| {
         let c = Rc::clone(&hear);
         async move {
             match q {
-                CtlReq::Hb { generation, step } => c.hear(generation, step),
+                CtlReq::Hb {
+                    generation,
+                    step,
+                    progress,
+                } => c.hear(generation, step, progress),
                 CtlReq::LogStuck { .. } => CtlResp::Ok,
             }
         }
@@ -259,6 +283,7 @@ pub async fn run_candidate(env: Rc<Env>, machine: MachineId, id: u64, listener: 
         c.view.set(View {
             generation: g,
             step: 1,
+            progress: 0,
             seen_at: t,
             step_at: t,
         });

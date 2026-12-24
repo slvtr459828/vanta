@@ -922,11 +922,18 @@ impl Message for WorkerResp {
 }
 
 /// Kênh điều khiển (phase 06a, ADR-0017 R5): `Hb` là nhịp tim master↔role và master→candidate (`step` = bước recovery
-/// đang chạy, 0 khi đã `Opened`); `LogStuck` là proxy báo một log không ack trong `T_fd`.
+/// đang chạy, 0 khi đã `Opened`; `progress` = số batch recovery đã chép); `LogStuck` là proxy báo một log không ack trong `T_fd`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CtlReq {
-    Hb { generation: Gen, step: u8 },
-    LogStuck { generation: Gen, log: Addr },
+    Hb {
+        generation: Gen,
+        step: u8,
+        progress: u64,
+    },
+    LogStuck {
+        generation: Gen,
+        log: Addr,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -950,8 +957,12 @@ impl Message for CtlReq {
     }
     fn encode(&self, w: &mut Writer) {
         match self {
-            CtlReq::Hb { generation, step } => {
-                w.u64(*generation).u8(*step);
+            CtlReq::Hb {
+                generation,
+                step,
+                progress,
+            } => {
+                w.u64(*generation).u8(*step).u64(*progress);
             }
             CtlReq::LogStuck { generation, log } => {
                 w.u64(*generation);
@@ -964,6 +975,7 @@ impl Message for CtlReq {
             90 => Ok(CtlReq::Hb {
                 generation: r.u64()?,
                 step: r.u8()?,
+                progress: r.u64()?,
             }),
             92 => Ok(CtlReq::LogStuck {
                 generation: r.u64()?,

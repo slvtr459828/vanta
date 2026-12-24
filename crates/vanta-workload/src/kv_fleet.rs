@@ -223,6 +223,18 @@ impl Fleet {
         }
     }
 
+    /// Giết hẳn log tại `log` cùng worker của máy đó, nên không ai dựng lại được tới hết seed (coordinator trên máy vẫn sống,
+    /// đĩa còn nguyên). Lịch gọi phải giữ miền lỗi để không `restore` nào dựng lại worker. `false` nếu log đã chết.
+    pub(crate) fn bury_log(&self, log: Addr) -> bool {
+        let Some(pid) = self.pid_of(log).filter(|p| process_alive(*p)) else {
+            return false;
+        };
+        if let Some((_, worker)) = self.worker_pids.iter().find(|w| w.0 == log.0) {
+            let _ = sim::crash_process(*worker);
+        }
+        sim::crash_process(pid).is_ok()
+    }
+
     /// Chaos có được crash thêm vai trò lõi (hoặc coordinator) không: tối đa một cái treo cùng lúc.
     pub(crate) fn may_crash_core(&self) -> bool {
         if let Some(g) = self.core_down_since.get() {

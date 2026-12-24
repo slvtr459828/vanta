@@ -25,6 +25,7 @@ use vanta_kv::BugFlags;
 use vanta_kv::client::{Client, Error};
 use vanta_kv::resolver::WINDOW;
 use vanta_kv::types::KeyRange;
+use vanta_rt::sim::FaultConfig;
 use vanta_rt::{Duration, now, sleep};
 use vanta_sim::{Ctx, Verdict, Workload};
 
@@ -105,6 +106,14 @@ pub const S6: u8 = 33;
 pub const E1: u8 = 34;
 /// Ablation của M2a phase 06b: đột biến D8 nhưng KHÔNG lịch `LogRot`; chỉ có fault ngẫu nhiên của swarm (crash máy, mất AZ, bit flip).
 pub const D8_RAND: u8 = 27;
+/// Mutant của M3b phase 01 (`docs/bug-catalog.md`). D22 (liveness): kẹt tính theo bước, bỏ qua số batch đã chép. Lịch `SlowCopy`;
+/// `-ctl` cùng lịch, không đột biến, phải sạch.
+pub const D22: u8 = 35;
+pub const D22_CTL: u8 = 36;
+/// Lịch sử nạp trước của lịch `SlowCopy`: 96 chunk, mỗi chunk trên 90 ms qua mạng chậm, chép khoảng 9 s. Dài hơn `STALL_BASE << 2`
+/// (8 s) nên D22 đè ba lần liền và lần thứ tư không kịp xong trong ngân sách heal; đủ ngắn để bản đúng xong. Phase cắt log phải
+/// giữ nguyên lịch sử này cho hai fixture D22, không thì D22 hết đỏ.
+const SLOW_COPY_PRELOAD: u64 = 24 << 20;
 
 /// `BUG` chọn bản đúng (`OK`) hoặc một fixture đột biến. Marker (`witness::MARKER`) và key barrier do `witness` định nghĩa.
 pub struct KvRandom<const BUG: u8>;
@@ -214,7 +223,12 @@ impl<const BUG: u8> Scenario for KvRandom<BUG> {
         D8 | D8_CTL => Sched::LogRot,
         D10 | D10_CTL => Sched::HalfWrite,
         D11 | D11_CTL => Sched::StaleCommit,
+        D22 | D22_CTL => Sched::SlowCopy,
         _ => Sched::None,
+    };
+    const PRELOAD: u64 = match BUG {
+        D22 | D22_CTL => SLOW_COPY_PRELOAD,
+        _ => 0,
     };
 
     async fn txn(rec: &Recorder, start: &Cell<u64>, cl: &Client, cid: u8) -> bool {
@@ -280,6 +294,8 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
         D11_CTL => "kv-d11-ctl",
         D16 => "kv-d16",
         D8_RAND => "kv-d8-rand",
+        D22 => "kv-d22",
+        D22_CTL => "kv-d22-ctl",
         S1 => "kv-s1",
         S2 => "kv-s2",
         S3 => "kv-s3",
@@ -303,6 +319,11 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             // Chỉ có hiệu lực ở seed có `faults.enabled` (xem `E1`).
             ctx.faults.bitflip_ppm = 1_000_000;
         }
+        // Lịch `SlowCopy` đo đúng một thứ (chép dài trên mạng chậm): đuôi dài nhân lên trễ 22 ms thành vài giây và `Hb` hụt liên
+        // tục, recovery đè nhau vì lý do khác. Tắt mọi fault ngẫu nhiên của seed.
+        if Self::SCHED == Sched::SlowCopy {
+            ctx.faults = FaultConfig::none();
+        }
         let bugs = BugFlags {
             k4: BUG == K4,
             k5: BUG == K5,
@@ -325,6 +346,7 @@ impl<const BUG: u8> Workload for KvRandom<BUG> {
             d11: BUG == D11,
             d14: BUG == D14,
             d16: BUG == D16,
+            d22: BUG == D22,
             s1: BUG == S1,
             s2: BUG == S2,
             s3: BUG == S3,

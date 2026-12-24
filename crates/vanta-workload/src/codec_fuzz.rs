@@ -671,6 +671,7 @@ impl Gen for CtlReq {
             CtlReq::Hb {
                 generation: word64(),
                 step: u8::try_from(below(256)).expect("u8"),
+                progress: word64(),
             }
         } else {
             CtlReq::LogStuck {
