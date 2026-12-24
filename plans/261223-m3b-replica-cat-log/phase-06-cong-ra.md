@@ -20,7 +20,7 @@ Nếu không làm phase này: bug có p khoảng 10⁻⁵–10⁻⁶ ở tương
 | Catalog | mọi bug cũ và mới, 10⁴ mỗi bug | tất cả đỏ |
 | Đĩa thật | `realdisk.yml` với `crashtest-log`, ở commit cuối | 0 điểm hỏng |
 | Determinism | `determinism.yml`, `cross-arch.yml` | process mới, debug/release, aarch64 cùng digest |
-| Format | fixture mới cho message, `CoreState`, header log | khớp; `FORMAT_EPOCH` 3, `SEED_EPOCH` 21, `PAGE_EPOCH` 1 |
+| Format | fixture mới cho message, `CoreState`, header log | khớp; `FORMAT_EPOCH` 3, `SEED_EPOCH` theo lần tăng cuối, `PAGE_EPOCH` 1 |
 | Ngân sách | tổng CPU-h của M3b | ≤ 1.000 |
 
 Engine 10⁷ chỉ chạy lại nếu `git diff` của milestone có đụng `crates/vanta-btree`.

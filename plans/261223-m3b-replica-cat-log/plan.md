@@ -105,8 +105,8 @@ Storage:    pull -> Cut{base} -> xoá engine, applied = base, từ chối đọc
 ## Epoch và trần dòng
 - `FORMAT_EPOCH` 2 → 3 ở phase 1 (`Hb` đổi). Các phase sau đổi message trong cùng epoch 3 và sinh lại fixture; epoch 3 chỉ đóng băng ở
   phase 6.
-- `SEED_EPOCH` 20 → 21 một lần ở phase 1. Golden digest vẫn
-  sinh lại ở mỗi phase, như M3a.
+- `SEED_EPOCH` tăng 1 ở mỗi lần đổi lịch sử của seed (`docs/guardrails.md`), không dùng `--force`: 1a → 21, 1b → 22, các phase
+  sau tiếp tục. Bản đầu của plan ghi "một lần ở phase 1", trái guardrail; sửa 2026-12-25.
 - `PAGE_EPOCH` giữ 1. `vanta-btree` không đổi, nên không chạy lại E 10⁷.
 - Trần `vanta-kv` 10.000 → 11.500 (`scripts/check-structure.sh:33`), commit riêng ở phase 1, kèm lý do. Trần 1.500 dòng mỗi file giữ
   nguyên. Đang gần trần: `kv_harness.rs` 1.253, `msg.rs` 1.026.

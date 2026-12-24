@@ -52,7 +52,7 @@ luật hay ở fault.
      Chỉ `kv-*`, `log-server`, `coord-register` thu hẹp về `bad_az`. Mặc định rỗng sẽ tắt bit flip của `durablelog` và `hidden-log`:
      `ci.sh:42` (`--min-fault-hits`) đỏ và mutant ở đó mất răng. LSE và misdirect vốn chỉ bật ở workload tự gọi `with_disk_faults`. <!-- Red team #9 -->
    - Swarm rút `bad_az` từ luồng con mới `(seed, 19)`, cùng lúc rút luôn các núm cho phase sau mà harness chưa dùng: mất máy vĩnh viễn
-     (phase 5), mất file engine (phase 3), cỡ file log `S` (phase 4). `SEED_EPOCH` 21.
+     (phase 5), mất file engine (phase 3), cỡ file log `S` (phase 4). `SEED_EPOCH` 22 (1a đã dùng 21).
    - Đĩa đầy áp cho mọi file, mỗi lần một máy, ở AZ bất kỳ.
    - Các lịch `LogRot`/D5/D8 trong `kv_sched.rs` chọn log đích nằm trong `bad_az`.
 9. **Oracle "kẹt hợp lệ"** (`valid_stuck`, `kv_harness.rs:1108`): bỏ nhánh "mọi log đều đáng ngờ", vì luật mới phục hồi được ca đó; để nguyên thì
