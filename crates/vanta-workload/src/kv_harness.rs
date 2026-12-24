@@ -1133,7 +1133,9 @@ async fn valid_stuck(f: &Fleet) -> Option<ValidStuck> {
         let mut readable = BTreeSet::new();
         for l in core.logs {
             let r = on_machine(l.0, log::readable_on_disk(core.generation)).await;
-            if matches!(r, Some(Ok(true))) {
+            // Không kiểm được đĩa (process tạm không dựng được, quá hạn, lỗi đọc) thì coi như còn đọc được: oracle chỉ tha khi
+            // chắc chắn, nếu không nó che lỗi liveness.
+            if !matches!(r, Some(Ok(false))) {
                 readable.insert(az(l));
             }
         }
