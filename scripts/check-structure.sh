@@ -30,7 +30,8 @@ for d in "$@"; do
   [ "$name" = vanta-workload ] && max_crate=16000
   # vanta-kv: M2a là hệ KV nhiều vai trò (log, master recovery, coordinator, worker, failure detector, message); phase 06a thêm `fd.rs`
   # và `CtlReq`/`CtlResp` đưa nó qua 8000 (8517). ADR-0013 K1 cấm tách crate theo số dòng; trần cứ tệp 1500 dòng vẫn áp.
-  [ "$name" = vanta-kv ] && max_crate=10000
+  # M3b (plan 261223): team 3 replica, bù đuôi log, dải lại AZ, cắt log và đọc lại coordinator đưa nó qua 10000.
+  [ "$name" = vanta-kv ] && max_crate=11500
   while IFS= read -r f; do
     lines=$(wc -l <"$f"); total=$((total + lines))
     [ "$lines" -gt "$max_file" ] && fail SIZE "$f: $lines dòng > $max_file"
