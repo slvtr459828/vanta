@@ -367,8 +367,8 @@ Quy ước tên: bug mới `D1..`; bản log server của bug M0 giữ tên gố
 | D5 | bản ghi khoá không bền (giờ lộ được vì log restart vẫn nhận `Append`) | log restart sau khi bị khoá | kiểm chuỗi `prev` che một phần | 05b |
 | D6 | log giao storage cả phần `> KCV` | recovery bỏ đuôi đã tới storage | không | 05b |
 | D7 | cắt log tại chỗ về `RV` / dùng lại segment gen cũ | master zombie, write mồ côi | segment theo gen | 05b |
-| D8 | `RV` tính cả log nghi ngờ. Cần bit flip vào bản ghi đã ack ⇒ **lịch tường minh** (crash máy lên log, giữ ≥ 1 log không nghi ngờ). Tiêu chí bắt: mất commit đã ack (safety) | bit flip trong segment đã ack | cờ nghi ngờ; ≥ 1 log không nghi ngờ | 05b |
-| D9 | `RV = max(end)` thay `min` (một lệch duy nhất) | log lệch đuôi | `min` + `end ≥ RV` | 05b |
+| D8 | **nghĩa mới (M3b):** `RV` = max bỏ qua log đáng ngờ. Đuôi đã ack chỉ còn trên log đáng ngờ thì bị cắt. Lịch `TornShort`. Tiêu chí bắt: mất commit đã ack (safety). Nghĩa cũ (05b, "tính cả log nghi ngờ") nay là luật đúng | một log xé đầu, một log mất đuôi, một log tắt | `RV` = max gồm cả log đáng ngờ | 05b, M3b 1a |
+| D9 | **nghĩa mới (M3b):** `RV = min(end)` thay `max`. Một log mất đuôi đã ack kéo cả `RV` xuống. Lịch `TailLoss`. Nghĩa cũ (`max` thay `min`) nay là luật đúng | log lệch đuôi | `max` + bù đuôi | 05b, M3b 1a |
 | D10 | proxy gen mới nhận commit trước khi `write(g+1)` xong. **Lịch tường minh:** `write` tới đúng 1 coordinator + `peek` trúng nó | master chết giữa recovery | đa số register | 05b |
 | D11 | resolver mới không trả `too_old` khi `rv < RV` | txn có `rv` cũ qua recovery | không | 05b |
 | D12 | GRV trả `committed_version` không qua batch append | thế hệ mới commit khi proxy cũ còn sống | R4 | 05b |
@@ -710,3 +710,48 @@ GitHub, commit `ad69b0b`, `--liveness-k 3`, fault M2a + fault đĩa M3a trên `e
 
   `st_rtomb_deployed` = 0 ở ba workload không phát `ClearRange` (cấu trúc).
 - Determinism (run 51179930814): 7 workload khớp 10^4/10^4 process mới, 10^3/10^3 debug với release. Cross-arch xanh (run 51179824101).
+
+## M3b phase 1a: đuôi log, chốt `RV`, trải lại log
+
+Luật recovery đổi (ADR-0017, mục "Đổi 2026-12-24"): chốt `RV` = max `end` đọc được từ >= 2 log ở >= 2 AZ, bù đuôi cho log giữ lại,
+trải lại log ra 3 AZ. Cờ `d6`, `d8`, `d9`, `d13`, `d19`, `d20`, `d22`, `d32`, `d33` trong `BugFlags`. `d21` (coordinator bỏ đọc lại)
+thuộc phase 1b. `D23` bỏ trống.
+
+| Bug | Lệch khỏi bản đúng | Lịch (`kv_sched.rs`) |
+|---|---|---|
+| D6 | (giữ nghĩa cũ) log giao storage cả phần `> KCV` | `LostTail`: proxy và storage bị cắt khỏi A, B; storage kéo từ X, batch đang bay chỉ tới X; proxy chết, máy X tắt |
+| D8 | `RV` loại log đáng ngờ | `TornShort`: máy B tắt, log A xé đầu file (đáng ngờ, vẫn đủ đuôi), log X mất đuôi |
+| D9 | `RV = min(end)` | `TailLoss`: proxy chết, một log mất 30 batch cuối |
+| D13 | proxy ack khi 2/3 | `CutAck`: proxy bị cắt khỏi B; proxy chết, máy A tắt, X mất phần B không có |
+| D19 | chốt `RV` từ log trả lời đầu tiên | `TailLoss` |
+| D20 | log giữ lại không được chép bù | `TailLoss` |
+| D22 | recovery kẹt tính theo bước, bỏ qua số batch đã chép (liveness) | `SlowCopy`: chôn một log, mạng worker chậm 22 ms, 48 MiB lịch sử |
+| D32 | `Lock` trả `Seg::end()` thay mốc đọc được liền mạch (liveness) | `PrefixHole`: log X giữ một batch A, B không có, tiền tố của nó thủng |
+| D33 | không trải lại log ra 3 AZ (liveness) | `Respread`: tắt một AZ tới khi gen mới mở, bật lại, chờ, chôn log ở AZ chỉ có một log |
+
+Số đo local (`--liveness-k 3`, fault mặc định của swarm), mẫu nhỏ; số 10^4 lấy từ soak GitHub.
+
+| Bug | Seed đỏ / chạy | Seed đỏ thấp nhất | Bắt bằng |
+|---|---|---|---|
+| D6 | 1/100 (không lịch: 0/1300) | 71 | đọc thấy giá trị recovery đã bỏ |
+| D8 | 47/100 | 1 | mất commit đã ack |
+| D9 | 49/100 | 1 | mất commit đã ack |
+| D13 | 9/100 | 2 | mất commit đã ack |
+| D19 | 20/100 | 3 | mất commit đã ack |
+| D20 | 54/100 | 1 | liveness (client không commit được), không phải oracle chuỗi `prev` |
+| D22 | 12/12 | 0 | liveness |
+| D32 | 6/100 | 11 | liveness: recovery kẹt |
+| D33 | 35/100 | 4 | liveness |
+
+Đối chứng `kv-d{6,8,9,13,32,33}-ctl` 100/100 sạch, `kv-d22-ctl` 12/12 sạch.
+
+Mutant cũ chạy lại, mẫu nhỏ: D5 23/300, D7 73/100 (liveness), D10 2/300, D11 10/300, D12 36/100, D14 61/100 (liveness), D16 23/300
+(liveness). `kv-d8-rand` (D8 không lịch) 0/300. Bản đúng: `kv-random`, `kv-bank`, `kv-write-skew`, `kv-register`, `log-server` mỗi cái
+300/300, `valid_stuck` = 0.
+
+Ghi chú:
+- D6 gần như tắt dưới fault ngẫu nhiên vì `RV = max` giữ mọi batch của log đã trả lời: phần storage thấy chỉ bị bỏ khi log giữ nó
+  không được khoá. Cần lịch `LostTail`; p của lịch vẫn thấp (~1%).
+- D22: donor thường cùng máy với master nên mỗi chunk chỉ còn một vòng mạng chậm; lịch sử nạp trước tăng từ 24 MiB lên 48 MiB để lần
+  chép vẫn dài hơn `STALL_BASE << 2`. Phase cắt log phải giữ lịch sử này cho hai fixture D22.
+- `log-server` bản đúng chạy không kèm `--liveness-k` (với k = 3 có seed chỉ quá ngân sách heal).

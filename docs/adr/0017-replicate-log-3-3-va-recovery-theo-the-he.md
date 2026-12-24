@@ -23,13 +23,17 @@ M2a (`plans/reports/brainstorm-261208-m2-phan-tan-recovery.md`) phải giữ com
    - writer kiểm `gen ≥ locked_gen` **ngay trước khi gửi ack**, không chỉ lúc nhận;
    - ghi một bản ghi khoá rồi sync, sau đó mới trả `(end, nghi_ngờ)`. `recover()` đọc lại bản ghi này khi khởi động, nên log restart vẫn bị khoá.
 
-   Chỉ cần **≥ 1** log không nghi ngờ trả lời: commit cần đủ 3/3, nên một log bị khoá là thế hệ cũ không ack thêm được gì.
-3. `RV = min(end)` của các log **không nghi ngờ** đã trả lời. Mọi commit đã ack đều nằm trên mọi log và đã sync, nên `RV` ≥ mọi commit đã ack. Version lớn hơn `RV` bị bỏ: client của chúng thấy `Unknown` hoặc không có ack.
-   - **Log nghi ngờ:** log nào gặp CRC sai khi `recover()` quét segment thì tự đánh dấu nghi ngờ và không cắt gì. Nó không phân biệt được bản ghi bị xé (chưa sync, chưa ack) với bản ghi bị lật bit (đã sync, có thể đã ack), nên `end` của nó không được tính vào `RV`, nó không làm nguồn chép, và không được giữ lại trong thế hệ mới. Nếu chỉ có log nghi ngờ trả lời thì master chờ log khác.
-4. Tuyển 3 log cho thế hệ mới:
-   - Log cũ không nghi ngờ còn sống thì giữ segment cũ làm **tiền tố chỉ đọc tới `RV`** (ghi `RV` vào metadata của segment gen mới). Phần sau `RV` trong segment cũ không bao giờ được đọc nữa.
-   - Log thay thế nhận bản chép lịch sử `≤ RV` từ một log đã khoá và không nghi ngờ, vào segment của gen mới.
+   Điều kiện chốt `RV`: **≥ 2** log ở **≥ 2 AZ khác nhau** đã trả lời. Fault model cho phép một AZ xấu âm thầm (mất đuôi mà vẫn trông sạch), nên hai log ở hai AZ thì ít nhất một log đủ. Đủ điều kiện rồi thì chờ thêm một khoảng ngắn cho log còn lại. Cả ba đã trả lời mà chưa đủ thì master thoát, ứng viên thử lại.
+
+   `end` trong câu trả lời là **mốc đọc được liền mạch qua cả chuỗi segment** (gồm các tầng tiền tố), không phải record cuối của segment trên cùng: log thủng ở tầng tiền tố mà khai số sau thì không nguồn nào giao được tới `RV`.
+3. `RV = max(end)` trên **mọi** log đã trả lời, kể cả log nghi ngờ. Mọi commit đã ack nằm trên cả ba log và đã sync, nên log đọc được xa nhất có đủ. Version lớn hơn `RV` bị bỏ: client của chúng thấy `Unknown` hoặc không có ack.
+   - **Log nghi ngờ:** log nào gặp CRC sai (hay lỗi đọc) khi `recover()` quét segment thì tự đánh dấu nghi ngờ và không cắt gì. Phần đọc được của nó đã qua CRC và nối chuỗi, nên `end` vẫn góp vào `RV` và nó vẫn làm **nguồn chép**. Nó không được giữ lại trong thế hệ mới.
+4. Tuyển 3 log cho thế hệ mới. Mọi log nhận `InitSegment{g+1, prefix_rv: p_i}` rồi được chép `(p_i, RV]` từ các log đã khoá:
+   - Log cũ không nghi ngờ còn sống thì giữ segment cũ làm **tiền tố chỉ đọc**, `p_i = min(end_i, RV)`: thiếu đuôi thì bù, đủ thì không chép. Phần sau `RV` trong segment cũ không bao giờ được đọc nữa.
+   - Log thay thế có `p_i = 0`: nhận toàn bộ lịch sử `≤ RV`.
    - Placement ưu tiên AZ khác nhau. Không đủ AZ (vừa mất một AZ) thì đặt 3 bản trên các AZ còn lại. Vẫn 3 bản: độ bền không đổi, chỉ availability giảm. Không có "chế độ suy giảm" riêng.
+   - **Trải lại:** hai log giữ lại chung một AZ thì thử một lượt tuyển trên máy của AZ còn thiếu; được thì bỏ log trùng có `end` thấp hơn. Master đang phục vụ mà bộ log phủ dưới 3 AZ thì chờ candidate của AZ thiếu ack `Hb` liên tục 3 s rồi bàn giao cho gen kế; mỗi lần trải lại không thành thì thời gian chờ gấp đôi (mức đi theo `Recruit(Master)`).
+   - Log mới tuyển không trả lời `InitSegment`/`Copy` thì máy đó xuống cuối thứ tự tuyển trong recovery này.
 5. Tuyển proxy và resolver mới. Resolver khởi động rỗng, nên transaction có `rv < RV` bị trả `too_old`.
 6. `write(g+1, CoreState mới)`. **Proxy của thế hệ mới chỉ nhận commit sau khi bước 6 đã thành công.** Vì vậy một master chết giữa chừng không để lại commit nào ngoài `CoreState`, và master kế tiếp khoá lại đúng tập log đã chốt.
 7. Chuỗi version của thế hệ mới bắt đầu từ `(RV, v)`, với `v > RV` (ADR-0015 V1 vẫn áp dụng bên trong một thế hệ).
@@ -57,7 +61,9 @@ M2a (`plans/reports/brainstorm-261208-m2-phan-tan-recovery.md`) phải giữ com
   - Log thay thế tốn O(lịch sử) để chép. M2a giới hạn kích thước lịch sử để cổng thời gian còn ý nghĩa, tới M3 thì cắt log.
   - Dữ liệu tới storage trễ thêm khoảng 1 batch (chờ `KCV`).
   - Mỗi batch GRV tốn một vòng append, tức một lần sync trên cả 3 log, khi không có commit nào để đi chung.
-  - Một log có bản ghi bị xé (crash giữa lúc ghi) thành nghi ngờ và phải bị thay. Nếu cùng lúc mất 1 AZ và log còn lại đều nghi ngờ, recovery chờ.
+  - Một log có bản ghi bị xé (crash giữa lúc ghi) thành nghi ngờ và phải bị thay.
+  - Recovery cần 2 log ở 2 AZ: mất 2 trong 3 log (hoặc bộ log đang dồn vào ít AZ) thì recovery chờ.
+  - Trải lại tốn một recovery cùng một lần chép lịch sử sau khi AZ trở lại.
   - Log cũ không được thông báo `retire` giữ segment trên đĩa.
   - Format đổi: `FORMAT_EPOCH` tăng, golden fixture sinh lại.
 - Xét lại khi: availability đo được không đủ (cân nhắc ack 2/3); M3 có storage bền và cắt log (bỏ chép lịch sử, cân nhắc đọc xuyên thế hệ); GRV là nút thắt đo được; fault model mở rộng ra ngoài 1 AZ.
@@ -66,7 +72,8 @@ M2a (`plans/reports/brainstorm-261208-m2-phan-tan-recovery.md`) phải giữ com
 - **Ack 2/3:** recovery phải đọc quorum, fence phải khoá quorum, phải xử lý bản sao thiếu. Thêm protocol chỉ để đổi lấy availability, thứ mà ADR-0004 đã chấp nhận bỏ.
 - **Storage đọc xuyên thế hệ (FDB):** thế hệ cũ không bao giờ bỏ được cho tới M3, và đây là phần phức tạp nhất của log system.
 - **Cluster controller riêng:** thêm một vai trò và một lần bầu chọn, chưa có người dùng thứ hai.
-- **`RV = max(end)`:** cũng an toàn, nhưng nguồn chép bắt buộc phải là đúng log có `end` lớn nhất, và các log cũ được giữ phải được bù phần đuôi thiếu. Với `min`, log nào đã trả lời cũng làm nguồn được.
+- **`RV = min(end)` trên log không nghi ngờ (bản đầu của R3, đổi ngày 2026-12-24):** log nào đã trả lời cũng làm nguồn được mà không cần bù đuôi, nhưng chỉ đúng khi một log "sạch" không bao giờ mất đuôi đã ack. Với một AZ xấu âm thầm thì sai: log mất đuôi ở ranh giới record đọc ra sạch và kéo `RV` xuống dưới commit đã ack.
+- **Chốt từ ≥ 1 log:** một log trả lời đầu tiên có thể chính là log mất đuôi.
 - **Lease cho GRV:** phụ thuộc đồng hồ, và hỏng khi process bị pause.
 - **RPC "đã khoá chưa" cho GRV (bản đầu của R4):** cần nonce và quy tắc gom batch riêng, là một đường ngữ nghĩa song song với append. Batch rỗng dùng lại đúng cơ chế khoá của append.
 - **Storage rollback về `RV`, hoặc xoá hết khi đổi gen:** rollback thêm một đường code MVCC M2a chưa cần. Xoá hết thì mỗi recovery storage mất O(lịch sử). Giao theo `KCV` loại bỏ cả hai.
@@ -77,3 +84,6 @@ M2a (`plans/reports/brainstorm-261208-m2-phan-tan-recovery.md`) phải giữ com
 Không đổi quyết định nào. R4 viết "Batch rỗng cũng mang `KCV`, nên storage luôn nhận được tới `rv` mà client sắp đọc". Câu này không chính xác: một batch mang `KCV` của proxy **lúc gửi**, nên `KCV < v` của chính batch đó. Batch GRV `v` chỉ đưa storage tới một version `< v`; khi cụm rảnh không có batch kế, storage không bao giờ tới `rv` và lần đọc tại `rv` gặp `FutureVersion` mãi.
 
 Bổ sung cho R1/R4 (**đẩy KCV**): sau khi batch `v` đủ 3/3 mà trong khoảng Δ không có batch kế, proxy gửi một batch rỗng mang `kcv = v`, Δ ≪ thời gian chờ `FutureVersion` của storage. Proxy chỉ đẩy khi đã trả một `rv` lớn hơn `kcv` đã gửi, nên không đẩy lặp. Cơ chế vẫn đi qua đường append, đúng tinh thần R4. Phát hiện ở red team plan M2a (`plans/261208-m2a-log-replicate-recovery/plan.md`).
+
+## Đổi 2026-12-24 (M3b phase 1a)
+R3 bước 2–4 đổi như trên (bản đầu: ≥ 1 log không nghi ngờ, `RV = min(end)`, log giữ lại không cần bù). Lý do: M3b mở fault âm thầm trên file log trong một AZ, và với log bị cắt thì không còn chỗ lấy lại commit đã mất. Ứng viên coi recovery là tiến triển khi bước đổi **hoặc** số batch đã chép tăng (R5), vì chép lịch sử dài có thể lâu hơn mọi ngưỡng cố định. Plan: `plans/261223-m3b-replica-cat-log/`.
