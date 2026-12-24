@@ -27,8 +27,8 @@ pub mod net;
 mod store;
 
 pub use crate::simtypes::{
-    AzId, BadReason, BadSector, Cut, DiskFullSpan, Domain, FAULT_KINDS, FaultConfig, FaultCounts,
-    FaultEvent, FaultKind, PPM, Targets,
+    AzId, BadReason, BadSector, Cut, DEFAULT_LINK, DiskFullSpan, Domain, FAULT_KINDS, FaultConfig,
+    FaultCounts, FaultEvent, FaultKind, Link, PPM, Targets,
 };
 pub use disk::File;
 pub use faults::Driver;
@@ -48,22 +48,6 @@ pub(crate) const TAG_CONNECT: u64 = 24;
 
 // ---------------------------------------------------------------- topology
 
-/// Đặc tính một chiều của đường truyền giữa hai miền: trễ = `base` + đều trong `[0, jitter)` (rút từ `Stream::Net`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Link {
-    pub base: Duration,
-    pub jitter: Duration,
-    /// Gói đi qua đường này (tính lúc TỚI NƠI) bị giữ lại, theo thứ tự, và giao khi heal (`net.rs`, `partition`/
-    /// `heal`/`set_link`). Mặc định `false`.
-    pub partitioned: bool,
-}
-
-/// Giữa hai machine khác nhau, chưa cấu hình.
-pub const DEFAULT_LINK: Link = Link {
-    base: Duration::from_micros(200),
-    jitter: Duration::from_micros(100),
-    partitioned: false,
-};
 /// Trong cùng một machine: không bao giờ partition, không đọc bảng link.
 pub const LOOPBACK: Link = Link {
     base: Duration::from_micros(10),

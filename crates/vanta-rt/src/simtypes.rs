@@ -8,6 +8,22 @@ use crate::time::{Duration, Instant};
 
 pub const PPM: u64 = 1_000_000;
 
+/// Đặc tính một chiều của đường truyền giữa hai miền: trễ = `base` + đều trong `[0, jitter)` (rút từ `Stream::Net`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub base: Duration,
+    pub jitter: Duration,
+    /// Gói đi qua đường này (tính lúc TỚI NƠI) bị giữ lại, theo thứ tự, và giao khi heal (`net.rs`, `partition`/
+    /// `heal`/`set_link`). Mặc định `false`.
+    pub partitioned: bool,
+}
+
+/// Giữa hai machine khác nhau, chưa cấu hình.
+pub const DEFAULT_LINK: Link = Link {
+    base: Duration::from_micros(200),
+    jitter: Duration::from_micros(100),
+    partitioned: false,
+};
 // ---------------------------------------------------------------- trần trễ đĩa (nguồn chung của sim và engine)
 
 /// Trễ hoàn tất của một write đĩa: `base` cộng đều trong `[0, jitter)` (`sim/disk.rs`).

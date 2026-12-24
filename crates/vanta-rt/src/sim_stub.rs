@@ -5,8 +5,8 @@ use vanta_io::MachineId;
 
 use crate::exec::{Dead, ProcessId};
 pub use crate::simtypes::{
-    AzId, BadReason, BadSector, Cut, DiskFullSpan, Domain, FAULT_KINDS, FaultConfig, FaultCounts,
-    FaultEvent, FaultKind, PPM, Targets,
+    AzId, BadReason, BadSector, Cut, DEFAULT_LINK, DiskFullSpan, Domain, FAULT_KINDS, FaultConfig,
+    FaultCounts, FaultEvent, FaultKind, Link, PPM, Targets,
 };
 
 fn needs_sim() -> ! {
@@ -44,6 +44,9 @@ pub fn partition(_a: Domain, _b: Domain, _cut: Cut) -> Result<(), Dead> {
     needs_sim()
 }
 pub fn heal(_a: Domain, _b: Domain) -> Result<(), Dead> {
+    needs_sim()
+}
+pub fn set_link(_from: Domain, _to: Domain, _link: Link) -> Result<(), Dead> {
     needs_sim()
 }
 pub fn set_faults(_f: FaultConfig) -> Result<(), Dead> {
