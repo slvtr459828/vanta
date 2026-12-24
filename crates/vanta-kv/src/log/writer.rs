@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use vanta_rt::sync::{Either, mpsc, oneshot, select2};
-use vanta_rt::{IoBuf, IoError, IoResult, disk, yield_now};
+use vanta_rt::{IoBuf, IoError, IoResult, crash_self, disk, yield_now};
 
 use super::format::{Hdr, Kind, encode_rec};
 use super::recover::{lock_name, parse_seg, seg_name, sync_or_crash};
@@ -99,7 +99,7 @@ pub(crate) async fn run(sh: Rc<Shared>, mut rx: mpsc::Receiver<Cmd>) {
                 None => return,
             },
         };
-        let ok = match into_ap(cmd) {
+        let res = match into_ap(cmd) {
             Ok(first) => {
                 let mut size = est_bytes(&first);
                 let generation = first.generation;
@@ -123,54 +123,51 @@ pub(crate) async fn run(sh: Rc<Shared>, mut rx: mpsc::Receiver<Cmd>) {
                         Either::Left(None) | Either::Right(()) => break,
                     }
                 }
-                append_group(&sh, generation, group).await.is_ok()
+                append_group(&sh, generation, group).await
             }
             Err(Cmd::Lock {
                 generation,
                 of_gen,
                 tx,
-            }) => {
-                let _ = tx.send(lock(&sh, generation, of_gen));
-                true
-            }
+            }) => lock(&sh, generation, of_gen).map(|r| {
+                let _ = tx.send(r);
+            }),
             Err(Cmd::Init {
                 generation,
                 prev_gen,
                 prefix_rv,
                 tx,
-            }) => match init_segment(&sh, generation, prev_gen, prefix_rv).await {
-                Ok(r) => {
+            }) => init_segment(&sh, generation, prev_gen, prefix_rv)
+                .await
+                .map(|r| {
                     let _ = tx.send(r);
-                    true
-                }
-                Err(_) => false,
-            },
+                }),
             Err(Cmd::Copy {
                 generation,
                 from,
                 chunk,
                 last,
                 tx,
-            }) => match copy(&sh, generation, from, chunk, last).await {
-                Ok(r) => {
-                    let _ = tx.send(r);
-                    true
-                }
-                Err(_) => false,
-            },
-            Err(Cmd::Retire { generation, tx }) => {
-                let ok = retire(&sh, generation).is_ok();
-                if ok {
-                    let _ = tx.send(LogResp::Ok);
-                }
-                ok
-            }
+            }) => copy(&sh, generation, from, chunk, last).await.map(|r| {
+                let _ = tx.send(r);
+            }),
+            Err(Cmd::Retire { generation, tx }) => retire(&sh, generation).map(|()| {
+                let _ = tx.send(LogResp::Ok);
+            }),
             Err(Cmd::Append { .. }) => unreachable!("Append đã tách ở into_ap"),
         };
-        if !ok {
-            // Lỗi I/O không phải `sync` (process đang chết): writer dừng, handler đang chờ không bao giờ được trả lời.
+        if let Err(e) = res {
+            io_failed(e).await;
             return;
         }
+    }
+}
+
+/// Lỗi I/O của đường ghi. `Dead`: process đang chết, không làm gì. Mọi lỗi khác (gồm `NoSpace`) crash process: writer dừng mà
+/// process còn sống thì log nhận kết nối nhưng không bao giờ trả lời, kể cả `Lock`, và recovery kẹt tới khi có ai tắt nó.
+pub(crate) async fn io_failed(e: IoError) {
+    if e != IoError::Dead {
+        match crash_self(e).await {}
     }
 }
 
@@ -413,26 +410,23 @@ async fn append_group(sh: &Rc<Shared>, generation: Gen, group: Vec<Ap>) -> IoRes
 
 /// Đồng bộ (không `await`): chạy trong writer (đúng) hoặc ngay tại handler (D4). Bản ghi khoá là tên file `lock-<gen>`
 /// bền bằng `sync_dir`: không có nội dung nên không xé hay bit rot được.
-pub(crate) fn lock(sh: &Shared, generation: Gen, of_gen: Gen) -> LogResp {
+pub(crate) fn lock(sh: &Shared, generation: Gen, of_gen: Gen) -> IoResult<LogResp> {
     let mut st = sh.st.borrow_mut();
     if generation < st.locked_gen {
-        return LogResp::Locked {
+        return Ok(LogResp::Locked {
             locked_gen: st.locked_gen,
-        };
+        });
     }
     if !st.segs.contains_key(&of_gen) {
-        return LogResp::WrongGen {
+        return Ok(LogResp::WrongGen {
             generation: st.latest(),
-        };
+        });
     }
     if generation > st.locked_gen {
         // D5 (đột biến): khoá chỉ nằm trong RAM, không có bản ghi bền.
-        if !sh.bugs.d5
-            && (disk::open(&lock_name(generation), true).is_err() || disk::sync_dir().is_err())
-        {
-            return LogResp::WrongGen {
-                generation: st.latest(),
-            };
+        if !sh.bugs.d5 {
+            disk::open(&lock_name(generation), true)?;
+            disk::sync_dir()?;
         }
         st.locked_gen = generation;
     }
@@ -442,10 +436,10 @@ pub(crate) fn lock(sh: &Shared, generation: Gen, of_gen: Gen) -> LogResp {
     } else {
         st.readable_end(of_gen)
     };
-    LogResp::LockedOk {
+    Ok(LogResp::LockedOk {
         end,
         suspicious: st.suspicious(of_gen),
-    }
+    })
 }
 
 /// Idempotent với cùng tham số. File (tên + header) bền trước khi trả `Ok`.

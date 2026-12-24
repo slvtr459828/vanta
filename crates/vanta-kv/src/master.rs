@@ -613,14 +613,19 @@ async fn step4(
         }
     }
     let avoid: Vec<MachineId> = old.map_or_else(Vec::new, |o| o.logs.iter().map(|a| a.0).collect());
+    let mut bad: Vec<MachineId> = Vec::new();
     while logs.len() < 3 {
         let taken: Vec<usize> = logs.iter().filter_map(|(a, _)| cx.az_of(*a)).collect();
         let mut avoid = avoid.clone();
         avoid.extend(logs.iter().map(|(a, _)| a.0));
-        let order = cx.order(logs.len(), &avoid, &taken);
+        let mut order = cx.order(logs.len(), &avoid, &taken);
+        // Máy vừa không dựng được log (đầy đĩa, đang chết) xuống cuối, không loại: hết máy thì vẫn thử lại nó.
+        order.sort_by_key(|i| bad.contains(&cx.p.workers[*i].0));
         let a = cx.recruit(&order, Role::Log, 0, Vec::new()).await;
         if seed_log(cx, a, &mut donors, old_gen, rv).await? {
             logs.push((a, rv));
+        } else {
+            bad.push(a.0);
         }
     }
     // Hai log giữ lại chung một AZ: thử MỘT lượt trên các máy của AZ thiếu, được thì bỏ log trùng có `end` thấp hơn. Không

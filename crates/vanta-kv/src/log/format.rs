@@ -11,7 +11,7 @@
 //! file cũ nằm ngoài `n_j` nên không bao giờ vào chuỗi (cùng ý với `durablelog`).
 use vanta_io::codec::{Reader, Writer};
 use vanta_io::crc32c::crc32c;
-use vanta_rt::{File, IoBuf, IoResult};
+use vanta_rt::{File, IoBuf, IoError, IoResult};
 
 use crate::msg::{get_slices, put_slices};
 use crate::types::{Batch, Gen, TxnSlice, Version};
@@ -69,19 +69,17 @@ fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
 }
 
-/// Giải mã payload của một record đã qua CRC (đọc lại từ chính chỉ mục của log: hỏng là bug, không phải input xấu).
-pub(super) fn decode_rec(rec: &[u8]) -> Batch {
+/// Giải mã một record đọc lại theo chỉ mục của log. `None`: đĩa đã đổi dưới chân (sai độ dài hay crc). Payload qua crc mà
+/// không giải mã được là bug, không phải input xấu.
+pub(super) fn decode_rec(rec: &[u8]) -> Option<Batch> {
     let len = le32(rec, 4) as usize;
-    assert_eq!(rec.len(), len, "record độ dài khác chỉ mục");
-    assert_eq!(
-        crc32c(&rec[..len - REC_CRC]),
-        le32(rec, len - REC_CRC),
-        "record hỏng sau khi đã lập chỉ mục"
-    );
+    if rec.len() != len || crc32c(&rec[..len - REC_CRC]) != le32(rec, len - REC_CRC) {
+        return None;
+    }
     let mut r = Reader::new(&rec[REC_FIXED..len - REC_CRC]);
     let slices = get_slices(&mut r).expect("payload hợp lệ");
     r.finish().expect("payload không thừa byte");
-    (le64(rec, 16), slices)
+    Some((le64(rec, 16), slices))
 }
 
 /// Metadata một record đã quét (không giữ payload).
@@ -121,7 +119,7 @@ impl<'a> Win<'a> {
         })
     }
 
-    /// `n` byte tại `pos`, hoặc `None` nếu file không đủ.
+    /// `n` byte tại `pos`, hoặc `None` nếu file không đủ hay chỗ đó đọc lỗi (người gọi coi như record hỏng tại đó).
     async fn at(&mut self, pos: u64, n: usize) -> IoResult<Option<&[u8]>> {
         if pos + n as u64 > self.flen {
             return Ok(None);
@@ -129,8 +127,16 @@ impl<'a> Win<'a> {
         let end = self.base + self.buf.len() as u64;
         if pos < self.base || pos + n as u64 > end {
             let want = n.max(WINDOW).min((self.flen - pos) as usize);
-            let (r, mut b) = self.file.read_at(IoBuf::zeroed(want), pos).await;
-            let got = r?;
+            let (mut r, mut b) = self.file.read_at(IoBuf::zeroed(want), pos).await;
+            if r.as_ref().is_err_and(|e| *e != IoError::Dead) && want > n {
+                // Đọc lại đúng `n` byte: sector hỏng nằm sau record này không được làm mất nó.
+                (r, b) = self.file.read_at(IoBuf::zeroed(n), pos).await;
+            }
+            let got = match r {
+                Ok(got) => got,
+                Err(IoError::Dead) => return Err(IoError::Dead),
+                Err(_) => return Ok(None),
+            };
             b.truncate(got);
             self.base = pos;
             self.buf = b;
@@ -335,7 +341,7 @@ mod tests {
         let mut out = Vec::new();
         let n = encode_rec(&mut out, 5, 9, 4, Kind::Append, &slices);
         assert_eq!(n, out.len());
-        assert_eq!(decode_rec(&out), (9, slices));
+        assert_eq!(decode_rec(&out), Some((9, slices)));
         for i in 0..out.len() {
             let mut bad = out.clone();
             bad[i] ^= 1;

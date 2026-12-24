@@ -80,6 +80,12 @@ Cơ chế sim: `docs/fault-model.md`. Hợp đồng cho code ứng dụng:
 - **Misdirected write:** một write đã `sync` có thể đã đáp xuống offset khác trong cùng file. Ổ cứng không báo gì; chỉ page tự nhận dạng (`page_no`, `write_gen`, ADR-0018) phát hiện được.
 - **Zombie write có trần:** write của incarnation đã chết đáp xuống, và `sync` của nó hoàn tất (lỗi thì `discard` write chưa bền), trong vòng `ZOMBIE_MAX` kể từ khi process chết (sim: `ZOMBIE_LANDING_MAX` = max của write chậm nhất ở đuôi 128x cộng `zombie_delay_max`, và `sync` chậm nhất ở đuôi 128x, `crates/vanta-rt/src/simtypes.rs`). Ngay cả khi `zombie_ppm = 0`, I/O đang bay của process chết vẫn hoàn tất theo trễ tự nhiên sau restart. Đây là **giả định về backend thật**, cùng giả định mà `ZOMBIE_QUIESCE` của coordinator (`crates/vanta-kv/src/coord.rs:30-33`) đang dùng; code chờ `ZOMBIE_MAX` trước khi đọc file lúc khởi động lại (ADR-0018 E-4). Backend real có thể vi phạm giả định này; phase 05 của M3a kiểm.
 
+## Log server: phản ứng với lỗi đĩa (M3b phase 1a)
+Luật cho code log, độc lập với việc sim có tiêm lỗi đó lên file log hay không (M3b phase 1b mới mở):
+- `read` lỗi (khác `Dead`) lúc `recover()`: coi như record hỏng tại đó, segment đáng ngờ; không trả lỗi ra ngoài.
+- `read` lỗi, đọc ngắn hoặc sai crc lúc phục vụ `Fetch`/`Pull`: `crash_self`; lần khởi động sau quét lại và đặt cờ đáng ngờ.
+- Ghi lỗi (khác `Dead`, gồm `NoSpace`): `crash_self`.
+
 ## Sim KHÔNG mô hình
 - Firmware nói dối về FLUSH/FUA; lỗi riêng của từng filesystem (ext4/xfs); tràn số lần ghi của ổ.
 - Latent sector error, misdirected write, đĩa đầy trên file ngoài tiền tố `eng-` (log, coordinator: nợ 1 và 3 của plan M3a). Bit flip chỉ lật lúc crash máy, không lật lúc đọc.

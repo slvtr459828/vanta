@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use vanta_rt::sync::{Either, Notify, mpsc, oneshot, select2};
-use vanta_rt::{Duration, File, IoBuf, Listener, sleep, spawn};
+use vanta_rt::{Duration, File, IoBuf, IoError, Listener, crash_self, sleep, spawn};
 
 use crate::BugFlags;
 use crate::msg::{LogReq, LogResp};
@@ -164,9 +164,14 @@ async fn run_inner(listener: Listener, bugs: BugFlags, genesis: bool) {
         tx,
     });
     if genesis && sh.st.borrow().segs.is_empty() {
-        let Ok(LogResp::Ok) = writer::init_segment(&sh, 1, 0, 0).await else {
-            return std::future::pending().await;
-        };
+        match writer::init_segment(&sh, 1, 0, 0).await {
+            Ok(LogResp::Ok) => {}
+            Ok(_) => return std::future::pending().await,
+            Err(e) => {
+                writer::io_failed(e).await;
+                return std::future::pending().await;
+            }
+        }
     }
     let _ = spawn(writer::run(Rc::clone(&sh), rx));
     serve(listener, move |q: LogReq| {
@@ -231,7 +236,15 @@ async fn handle(sh: Rc<Shared>, q: LogReq) -> LogResp {
             .await
         }
         // D4 (đột biến, nửa thứ nhất): khoá xử lý ngay tại handler, không xếp sau nhóm Append đang bay.
-        LogReq::Lock { generation, of_gen } if sh.bugs.d4 => writer::lock(&sh, generation, of_gen),
+        LogReq::Lock { generation, of_gen } if sh.bugs.d4 => {
+            match writer::lock(&sh, generation, of_gen) {
+                Ok(r) => r,
+                Err(e) => {
+                    writer::io_failed(e).await;
+                    std::future::pending().await
+                }
+            }
+        }
         LogReq::Lock { generation, of_gen } => {
             via_writer(&sh, |tx| Cmd::Lock {
                 generation,
@@ -364,12 +377,17 @@ async fn read_runs(runs: Vec<Run>) -> Vec<Batch> {
         let (res, buf) = r.file.read_at(IoBuf::zeroed(total), r.off).await;
         match res {
             Ok(n) if n == total => {}
-            // Đọc lỗi/ngắn: process đang chết (`Dead`) hoặc ảnh đĩa đổi dưới chân (bug). Không trả batch thiếu.
-            _ => std::future::pending::<()>().await,
+            // Process đang chết: không bao giờ trả lời.
+            Err(IoError::Dead) => std::future::pending().await,
+            // Đọc lỗi hay ngắn: đĩa đổi dưới chân. Không trả batch thiếu; lần khởi động sau quét lại và đặt cờ nghi ngờ.
+            _ => match crash_self("log đọc lại record đã lập chỉ mục bị lỗi").await {},
         }
         let mut at = 0;
         for l in r.lens {
-            out.push(decode_rec(&buf[at..at + l as usize]));
+            let Some(batch) = decode_rec(&buf[at..at + l as usize]) else {
+                match crash_self("log đọc lại record đã lập chỉ mục bị hỏng").await {}
+            };
+            out.push(batch);
             at += l as usize;
         }
     }
